@@ -27,7 +27,7 @@ jobs:
 
       
       - name: Install dependencies
-        run: npm ci -- legacy-peer-deps
+        run: npm ci --force
 
       - name: Configure release keystore if CI secrets exist
         env:
