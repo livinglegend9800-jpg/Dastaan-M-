@@ -1,0 +1,354 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isEmailVerified() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isEmailVerified() && request.auth.token.email == 'livinglegend9800@gmail.com';
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        isBootstrappedAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidBoundedStringArray(arr, maxItems, maxItemLen) {
+      return arr is list && arr.size() <= maxItems && (
+        arr.size() == 0 || (arr[0] is string && arr[0].size() <= maxItemLen)
+      );
+    }
+
+    // --- Validation Helpers ---
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.role in ['super_admin', 'editor'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'language', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'language', 'preferredQuality', 'preferredAudio', 'preferredSubtitle', 'autoPlayNext', 'updatedAt']) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.language in ['en', 'ur', 'roman_ur'] &&
+        (!('preferredQuality' in data) || data.preferredQuality in ['auto', '360p', '480p', '720p', '1080p', '1440p', '2160p']) &&
+        (!('preferredAudio' in data) || (data.preferredAudio is string && data.preferredAudio.size() <= 40)) &&
+        (!('preferredSubtitle' in data) || (data.preferredSubtitle is string && data.preferredSubtitle.size() <= 40)) &&
+        (!('autoPlayNext' in data) || data.autoPlayNext is bool) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'emailVerified', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'emailVerified', 'notifyNewEpisodes', 'notifyNewReleases', 'notifyPromos', 'createdAt']) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.emailVerified is bool &&
+        (!('notifyNewEpisodes' in data) || data.notifyNewEpisodes is bool) &&
+        (!('notifyNewReleases' in data) || data.notifyNewReleases is bool) &&
+        (!('notifyPromos' in data) || data.notifyPromos is bool) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWatchlistItem(data, userId, itemId) {
+      return data.keys().hasAll(['id', 'userId', 'contentId', 'contentType', 'addedAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'contentId', 'episodeId', 'contentType', 'addedAt']) &&
+        data.id == itemId &&
+        isValidId(data.id) &&
+        data.userId == userId &&
+        isValidId(data.userId) &&
+        isValidId(data.contentId) &&
+        (!('episodeId' in data) || (data.episodeId is string && data.episodeId.size() <= 128)) &&
+        data.contentType in ['drama', 'movie', 'ost', 'episode'] &&
+        data.addedAt is timestamp;
+    }
+
+    function isValidWatchHistoryItem(data, userId, historyId) {
+      return data.keys().hasAll(['id', 'userId', 'contentId', 'progressSeconds', 'durationSeconds', 'completed', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'contentId', 'episodeId', 'progressSeconds', 'durationSeconds', 'completed', 'updatedAt']) &&
+        data.id == historyId &&
+        isValidId(data.id) &&
+        data.userId == userId &&
+        isValidId(data.userId) &&
+        isValidId(data.contentId) &&
+        (!('episodeId' in data) || (data.episodeId is string && data.episodeId.size() <= 128)) &&
+        data.progressSeconds is number && data.progressSeconds >= 0 &&
+        data.durationSeconds is number && data.durationSeconds >= 0 &&
+        data.completed is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMediaContent(data, contentId) {
+      return data.keys().hasAll(['id', 'type', 'title', 'titleConfirmed', 'releaseStatus', 'releaseDateConfirmed', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'type', 'title', 'titleConfirmed', 'description', 'channelOrStudio', 'posterUrl', 'backdropUrl', 'releaseStatus', 'statusLockedByAdmin', 'releaseDate', 'releaseDateConfirmed', 'broadcastSchedule', 'verificationStatus', 'isPublished', 'sourceReference', 'isDemonstration', 'genres', 'updatedAt']) &&
+        data.id == contentId &&
+        isValidId(data.id) &&
+        data.type in ['drama', 'movie', 'ost'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.titleConfirmed is bool &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 3000)) &&
+        (!('channelOrStudio' in data) || (data.channelOrStudio is string && data.channelOrStudio.size() <= 120)) &&
+        (!('posterUrl' in data) || (data.posterUrl is string && data.posterUrl.size() <= 1000)) &&
+        (!('backdropUrl' in data) || (data.backdropUrl is string && data.backdropUrl.size() <= 1000)) &&
+        data.releaseStatus in ['on_air', 'finished', 'upcoming', 'coming_soon', 'releasing_today', 'released', 'delayed'] &&
+        (!('statusLockedByAdmin' in data) || data.statusLockedByAdmin is bool) &&
+        (!('releaseDate' in data) || (data.releaseDate is string && data.releaseDate.size() <= 40)) &&
+        data.releaseDateConfirmed is bool &&
+        (!('broadcastSchedule' in data) || (data.broadcastSchedule is string && data.broadcastSchedule.size() <= 120)) &&
+        data.verificationStatus in ['pending_verification', 'approved', 'rejected'] &&
+        data.isPublished is bool &&
+        data.sourceReference is string && data.sourceReference.size() >= 1 && data.sourceReference.size() <= 1000 &&
+        (!('isDemonstration' in data) || data.isDemonstration is bool) &&
+        (!('genres' in data) || isValidBoundedStringArray(data.genres, 15, 40)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEpisodeItem(data, contentId, episodeId) {
+      return data.keys().hasAll(['id', 'contentId', 'seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'contentId', 'seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.id == episodeId &&
+        isValidId(data.id) &&
+        data.contentId == contentId &&
+        isValidId(data.contentId) &&
+        data.seasonNumber is number && data.seasonNumber >= 1 && data.seasonNumber <= 100 &&
+        data.episodeNumber is number && data.episodeNumber >= 1 && data.episodeNumber <= 2000 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.verificationStatus in ['pending_verification', 'approved', 'rejected'] &&
+        data.isPublished is bool &&
+        data.sourceReference is string && data.sourceReference.size() >= 1 && data.sourceReference.size() <= 1000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLiveChannel(data, channelId) {
+      return data.keys().hasAll(['id', 'name', 'isLive', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'logoUrl', 'streamUrl', 'isLive', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.id == channelId &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 1000)) &&
+        (!('streamUrl' in data) || (data.streamUrl is string && data.streamUrl.size() <= 1000)) &&
+        data.isLive is bool &&
+        data.verificationStatus in ['pending_verification', 'approved', 'rejected'] &&
+        data.isPublished is bool &&
+        data.sourceReference is string && data.sourceReference.size() >= 1 && data.sourceReference.size() <= 1000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'actorUid', 'action', 'targetId', 'summary', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'actorUid', 'action', 'targetId', 'summary', 'createdAt']) &&
+        data.id == logId &&
+        isValidId(data.id) &&
+        data.actorUid == request.auth.uid &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSystemBackup(data, backupId) {
+      return data.keys().hasAll(['id', 'slot', 'label', 'sha256', 'sizeBytes', 'chunkCount', 'schemaVersion', 'summaryJson', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'slot', 'label', 'sha256', 'sizeBytes', 'chunkCount', 'schemaVersion', 'summaryJson', 'actorEmail', 'updatedAt']) &&
+        data.id == backupId &&
+        isValidId(data.id) &&
+        data.slot in ['latest_complete', 'previous_good'] &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 160 &&
+        data.sha256 is string && data.sha256.size() == 64 &&
+        data.sizeBytes is int && data.sizeBytes > 0 &&
+        data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 250 &&
+        data.schemaVersion is int && data.schemaVersion >= 1 &&
+        data.summaryJson is string && data.summaryJson.size() >= 2 && data.summaryJson.size() <= 32768 &&
+        (!('actorEmail' in data) || (data.actorEmail is string && data.actorEmail.size() <= 254)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSystemBackupChunk(data, backupId, chunkId) {
+      return data.keys().hasAll(['id', 'backupId', 'index', 'dataB64', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'backupId', 'index', 'dataB64', 'updatedAt']) &&
+        data.id == chunkId &&
+        isValidId(data.id) &&
+        data.backupId == backupId &&
+        isValidId(data.backupId) &&
+        data.index is int && data.index >= 0 && data.index < 250 &&
+        data.dataB64 is string && data.dataB64.size() >= 1 && data.dataB64.size() <= 800000 &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /test/connection {
+      allow get: if true;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(adminId) && isBootstrappedAdmin() && isValidAdminRecord(incoming()) && incoming().createdAt == request.time;
+      allow update: if isValidId(adminId) && isBootstrappedAdmin() && isValidAdminRecord(incoming()) &&
+        incoming().uid == existing().uid && incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'email']);
+      allow delete: if isValidId(adminId) && isBootstrappedAdmin();
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isOwner(userId) && isValidUserProfile(incoming(), userId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid && incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'preferredQuality', 'preferredAudio', 'preferredSubtitle', 'autoPlayNext', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      match /private/info {
+        allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) && isOwner(userId) && isValidUserPrivateInfo(incoming(), userId) && incoming().createdAt == request.time;
+        allow update: if isValidId(userId) && isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid && incoming().createdAt == existing().createdAt && (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['notifyNewEpisodes', 'notifyNewReleases', 'notifyPromos']))
+          );
+        allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /watchlist/{itemId} {
+        allow get: if isValidId(userId) && isValidId(itemId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.userId == userId;
+        allow create: if isValidId(userId) && isValidId(itemId) && isOwner(userId) &&
+          isValidWatchlistItem(incoming(), userId, itemId) && incoming().addedAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(itemId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /history/{historyId} {
+        allow get: if isValidId(userId) && isValidId(historyId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.userId == userId;
+        allow create: if isValidId(userId) && isValidId(historyId) && isOwner(userId) &&
+          isValidWatchHistoryItem(incoming(), userId, historyId) && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(historyId) && isOwner(userId) &&
+          isValidWatchHistoryItem(incoming(), userId, historyId) &&
+          incoming().id == existing().id && incoming().userId == existing().userId && incoming().contentId == existing().contentId &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['progressSeconds', 'durationSeconds', 'completed', 'episodeId', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(historyId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    match /content/{contentId} {
+      allow get: if isValidId(contentId) && (
+        isAdmin() ||
+        (existing().verificationStatus == 'approved' && existing().isPublished == true)
+      );
+      allow list: if isAdmin() || (
+        resource.data.verificationStatus == 'approved' && resource.data.isPublished == true
+      );
+      allow create: if isValidId(contentId) && isAdmin() && isValidMediaContent(incoming(), contentId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(contentId) && isAdmin() && isValidMediaContent(incoming(), contentId) &&
+        incoming().id == existing().id && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['type', 'title', 'titleConfirmed', 'description', 'channelOrStudio', 'posterUrl', 'backdropUrl', 'releaseStatus', 'statusLockedByAdmin', 'releaseDate', 'releaseDateConfirmed', 'broadcastSchedule', 'verificationStatus', 'isPublished', 'sourceReference', 'isDemonstration', 'genres', 'updatedAt']);
+      allow delete: if isValidId(contentId) && isAdmin();
+
+      match /episodes/{episodeId} {
+        allow get: if isValidId(contentId) && isValidId(episodeId) && (
+          isAdmin() ||
+          (
+            exists(/databases/$(database)/documents/content/$(contentId)) &&
+            get(/databases/$(database)/documents/content/$(contentId)).data.verificationStatus == 'approved' &&
+            get(/databases/$(database)/documents/content/$(contentId)).data.isPublished == true &&
+            existing().verificationStatus == 'approved' &&
+            existing().isPublished == true
+          )
+        );
+        allow list: if isValidId(contentId) && (
+          isAdmin() ||
+          (resource.data.verificationStatus == 'approved' && resource.data.isPublished == true)
+        );
+        allow create: if isValidId(contentId) && isValidId(episodeId) && isAdmin() &&
+          exists(/databases/$(database)/documents/content/$(contentId)) &&
+          isValidEpisodeItem(incoming(), contentId, episodeId) && incoming().updatedAt == request.time;
+        allow update: if isValidId(contentId) && isValidId(episodeId) && isAdmin() &&
+          isValidEpisodeItem(incoming(), contentId, episodeId) &&
+          incoming().id == existing().id && incoming().contentId == existing().contentId &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']);
+        allow delete: if isValidId(contentId) && isValidId(episodeId) && isAdmin();
+      }
+    }
+
+    match /channels/{channelId} {
+      allow get: if isValidId(channelId) && (
+        isAdmin() ||
+        (existing().verificationStatus == 'approved' && existing().isPublished == true)
+      );
+      allow list: if isAdmin() || (
+        resource.data.verificationStatus == 'approved' && resource.data.isPublished == true
+      );
+      allow create: if isValidId(channelId) && isAdmin() && isValidLiveChannel(incoming(), channelId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(channelId) && isAdmin() && isValidLiveChannel(incoming(), channelId) &&
+        incoming().id == existing().id && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'logoUrl', 'streamUrl', 'isLive', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']);
+      allow delete: if isValidId(channelId) && isAdmin();
+    }
+
+    match /auditLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin() && isValidAuditLog(incoming(), logId) && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /system_backups/{backupId} {
+      allow get, list: if isValidId(backupId) && isAdmin();
+      allow create: if isValidId(backupId) && isAdmin() && isValidSystemBackup(incoming(), backupId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(backupId) && isAdmin() && isValidSystemBackup(incoming(), backupId) &&
+        incoming().id == existing().id && incoming().updatedAt == request.time;
+      allow delete: if isValidId(backupId) && isAdmin();
+
+      match /chunks/{chunkId} {
+        allow get, list: if isValidId(backupId) && isValidId(chunkId) && isAdmin();
+        allow create: if isValidId(backupId) && isValidId(chunkId) && isAdmin() &&
+          isValidSystemBackupChunk(incoming(), backupId, chunkId) && incoming().updatedAt == request.time;
+        allow update: if isValidId(backupId) && isValidId(chunkId) && isAdmin() &&
+          isValidSystemBackupChunk(incoming(), backupId, chunkId) &&
+          incoming().id == existing().id && incoming().backupId == existing().backupId &&
+          incoming().updatedAt == request.time;
+        allow delete: if isValidId(backupId) && isValidId(chunkId) && isAdmin();
+      }
+    }
+  }
+}

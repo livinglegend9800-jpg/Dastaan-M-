@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 900" fill="none">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="600" y2="900" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131916"/>
+      <stop offset="100%" stop-color="#060807"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="900" fill="url(#bg2)"/>
+  <rect x="170" y="210" width="260" height="260" rx="28" stroke="#CBD5E1" stroke-opacity="0.3" stroke-width="2"/>
+  <polygon points="275,295 355,340 275,385" fill="#22C55E"/>
+  <text x="300" y="560" text-anchor="middle" fill="#E2E8F0" font-family="Arial,sans-serif" font-size="24" font-weight="700">DASTAAN M+</text>
+  <text x="300" y="600" text-anchor="middle" fill="#94A3B8" font-family="Arial,sans-serif" font-size="16">DEMONSTRATION FEATURE</text>
+</svg>

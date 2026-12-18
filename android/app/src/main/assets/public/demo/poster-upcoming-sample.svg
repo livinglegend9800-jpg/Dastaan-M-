@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 900" fill="none">
+  <rect width="600" height="900" fill="#080B09"/>
+  <circle cx="300" cy="340" r="110" stroke="#22C55E" stroke-opacity="0.4" stroke-dasharray="10 8" stroke-width="2"/>
+  <text x="300" y="540" text-anchor="middle" fill="#F8FAFC" font-family="Arial,sans-serif" font-size="24" font-weight="700">COMING SOON</text>
+  <text x="300" y="582" text-anchor="middle" fill="#94A3B8" font-family="Arial,sans-serif" font-size="16">DEMONSTRATION SCHEDULE</text>
+</svg>

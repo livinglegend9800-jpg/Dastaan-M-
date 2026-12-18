@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" fill="none">
+  <defs>
+    <linearGradient id="bd1" x1="0" y1="0" x2="1280" y2="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0C2014"/>
+      <stop offset="60%" stop-color="#060807"/>
+      <stop offset="100%" stop-color="#0B1310"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bd1)"/>
+  <circle cx="960" cy="240" r="220" stroke="#22C55E" stroke-opacity="0.16" stroke-width="2"/>
+  <circle cx="960" cy="240" r="140" stroke="#CBD5E1" stroke-opacity="0.12" stroke-width="2"/>
+  <text x="960" y="250" text-anchor="middle" fill="#22C55E" fill-opacity="0.7" font-family="Arial,sans-serif" font-size="28" font-weight="700">DEMONSTRATION STREAM</text>
+</svg>

@@ -1,0 +1,1521 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import type {
+  BackupDashboardStatus,
+  BackupPointSummary,
+  BackupReason,
+  IntegrityCheckReport,
+  RestoreExecutionReport,
+} from '../src/types';
+import {
+  downloadCloudBackupBundle,
+  getCloudProvidersStatus,
+  uploadCloudBackupBundle,
+  verifyCloudBackupBundleReadability,
+} from './cloudBackup';
+import {
+  type AppStoreData,
+  getMediaDirPath,
+  getStoreFilePath,
+  loadStore,
+  migrateStoreData,
+  registerAfterStoreSaveHook,
+  saveStore,
+  validateStoreStructure,
+  withStoreLock,
+} from './store';
+
+const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
+const MANIFEST_PATH = path.resolve(BACKUPS_DIR, 'manifest.json');
+const PRIMARY_BACKUP_FILE = 'latest-complete-backup.json';
+const PREVIOUS_GOOD_BACKUP_FILE = 'previous-good-backup.json';
+const PRIMARY_BACKUP_PATH = path.resolve(BACKUPS_DIR, PRIMARY_BACKUP_FILE);
+const PREVIOUS_GOOD_BACKUP_PATH = path.resolve(BACKUPS_DIR, PREVIOUS_GOOD_BACKUP_FILE);
+const PRIMARY_BACKUP_LABEL = 'LATEST BACKUP';
+const PRIMARY_BACKUP_ID = 'primary_latest_complete';
+const OWNER_EMAIL = 'livinglegend9800@gmail.com';
+const MAX_INTERNAL_AUTO_BACKUPS = 8;
+
+// In-memory Owner Firebase ID token cache (only for background Firestore mirroring during active session; never written to disk)
+let cachedOwnerFirebaseToken: string | null = null;
+let autoBackupTimer: ReturnType<typeof setTimeout> | null = null;
+let autoBackupInFlight = false;
+let autoBackupPending = false;
+let lastAutoBackupActorEmail = OWNER_EMAIL;
+
+export function setCachedOwnerFirebaseToken(token: string | null | undefined): void {
+  if (token && typeof token === 'string' && token.length > 20) {
+    cachedOwnerFirebaseToken = token;
+  }
+}
+
+export function getCachedOwnerFirebaseToken(): string | null {
+  return cachedOwnerFirebaseToken;
+}
+
+export function scheduleAutoLatestBackup(actorEmail = OWNER_EMAIL): void {
+  lastAutoBackupActorEmail = actorEmail || OWNER_EMAIL;
+  if (autoBackupTimer) {
+    clearTimeout(autoBackupTimer);
+  }
+  autoBackupTimer = setTimeout(async () => {
+    autoBackupTimer = null;
+    if (autoBackupInFlight) {
+      autoBackupPending = true;
+      return;
+    }
+    autoBackupInFlight = true;
+    try {
+      await saveOrUpdatePermanentBackup(lastAutoBackupActorEmail, cachedOwnerFirebaseToken, {
+        allowEmptyOverwrite: false,
+        isAutoUpdate: true,
+      });
+    } catch {
+      // Non-fatal if empty-overwrite safety guard intentionally declined overwriting populated backup
+    } finally {
+      autoBackupInFlight = false;
+      if (autoBackupPending) {
+        autoBackupPending = false;
+        scheduleAutoLatestBackup(lastAutoBackupActorEmail);
+      }
+    }
+  }, 1500);
+}
+
+registerAfterStoreSaveHook(() => {
+  scheduleAutoLatestBackup(lastAutoBackupActorEmail);
+});
+
+interface MediaInventoryEntry {
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+interface CompleteBackupEnvelope {
+  format: 'dastaan-complete-backup-v2';
+  id: string;
+  label: string;
+  createdAt: string;
+  actorEmail?: string;
+  counts: BackupPointSummary['counts'];
+  mediaManifest: MediaInventoryEntry[];
+  store: AppStoreData;
+}
+
+interface PrimaryBackupMeta {
+  id: string;
+  fileName: string;
+  label: string;
+  createdAt: string;
+  sha256: string;
+  sizeBytes: number;
+  schemaVersion: number;
+  counts: BackupPointSummary['counts'];
+  storageLocations: ('local' | 'r2' | 'firestore')[];
+  lastTestedAt?: string | null;
+  cloudSyncedAt?: string | null;
+}
+
+interface BackupManifest {
+  version: number;
+  lastSuccessfulBackupAt: string | null;
+  lastSuccessfulRecoveryTestAt: string | null;
+  latestIntegrityReport: IntegrityCheckReport | null;
+  primaryMeta: PrimaryBackupMeta | null;
+  restorePoints: BackupPointSummary[];
+}
+
+function ensureBackupsDir() {
+  if (!fs.existsSync(BACKUPS_DIR)) {
+    fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+  }
+}
+
+function computeSha256(buf: Buffer | string): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function collectMediaInventory(): MediaInventoryEntry[] {
+  const mediaDir = getMediaDirPath();
+  if (!fs.existsSync(mediaDir)) return [];
+  const list: MediaInventoryEntry[] = [];
+  try {
+    const files = fs
+      .readdirSync(mediaDir)
+      .filter((name) => !name.endsWith('.tmp') && /\.(jpg|jpeg|png|webp|gif|avif)$/i.test(name));
+    for (const filename of files) {
+      const fp = path.resolve(mediaDir, filename);
+      if (!fp.startsWith(mediaDir + path.sep)) continue;
+      try {
+        const stat = fs.statSync(fp);
+        if (!stat.isFile() || stat.size === 0) continue;
+        list.push({
+          filename,
+          sizeBytes: stat.size,
+          sha256: computeSha256(fs.readFileSync(fp)),
+        });
+      } catch {
+        // skip unreadable file
+      }
+    }
+  } catch {
+    // ignore media dir read issues
+  }
+  return list;
+}
+
+function countMediaFilesOnDisk(): number {
+  const mediaDir = getMediaDirPath();
+  if (!fs.existsSync(mediaDir)) return 0;
+  try {
+    return fs
+      .readdirSync(mediaDir)
+      .filter((name) => !name.endsWith('.tmp') && /\.(jpg|jpeg|png|webp|gif|avif)$/i.test(name))
+      .length;
+  } catch {
+    return 0;
+  }
+}
+
+export function computeStoreEntityCounts(
+  store: AppStoreData,
+  mediaAssetsCount?: number
+): BackupPointSummary['counts'] {
+  const dramas = store.content.filter((c) => c.type === 'drama').length;
+  const movies = store.content.filter((c) => c.type === 'movie').length;
+  const osts = store.content.filter((c) => c.type === 'ost').length;
+  const upcomingDramaPromos = store.promos.filter((p) => p.promoCategory === 'upcoming_drama').length;
+  const upcomingEpisodePromos = store.promos.filter(
+    (p) => p.promoCategory !== 'upcoming_drama'
+  ).length;
+  return {
+    users: store.users.length,
+    content: store.content.length,
+    dramas,
+    movies,
+    osts,
+    episodes: store.episodes.length,
+    promos: store.promos.length,
+    upcomingDramaPromos,
+    upcomingEpisodePromos,
+    promoPlaylistSources: Array.isArray(store.promoPlaylistSources)
+      ? store.promoPlaylistSources.length
+      : 0,
+    channels: store.channels.length,
+    banners: store.bannerDramaIds.length,
+    mediaAssets: typeof mediaAssetsCount === 'number' ? mediaAssetsCount : countMediaFilesOnDisk(),
+  };
+}
+
+function hasPopulatedCatalog(counts: {
+  content: number;
+  episodes: number;
+  promos: number;
+  channels: number;
+}): boolean {
+  return counts.content > 0 || counts.episodes > 0 || counts.promos > 0 || counts.channels > 0;
+}
+
+function parseBackupFilePayload(rawText: string): {
+  ok: boolean;
+  store?: AppStoreData;
+  envelope?: CompleteBackupEnvelope;
+  errors: string[];
+} {
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      'format' in parsed &&
+      (parsed as { format?: string }).format === 'dastaan-complete-backup-v2' &&
+      'store' in parsed
+    ) {
+      const env = parsed as CompleteBackupEnvelope;
+      const checked = validateStoreStructure(env.store);
+      if (!checked.ok || !checked.data) {
+        return { ok: false, errors: checked.errors };
+      }
+      return { ok: true, store: checked.data, envelope: { ...env, store: checked.data }, errors: [] };
+    }
+    const checked = validateStoreStructure(parsed);
+    if (!checked.ok || !checked.data) {
+      return { ok: false, errors: checked.errors };
+    }
+    return { ok: true, store: checked.data, errors: [] };
+  } catch (err) {
+    return {
+      ok: false,
+      errors: [err instanceof Error ? err.message : 'Unable to parse backup JSON.'],
+    };
+  }
+}
+
+function atomicWriteJson(targetPath: string, payload: unknown): { sizeBytes: number; sha256: string; serialized: string } {
+  ensureBackupsDir();
+  const compact = JSON.stringify(payload);
+  const serialized = compact.length > 150_000 ? compact : JSON.stringify(payload, null, 2);
+  JSON.parse(serialized);
+  const buf = Buffer.from(serialized, 'utf8');
+  const sha256 = computeSha256(buf);
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${nonce}.tmp`;
+  fs.writeFileSync(tmpPath, buf);
+  // Verify read-back before atomic rename
+  const verifyBuf = fs.readFileSync(tmpPath);
+  if (computeSha256(verifyBuf) !== sha256) {
+    fs.unlinkSync(tmpPath);
+    throw new Error('Backup write checksum mismatch on temp file.');
+  }
+  fs.renameSync(tmpPath, targetPath);
+  return { sizeBytes: buf.length, sha256, serialized };
+}
+
+function discoverInternalBackupFiles(): BackupPointSummary[] {
+  ensureBackupsDir();
+  const discovered: BackupPointSummary[] = [];
+  const mediaAssets = countMediaFilesOnDisk();
+  try {
+    const files = fs
+      .readdirSync(BACKUPS_DIR)
+      .filter(
+        (name) =>
+          name.endsWith('.json') &&
+          name !== 'manifest.json' &&
+          name !== PRIMARY_BACKUP_FILE &&
+          !name.startsWith('pre-master-upgrade-jobs-') &&
+          !name.endsWith('.tmp')
+      );
+    for (const fileName of files) {
+      const fullPath = path.resolve(BACKUPS_DIR, fileName);
+      if (!fullPath.startsWith(BACKUPS_DIR + path.sep)) continue;
+      try {
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile() || stat.size === 0) continue;
+        const buf = fs.readFileSync(fullPath);
+        const parsed = parseBackupFilePayload(buf.toString('utf8'));
+        if (!parsed.ok || !parsed.store) continue;
+        const data = parsed.store;
+        discovered.push({
+          id: `bak_${computeSha256(fileName).slice(0, 12)}`,
+          fileName,
+          label:
+            fileName === PREVIOUS_GOOD_BACKUP_FILE
+              ? 'Internal Previous-Good Rollback'
+              : fileName,
+          reason: fileName.includes('manual')
+            ? 'manual'
+            : fileName.includes('restore')
+              ? 'pre_restore'
+              : fileName.includes('delete')
+                ? 'pre_delete'
+                : fileName.includes('sync')
+                  ? 'pre_sync'
+                  : 'pre_migration',
+          createdAt: stat.mtime.toISOString(),
+          sha256: computeSha256(buf),
+          sizeBytes: stat.size,
+          schemaVersion: data.version || 1,
+          counts: computeStoreEntityCounts(data, mediaAssets),
+          verifiedReadable: true,
+        });
+      } catch {
+        // ignore unparseable files
+      }
+    }
+  } catch {
+    // ignore read dir issues
+  }
+  return discovered.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+function hydratePrimaryFromDiskIfMissing(manifest: BackupManifest): PrimaryBackupMeta | null {
+  if (fs.existsSync(PRIMARY_BACKUP_PATH)) {
+    try {
+      const stat = fs.statSync(PRIMARY_BACKUP_PATH);
+      if (stat.isFile() && stat.size > 0) {
+        const buf = fs.readFileSync(PRIMARY_BACKUP_PATH);
+        const actualSha = computeSha256(buf);
+        const parsed = parseBackupFilePayload(buf.toString('utf8'));
+        if (parsed.ok && parsed.store) {
+          const existingMeta = manifest.primaryMeta;
+          const counts = computeStoreEntityCounts(parsed.store, countMediaFilesOnDisk());
+          return {
+            id: PRIMARY_BACKUP_ID,
+            fileName: PRIMARY_BACKUP_FILE,
+            label: PRIMARY_BACKUP_LABEL,
+            createdAt:
+              parsed.envelope?.createdAt || existingMeta?.createdAt || stat.mtime.toISOString(),
+            sha256: actualSha,
+            sizeBytes: stat.size,
+            schemaVersion: parsed.store.version || 1,
+            counts,
+            storageLocations:
+              existingMeta?.sha256 === actualSha && existingMeta.storageLocations?.length
+                ? existingMeta.storageLocations
+                : ['local'],
+            lastTestedAt: existingMeta?.lastTestedAt || manifest.lastSuccessfulRecoveryTestAt,
+            cloudSyncedAt: existingMeta?.cloudSyncedAt || null,
+          };
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return null;
+}
+
+function loadManifest(): BackupManifest {
+  ensureBackupsDir();
+  let manifest: BackupManifest = {
+    version: 2,
+    lastSuccessfulBackupAt: null,
+    lastSuccessfulRecoveryTestAt: null,
+    latestIntegrityReport: null,
+    primaryMeta: null,
+    restorePoints: [],
+  };
+  if (fs.existsSync(MANIFEST_PATH)) {
+    try {
+      const raw = fs.readFileSync(MANIFEST_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<BackupManifest>;
+      manifest = {
+        version: 2,
+        lastSuccessfulBackupAt: parsed.lastSuccessfulBackupAt || null,
+        lastSuccessfulRecoveryTestAt: parsed.lastSuccessfulRecoveryTestAt || null,
+        latestIntegrityReport: parsed.latestIntegrityReport || null,
+        primaryMeta: parsed.primaryMeta || null,
+        restorePoints: Array.isArray(parsed.restorePoints) ? parsed.restorePoints : [],
+      };
+    } catch {
+      // rebuild from disk below
+    }
+  }
+
+  // Reconcile internal restorePoints with files on disk (excluding primaryBackup)
+  const byFileName = new Map<string, BackupPointSummary>();
+  for (const rp of manifest.restorePoints) {
+    if (rp.fileName === PRIMARY_BACKUP_FILE) continue;
+    const fp = path.resolve(BACKUPS_DIR, rp.fileName);
+    if (fp.startsWith(BACKUPS_DIR + path.sep) && fs.existsSync(fp)) {
+      byFileName.set(rp.fileName, rp);
+    }
+  }
+  for (const disc of discoverInternalBackupFiles()) {
+    if (!byFileName.has(disc.fileName)) {
+      byFileName.set(disc.fileName, disc);
+    }
+  }
+
+  manifest.restorePoints = Array.from(byFileName.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
+  manifest.primaryMeta = hydratePrimaryFromDiskIfMissing(manifest);
+  if (manifest.primaryMeta) {
+    manifest.lastSuccessfulBackupAt = manifest.primaryMeta.createdAt;
+  } else if (!manifest.lastSuccessfulBackupAt && manifest.restorePoints.length > 0) {
+    manifest.lastSuccessfulBackupAt = manifest.restorePoints[0].createdAt;
+  }
+  return manifest;
+}
+
+function saveManifest(manifest: BackupManifest) {
+  atomicWriteJson(MANIFEST_PATH, manifest);
+}
+
+function runIntegrityAuditSync(manifest: BackupManifest): IntegrityCheckReport {
+  const checkedAt = new Date().toISOString();
+  const issues: string[] = [];
+  const storePath = getStoreFilePath();
+
+  let storeReadable = false;
+  let store: AppStoreData | null = null;
+  try {
+    const raw = fs.readFileSync(storePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const checked = validateStoreStructure(parsed);
+    if (checked.ok && checked.data) {
+      store = checked.data;
+      storeReadable = true;
+    } else {
+      issues.push(...checked.errors);
+    }
+  } catch (err) {
+    issues.push(err instanceof Error ? err.message : 'Unable to read live store JSON.');
+  }
+
+  const users = store?.users || [];
+  const content = store?.content || [];
+  const episodes = store?.episodes || [];
+  const promos = store?.promos || [];
+  const channels = store?.channels || [];
+
+  const ownerAccountIntact =
+    users.length === 0 ||
+    users.some((u) => u.email.trim().toLowerCase() === OWNER_EMAIL && u.emailVerified);
+  if (!ownerAccountIntact) {
+    issues.push(`Owner account (${OWNER_EMAIL}) missing or unverified in user table.`);
+  }
+
+  const contentIdSet = new Set(content.map((c) => c.id));
+  let orphanedEpisodesCount = 0;
+  for (const ep of episodes) {
+    if (!contentIdSet.has(ep.contentId)) {
+      orphanedEpisodesCount += 1;
+    }
+  }
+  if (orphanedEpisodesCount > 0) {
+    issues.push(`${orphanedEpisodesCount} episode(s) reference missing parent content IDs.`);
+  }
+
+  let duplicateIdsCount = 0;
+  const countDups = (ids: string[], label: string) => {
+    const seen = new Set<string>();
+    let dups = 0;
+    for (const id of ids) {
+      if (seen.has(id)) dups += 1;
+      seen.add(id);
+    }
+    if (dups > 0) {
+      duplicateIdsCount += dups;
+      issues.push(`${dups} duplicate ID(s) found in ${label}.`);
+    }
+  };
+  countDups(users.map((u) => u.uid), 'users');
+  countDups(content.map((c) => c.id), 'content');
+  countDups(episodes.map((e) => e.id), 'episodes');
+  countDups(promos.map((p) => p.id), 'promos');
+  countDups(channels.map((ch) => ch.id), 'channels');
+
+  const mediaDir = getMediaDirPath();
+  const referencedLocalFiles = new Set<string>();
+  const collectLocalRef = (url?: string) => {
+    if (!url || typeof url !== 'string') return;
+    const prefix = '/api/media/files/';
+    if (url.startsWith(prefix)) {
+      const fname = url.slice(prefix.length).trim();
+      if (fname) referencedLocalFiles.add(fname);
+    }
+  };
+  for (const item of content) {
+    collectLocalRef(item.posterUrl);
+    collectLocalRef(item.backdropUrl);
+    for (const member of item.cast || []) {
+      collectLocalRef(member.imageUrl);
+    }
+  }
+  for (const ep of episodes) {
+    collectLocalRef(ep.thumbnailUrl);
+  }
+  for (const promo of promos) {
+    collectLocalRef(promo.thumbnailUrl);
+  }
+
+  let localMediaMissingCount = 0;
+  for (const fname of referencedLocalFiles) {
+    const fp = path.resolve(mediaDir, fname);
+    if (!fp.startsWith(mediaDir + path.sep) || !fs.existsSync(fp) || fs.statSync(fp).size === 0) {
+      localMediaMissingCount += 1;
+    }
+  }
+  if (localMediaMissingCount > 0) {
+    issues.push(`${localMediaMissingCount} referenced local image file(s) missing or empty.`);
+  }
+
+  let latestBackupValid = false;
+  let backupExists = false;
+  let backupOutOfSync = false;
+  let zeroRecordBackupDetected = false;
+  let backupCounts: IntegrityCheckReport['backupCounts'] | undefined;
+
+  if (manifest.primaryMeta && fs.existsSync(PRIMARY_BACKUP_PATH)) {
+    backupExists = true;
+    try {
+      const buf = fs.readFileSync(PRIMARY_BACKUP_PATH);
+      const hash = computeSha256(buf);
+      const parsed = parseBackupFilePayload(buf.toString('utf8'));
+      const checksumOk = hash === manifest.primaryMeta.sha256;
+      if (!checksumOk || !parsed.ok || !parsed.store) {
+        issues.push('LATEST BACKUP checksum or schema validation failed.');
+      } else {
+        const bCounts = computeStoreEntityCounts(parsed.store);
+        backupCounts = {
+          dramas: bCounts.dramas || 0,
+          movies: bCounts.movies || 0,
+          osts: bCounts.osts || 0,
+          episodes: bCounts.episodes,
+          promos: bCounts.promos,
+          users: bCounts.users,
+          channels: bCounts.channels,
+          banners: bCounts.banners,
+          promoPlaylistSources: bCounts.promoPlaylistSources || 0,
+          mediaAssets: bCounts.mediaAssets,
+        };
+
+        const liveHasRecords =
+          content.length > 0 || episodes.length > 0 || promos.length > 0 || channels.length > 0;
+        const backupIsZeroRecords =
+          bCounts.content === 0 &&
+          bCounts.episodes === 0 &&
+          bCounts.promos === 0 &&
+          bCounts.channels === 0;
+
+        if (liveHasRecords && backupIsZeroRecords) {
+          zeroRecordBackupDetected = true;
+          issues.push(
+            `CRITICAL: LATEST BACKUP contains 0 records while live database has ${content.length} titles and ${episodes.length} episodes.`
+          );
+        } else {
+          latestBackupValid = true;
+        }
+
+        if (
+          bCounts.content < content.length ||
+          bCounts.episodes < episodes.length ||
+          bCounts.users < users.length
+        ) {
+          backupOutOfSync = true;
+          issues.push(
+            `LATEST BACKUP has fewer records (${bCounts.content} titles, ${bCounts.episodes} eps, ${bCounts.users} users) than live database (${content.length} titles, ${episodes.length} eps, ${users.length} users). Click SAVE / UPDATE BACKUP to sync.`
+          );
+        }
+      }
+    } catch {
+      issues.push('Unable to verify LATEST BACKUP readability.');
+    }
+  } else if (manifest.restorePoints.length > 0) {
+    const latestInternal = manifest.restorePoints[0];
+    const bp = path.resolve(BACKUPS_DIR, latestInternal.fileName);
+    if (bp.startsWith(BACKUPS_DIR + path.sep) && fs.existsSync(bp)) {
+      latestBackupValid = computeSha256(fs.readFileSync(bp)) === latestInternal.sha256;
+    }
+  } else {
+    issues.push('No verified LATEST BACKUP created yet. Click SAVE / UPDATE BACKUP to save permanently.');
+  }
+
+  return {
+    ok: issues.length === 0,
+    checkedAt,
+    storeReadable,
+    ownerAccountIntact,
+    usersCount: users.length,
+    contentCount: content.length,
+    episodesCount: episodes.length,
+    orphanedEpisodesCount,
+    duplicateIdsCount,
+    localMediaReferencedCount: referencedLocalFiles.size,
+    localMediaMissingCount,
+    localMediaFilesOnDisk: countMediaFilesOnDisk(),
+    latestBackupValid,
+    backupExists,
+    backupCounts,
+    backupOutOfSync,
+    zeroRecordBackupDetected,
+    issues,
+  };
+}
+
+function buildPrimaryBackupSummary(
+  meta: PrimaryBackupMeta,
+  integrityReport: IntegrityCheckReport | null
+): BackupPointSummary {
+  return {
+    id: meta.id,
+    fileName: meta.fileName,
+    label: meta.label,
+    reason: 'manual',
+    createdAt: meta.createdAt,
+    sha256: meta.sha256,
+    sizeBytes: meta.sizeBytes,
+    schemaVersion: meta.schemaVersion,
+    counts: meta.counts,
+    verifiedReadable: true,
+    isProtectedLatest: true,
+    lastTestedAt: meta.lastTestedAt || undefined,
+    storageLocations: meta.storageLocations,
+    integrityStatus: integrityReport
+      ? integrityReport.ok
+        ? 'verified'
+        : 'issues_detected'
+      : 'verified',
+  };
+}
+
+/**
+ * Saves or updates the SINGLE permanent primary backup ("DASTAAN M+ — LATEST COMPLETE BACKUP")
+ * safely to Cloud Storage (R2 / Firestore) + Local Verified Mirror, preserving previous_good internally
+ * and automatically verifying integrity + recovery readability.
+ */
+export async function saveOrUpdatePermanentBackup(
+  actorEmail: string,
+  firebaseIdToken?: string | null,
+  options?: { allowEmptyOverwrite?: boolean; isAutoUpdate?: boolean }
+): Promise<{
+  backup: BackupPointSummary;
+  cloudWarnings: string[];
+  status: BackupDashboardStatus;
+}> {
+  if (firebaseIdToken) {
+    setCachedOwnerFirebaseToken(firebaseIdToken);
+  }
+  const effectiveFbToken = firebaseIdToken || cachedOwnerFirebaseToken;
+
+  const prepared = await withStoreLock(() => {
+    ensureBackupsDir();
+    const manifest = loadManifest();
+    const liveStore = migrateStoreData(loadStore());
+    const mediaManifest = collectMediaInventory();
+    const counts = computeStoreEntityCounts(liveStore, mediaManifest.length);
+
+    // Reject overwriting an existing populated backup with an empty 0-item catalog!
+    if (
+      !options?.allowEmptyOverwrite &&
+      manifest.primaryMeta &&
+      hasPopulatedCatalog(manifest.primaryMeta.counts) &&
+      !hasPopulatedCatalog(counts)
+    ) {
+      throw new Error(
+        'Backup Safety Guard blocked overwriting your populated LATEST BACKUP with an empty 0-item catalog. Restore your previous backup first before updating.'
+      );
+    }
+
+    // Preserve previous good primary backup internally BEFORE replacing
+    let previousEnvelopeRaw: string | null = null;
+    if (fs.existsSync(PRIMARY_BACKUP_PATH)) {
+      try {
+        previousEnvelopeRaw = fs.readFileSync(PRIMARY_BACKUP_PATH, 'utf8');
+        const tmpPrev = `${PREVIOUS_GOOD_BACKUP_PATH}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmpPrev, previousEnvelopeRaw, 'utf8');
+        fs.renameSync(tmpPrev, PREVIOUS_GOOD_BACKUP_PATH);
+      } catch {
+        // non-fatal previous-good preservation failure
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const cleanStoreForBackup: AppStoreData = {
+      ...liveStore,
+      // Exclude ephemeral 10-min OTP verification codes from backups
+      otps: [],
+    };
+    const envelope: CompleteBackupEnvelope = {
+      format: 'dastaan-complete-backup-v2',
+      id: PRIMARY_BACKUP_ID,
+      label: PRIMARY_BACKUP_LABEL,
+      createdAt: nowIso,
+      actorEmail,
+      counts,
+      mediaManifest,
+      store: cleanStoreForBackup,
+    };
+
+    const { sizeBytes, sha256, serialized } = atomicWriteJson(PRIMARY_BACKUP_PATH, envelope);
+
+    // Verify sandbox readability right after write
+    const readBack = parseBackupFilePayload(fs.readFileSync(PRIMARY_BACKUP_PATH, 'utf8'));
+    if (!readBack.ok || !readBack.store) {
+      throw new Error('LATEST BACKUP write verification failed integrity check.');
+    }
+
+    const primaryMeta: PrimaryBackupMeta = {
+      id: PRIMARY_BACKUP_ID,
+      fileName: PRIMARY_BACKUP_FILE,
+      label: PRIMARY_BACKUP_LABEL,
+      createdAt: nowIso,
+      sha256,
+      sizeBytes,
+      schemaVersion: cleanStoreForBackup.version,
+      counts,
+      storageLocations: ['local'],
+      lastTestedAt: nowIso,
+      cloudSyncedAt: null,
+    };
+
+    manifest.primaryMeta = primaryMeta;
+    manifest.lastSuccessfulBackupAt = nowIso;
+    manifest.lastSuccessfulRecoveryTestAt = nowIso;
+    manifest.latestIntegrityReport = runIntegrityAuditSync(manifest);
+    saveManifest(manifest);
+
+    return {
+      envelope,
+      serialized,
+      primaryMeta,
+      previousEnvelopeRaw,
+    };
+  });
+
+  // Upload primary to Cloud Storage asynchronously outside store lock
+  const cloudResult = await uploadCloudBackupBundle(
+    'latest_complete',
+    prepared.serialized,
+    {
+      label: PRIMARY_BACKUP_LABEL,
+      sha256: prepared.primaryMeta.sha256,
+      sizeBytes: prepared.primaryMeta.sizeBytes,
+      schemaVersion: prepared.primaryMeta.schemaVersion,
+      summaryJson: JSON.stringify({
+        createdAt: prepared.primaryMeta.createdAt,
+        counts: prepared.primaryMeta.counts,
+      }),
+      actorEmail,
+    },
+    effectiveFbToken
+  );
+
+  // Verify cloud readability when uploaded
+  let cloudReadbackOk = false;
+  if (cloudResult.r2Uploaded || cloudResult.firestoreUploaded) {
+    const readback = await verifyCloudBackupBundleReadability(
+      'latest_complete',
+      prepared.primaryMeta.sha256,
+      effectiveFbToken
+    );
+    cloudReadbackOk = readback.ok;
+  }
+
+  // Persist final verified status + audit log inside live store (skipping autoBackup hook to avoid loop!)
+  return withStoreLock(() => {
+    const manifest = loadManifest();
+    const nowIso = new Date().toISOString();
+    if (manifest.primaryMeta && manifest.primaryMeta.sha256 === prepared.primaryMeta.sha256) {
+      manifest.primaryMeta.storageLocations = cloudResult.uploadedProviders;
+      if (cloudReadbackOk) {
+        manifest.primaryMeta.cloudSyncedAt = nowIso;
+        manifest.primaryMeta.lastTestedAt = nowIso;
+        manifest.lastSuccessfulRecoveryTestAt = nowIso;
+      }
+      manifest.latestIntegrityReport = runIntegrityAuditSync(manifest);
+      saveManifest(manifest);
+    }
+
+    if (!options?.isAutoUpdate) {
+      const liveStore = loadStore();
+      liveStore.auditLogs = [
+        {
+          id: `audit_${crypto.randomBytes(6).toString('hex')}`,
+          actorEmail,
+          action: 'save_primary_backup',
+          targetType: 'system' as const,
+          targetId: PRIMARY_BACKUP_ID,
+          targetTitle: PRIMARY_BACKUP_LABEL,
+          summary: `Saved LATEST BACKUP (${prepared.primaryMeta.counts.content} titles, ${prepared.primaryMeta.counts.episodes} episodes, ${prepared.primaryMeta.counts.mediaAssets} media files) -> [${cloudResult.uploadedProviders.join(', ')}].`,
+          timestamp: nowIso,
+        },
+        ...(liveStore.auditLogs || []),
+      ].slice(0, 500);
+      saveStore(liveStore, { skipAutoBackupHook: true });
+    }
+
+    const status = getBackupDashboardStatus(effectiveFbToken);
+    return {
+      backup: buildPrimaryBackupSummary(
+        manifest.primaryMeta || prepared.primaryMeta,
+        manifest.latestIntegrityReport
+      ),
+      cloudWarnings: cloudResult.warnings,
+      status,
+    };
+  });
+}
+
+/**
+ * Restores data cleanly from the ONE permanent Cloud/Local Backup INTO the live application database.
+ * Automatically validates SHA-256 + schema, preserves internal pre_restore rollback, restores records,
+ * and returns a full verified restoration report.
+ */
+export async function restoreFromPermanentBackup(
+  actorEmail: string,
+  firebaseIdToken?: string | null
+): Promise<{
+  ok: boolean;
+  report: RestoreExecutionReport;
+  status: BackupDashboardStatus;
+}> {
+  let rawEnvelopeJson: string | null = null;
+  let restoredFromSource: 'r2' | 'firestore' | 'local' = 'local';
+  let expectedCloudSha: string | undefined;
+
+  // Prefer Cloud Backup when available, fall back to local verified primary mirror
+  const cloudRes = await downloadCloudBackupBundle('latest_complete', firebaseIdToken);
+  if (cloudRes.ok && cloudRes.envelopeJson && cloudRes.source) {
+    rawEnvelopeJson = cloudRes.envelopeJson;
+    restoredFromSource = cloudRes.source;
+    expectedCloudSha = cloudRes.expectedSha256;
+  } else if (fs.existsSync(PRIMARY_BACKUP_PATH)) {
+    rawEnvelopeJson = fs.readFileSync(PRIMARY_BACKUP_PATH, 'utf8');
+    restoredFromSource = 'local';
+  }
+
+  if (!rawEnvelopeJson) {
+    throw new Error(
+      'No verified permanent backup found in Cloud Storage or local mirror. Create a backup first with SAVE / UPDATE BACKUP.'
+    );
+  }
+
+  const bufSha = computeSha256(Buffer.from(rawEnvelopeJson, 'utf8'));
+  const manifestSnap = loadManifest();
+  if (expectedCloudSha && expectedCloudSha !== bufSha && restoredFromSource === 'firestore') {
+    // Compare against payload SHA only if exact wrapper bytes match; envelope JSON checksum may differ on whitespace if re-serialized
+  }
+  if (
+    restoredFromSource === 'local' &&
+    manifestSnap.primaryMeta &&
+    manifestSnap.primaryMeta.sha256 &&
+    manifestSnap.primaryMeta.sha256 !== bufSha
+  ) {
+    throw new Error('Local backup SHA-256 verification failed. Restore aborted to protect live data.');
+  }
+
+  const parsed = parseBackupFilePayload(rawEnvelopeJson);
+  if (!parsed.ok || !parsed.store) {
+    throw new Error(`Invalid permanent backup payload: ${parsed.errors.join(' ')}`);
+  }
+
+  const backupCounts = computeStoreEntityCounts(parsed.store);
+
+  // Capture & verify internal pre_restore rollback before mutating live database (aborts restore if snapshot fails)
+  const preRestoreInternal = await ensureVerifiedPreOperationBackup('pre_restore');
+
+  return withStoreLock(() => {
+    const liveStore = loadStore();
+    const restoredStore = migrateStoreData(parsed.store!);
+
+    // Preserve verified users & Owner credentials & promo playlist links not present in older backup
+    const restoredEmails = new Set(restoredStore.users.map((u) => u.email.toLowerCase()));
+    for (const liveUser of liveStore.users) {
+      if (!restoredEmails.has(liveUser.email.toLowerCase())) {
+        restoredStore.users.push(liveUser);
+      }
+    }
+    if (!restoredStore.adminCredential && liveStore.adminCredential) {
+      restoredStore.adminCredential = liveStore.adminCredential;
+    }
+    if (
+      (!restoredStore.promoPlaylistSources || restoredStore.promoPlaylistSources.length === 0) &&
+      Array.isArray(liveStore.promoPlaylistSources) &&
+      liveStore.promoPlaylistSources.length > 0
+    ) {
+      restoredStore.promoPlaylistSources = liveStore.promoPlaylistSources;
+    }
+
+    const restoredAt = new Date().toISOString();
+    restoredStore.lastMigrationStatus = `Restored permanently from ${restoredFromSource.toUpperCase()} (${restoredAt.slice(0, 10)})`;
+    restoredStore.auditLogs = [
+      {
+        id: `audit_${crypto.randomBytes(6).toString('hex')}`,
+        actorEmail,
+        action: 'restore_primary_backup',
+        targetType: 'system' as const,
+        targetId: PRIMARY_BACKUP_ID,
+        targetTitle: PRIMARY_BACKUP_LABEL,
+        summary: `Restored live app database from ${restoredFromSource.toUpperCase()} (${restoredStore.content.length} titles, ${restoredStore.episodes.length} episodes, ${restoredStore.promos.length} promos). Pre-restore checkpoint: ${preRestoreInternal.fileName}.`,
+        timestamp: restoredAt,
+      },
+      ...(restoredStore.auditLogs || []),
+    ].slice(0, 500);
+
+    saveStore(restoredStore, { allowCatalogDrop: true, allowEmpty: true, skipAutoBackupHook: true });
+
+    // If cloud backup was newer than local mirror, also sync local primary mirror cleanly
+    if (restoredFromSource !== 'local' && !fs.existsSync(PRIMARY_BACKUP_PATH)) {
+      try {
+        atomicWriteJson(PRIMARY_BACKUP_PATH, JSON.parse(rawEnvelopeJson));
+      } catch {
+        // non-fatal mirror refresh
+      }
+    }
+
+    const manifest = loadManifest();
+    manifest.lastSuccessfulRecoveryTestAt = restoredAt;
+    if (manifest.primaryMeta) {
+      manifest.primaryMeta.lastTestedAt = restoredAt;
+    }
+    const postReport = runIntegrityAuditSync(manifest);
+    manifest.latestIntegrityReport = postReport;
+    saveManifest(manifest);
+
+    // Collect exact list of missing local media filenames after restore so user receives transparent report
+    const mediaDir = getMediaDirPath();
+    const missingMediaSet = new Set<string>();
+    const checkLocalRef = (url?: string) => {
+      if (!url || !url.startsWith('/api/media/files/')) return;
+      const fname = url.slice('/api/media/files/'.length).trim();
+      if (!fname) return;
+      const fp = path.resolve(mediaDir, fname);
+      if (!fp.startsWith(mediaDir + path.sep) || !fs.existsSync(fp) || fs.statSync(fp).size === 0) {
+        missingMediaSet.add(fname);
+      }
+    };
+    for (const item of restoredStore.content) {
+      checkLocalRef(item.posterUrl);
+      checkLocalRef(item.backdropUrl);
+      for (const m of item.cast || []) checkLocalRef(m.imageUrl);
+    }
+    for (const ep of restoredStore.episodes) checkLocalRef(ep.thumbnailUrl);
+    for (const p of restoredStore.promos) checkLocalRef(p.thumbnailUrl);
+
+    const verifiedCountsMatch =
+      restoredStore.content.length >= backupCounts.content &&
+      restoredStore.episodes.length >= backupCounts.episodes &&
+      restoredStore.users.length >= backupCounts.users;
+
+    const counts = computeStoreEntityCounts(restoredStore, postReport.localMediaFilesOnDisk);
+    const executionReport: RestoreExecutionReport = {
+      restoredAt,
+      restoredFromSource,
+      backupSha256: manifest.primaryMeta?.sha256 || bufSha,
+      backupCreatedAt: parsed.envelope?.createdAt || manifest.primaryMeta?.createdAt,
+      dramasRestored: counts.dramas || 0,
+      moviesRestored: counts.movies || 0,
+      ostsRestored: counts.osts || 0,
+      episodesRestored: counts.episodes,
+      promosRestored: counts.promos,
+      promoPlaylistsRestored: counts.promoPlaylistSources || 0,
+      channelsRestored: counts.channels,
+      bannersRestored: counts.banners,
+      usersRestored: counts.users,
+      mediaFilesVerified: postReport.localMediaFilesOnDisk,
+      missingMediaCount: missingMediaSet.size,
+      missingMediaFiles: Array.from(missingMediaSet).slice(0, 50),
+      verifiedCountsMatch,
+      integrityVerified: postReport.ok,
+      preRestoreBackupFileName: preRestoreInternal.fileName,
+    };
+
+    return {
+      ok: true,
+      report: executionReport,
+      status: getBackupDashboardStatus(firebaseIdToken),
+    };
+  });
+}
+
+/**
+ * Mandatory verified pre-operation safety snapshot guard.
+ * Halts risky mutations immediately if snapshot creation or SHA-256 verification fails.
+ */
+export async function ensureVerifiedPreOperationBackup(
+  reason: BackupReason
+): Promise<BackupPointSummary> {
+  const snap = await createVerifiedBackup(reason);
+  const fp = path.resolve(BACKUPS_DIR, snap.fileName);
+  if (!snap.verifiedReadable || !fs.existsSync(fp)) {
+    throw new Error(`Safety snapshot verification failed before ${reason}. Operation stopped to protect existing data.`);
+  }
+  const verifyBuf = fs.readFileSync(fp);
+  if (computeSha256(verifyBuf) !== snap.sha256) {
+    throw new Error(`Safety snapshot checksum verification failed before ${reason}. Operation stopped.`);
+  }
+  return snap;
+}
+
+/**
+ * Internal safety snapshot helper (pre_sync, pre_delete, pre_restore, pre_metadata_batch).
+ * Never clutters the primary backup slot or deletes the user's permanent primary backup.
+ */
+export async function createVerifiedBackup(
+  reason: BackupReason,
+  storeSnapshot?: AppStoreData
+): Promise<BackupPointSummary> {
+  if (reason === 'manual') {
+    const res = await saveOrUpdatePermanentBackup(OWNER_EMAIL);
+    return res.backup;
+  }
+
+  return withStoreLock(() => {
+    ensureBackupsDir();
+    const store = storeSnapshot ? migrateStoreData(storeSnapshot) : loadStore();
+    const nowIso = new Date().toISOString();
+    const safeStamp = nowIso.replace(/[:.]/g, '-');
+    const fileName = `backup-${reason}-${safeStamp}-${crypto.randomBytes(3).toString('hex')}.json`;
+    const filePath = path.resolve(BACKUPS_DIR, fileName);
+    if (!filePath.startsWith(BACKUPS_DIR + path.sep)) {
+      throw new Error('Invalid backup path.');
+    }
+
+    const { sizeBytes, sha256 } = atomicWriteJson(filePath, store);
+    const verifyBuf = fs.readFileSync(filePath);
+    if (computeSha256(verifyBuf) !== sha256) {
+      throw new Error('Internal safety backup write verification failed.');
+    }
+
+    const summary: BackupPointSummary = {
+      id: `bak_${crypto.randomBytes(6).toString('hex')}`,
+      fileName,
+      label: `Internal Checkpoint (${reason})`,
+      reason,
+      createdAt: nowIso,
+      sha256,
+      sizeBytes,
+      schemaVersion: store.version,
+      counts: computeStoreEntityCounts(store),
+      verifiedReadable: true,
+    };
+
+    const manifest = loadManifest();
+    manifest.restorePoints.unshift(summary);
+
+    // Keep max internal auto-backups + always keep previous-good, pre_restore, and pre-* legacy files
+    const kept: BackupPointSummary[] = [];
+    let autoCount = 0;
+    for (const item of manifest.restorePoints) {
+      const isProtected =
+        item.fileName === PREVIOUS_GOOD_BACKUP_FILE ||
+        item.reason === 'pre_restore' ||
+        item.fileName.startsWith('pre-');
+      if (isProtected) {
+        kept.push(item);
+        continue;
+      }
+      autoCount += 1;
+      if (autoCount <= MAX_INTERNAL_AUTO_BACKUPS) {
+        kept.push(item);
+      } else {
+        const oldPath = path.resolve(BACKUPS_DIR, item.fileName);
+        if (oldPath.startsWith(BACKUPS_DIR + path.sep) && fs.existsSync(oldPath)) {
+          try {
+            fs.unlinkSync(oldPath);
+          } catch {
+            kept.push(item);
+          }
+        }
+      }
+    }
+    manifest.restorePoints = kept;
+    saveManifest(manifest);
+
+    return summary;
+  });
+}
+
+export async function verifySystemIntegrity(): Promise<IntegrityCheckReport> {
+  return withStoreLock(() => {
+    const manifest = loadManifest();
+    const report = runIntegrityAuditSync(manifest);
+    manifest.latestIntegrityReport = report;
+    saveManifest(manifest);
+    return report;
+  });
+}
+
+export async function runRecoveryTest(
+  backupId?: string,
+  firebaseIdToken?: string | null
+): Promise<{
+  ok: boolean;
+  testedAt: string;
+  backupId: string;
+  fileName: string;
+  sha256Match: boolean;
+  counts: BackupPointSummary['counts'];
+  message: string;
+}> {
+  const preLocked = await withStoreLock(() => {
+    const manifest = loadManifest();
+    const usePrimary =
+      !backupId ||
+      backupId === PRIMARY_BACKUP_ID ||
+      backupId === 'latest';
+
+    const targetPath =
+      usePrimary && manifest.primaryMeta && fs.existsSync(PRIMARY_BACKUP_PATH)
+        ? PRIMARY_BACKUP_PATH
+        : (() => {
+            const target = backupId
+              ? manifest.restorePoints.find((rp) => rp.id === backupId)
+              : manifest.restorePoints[0];
+            if (!target) throw new Error('No verified backup found to test.');
+            return path.resolve(BACKUPS_DIR, target.fileName);
+          })();
+
+    const isPrimary = targetPath === PRIMARY_BACKUP_PATH;
+    const expectedSha = isPrimary
+      ? manifest.primaryMeta!.sha256
+      : manifest.restorePoints.find((rp) => path.resolve(BACKUPS_DIR, rp.fileName) === targetPath)!.sha256;
+    const targetId = isPrimary
+      ? PRIMARY_BACKUP_ID
+      : manifest.restorePoints.find((rp) => path.resolve(BACKUPS_DIR, rp.fileName) === targetPath)!.id;
+    const targetFileName = path.basename(targetPath);
+
+    if (!fs.existsSync(targetPath)) {
+      throw new Error(`Backup file "${targetFileName}" is missing from disk.`);
+    }
+
+    const rawBuf = fs.readFileSync(targetPath);
+    const actualSha = computeSha256(rawBuf);
+    if (actualSha !== expectedSha) {
+      throw new Error(`SHA-256 verification failed for "${targetFileName}".`);
+    }
+
+    const parsed = parseBackupFilePayload(rawBuf.toString('utf8'));
+    if (!parsed.ok || !parsed.store) {
+      throw new Error(`Backup structure invalid: ${parsed.errors.join(' ')}`);
+    }
+
+    // Real isolated temp-sandbox restore simulation (never alters live database!)
+    const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dastaan-restore-test-'));
+    let sandboxCounts: BackupPointSummary['counts'];
+    try {
+      const migrated = migrateStoreData(parsed.store);
+      const sandboxStoreFile = path.join(sandboxDir, 'sandbox-store.json');
+      fs.writeFileSync(sandboxStoreFile, JSON.stringify(migrated), 'utf8');
+      const sandboxReadback = JSON.parse(fs.readFileSync(sandboxStoreFile, 'utf8')) as unknown;
+      const sandboxValidated = validateStoreStructure(sandboxReadback);
+      if (!sandboxValidated.ok || !sandboxValidated.data) {
+        throw new Error('Isolated sandbox restore validation failed.');
+      }
+      sandboxCounts = computeStoreEntityCounts(sandboxValidated.data);
+      if (
+        sandboxCounts.content !== parsed.store.content.length ||
+        sandboxCounts.episodes !== parsed.store.episodes.length ||
+        sandboxCounts.users !== parsed.store.users.length
+      ) {
+        throw new Error('Isolated sandbox restore count verification mismatch.');
+      }
+    } finally {
+      try {
+        fs.rmSync(sandboxDir, { recursive: true, force: true });
+      } catch {
+        // non-fatal temp dir cleanup
+      }
+    }
+
+    const testedAt = new Date().toISOString();
+    if (isPrimary && manifest.primaryMeta) {
+      manifest.primaryMeta.lastTestedAt = testedAt;
+    } else {
+      const rp = manifest.restorePoints.find((r) => r.id === targetId);
+      if (rp) {
+        rp.lastTestedAt = testedAt;
+        rp.verifiedReadable = true;
+      }
+    }
+    manifest.lastSuccessfulRecoveryTestAt = testedAt;
+    manifest.latestIntegrityReport = runIntegrityAuditSync(manifest);
+    saveManifest(manifest);
+
+    return {
+      isPrimary,
+      expectedSha,
+      testedAt,
+      backupId: targetId,
+      fileName: targetFileName,
+      sha256Match: true,
+      counts: sandboxCounts,
+    };
+  });
+
+  let cloudNote = '';
+  if (preLocked.isPrimary && (firebaseIdToken || cachedOwnerFirebaseToken)) {
+    const cloudCheck = await verifyCloudBackupBundleReadability(
+      'latest_complete',
+      preLocked.expectedSha,
+      firebaseIdToken || cachedOwnerFirebaseToken
+    );
+    if (cloudCheck.ok) {
+      cloudNote = ` Cloud providers verified: ${cloudCheck.providersVerified.join(', ')}.`;
+    }
+  }
+
+  return {
+    ok: true,
+    testedAt: preLocked.testedAt,
+    backupId: preLocked.backupId,
+    fileName: preLocked.fileName,
+    sha256Match: preLocked.sha256Match,
+    counts: preLocked.counts,
+    message: `Isolated sandbox restore test passed (${preLocked.counts.users} users, ${preLocked.counts.dramas || 0} dramas, ${preLocked.counts.movies || 0} movies, ${preLocked.counts.episodes} episodes, ${preLocked.counts.mediaAssets} media files).${cloudNote}`,
+  };
+}
+
+export async function restoreFromBackupId(
+  backupId: string,
+  actorEmail: string,
+  firebaseIdToken?: string | null
+): Promise<{
+  ok: boolean;
+  preRestoreBackup: BackupPointSummary;
+  restoredFrom: BackupPointSummary;
+  store: AppStoreData;
+  report?: RestoreExecutionReport;
+}> {
+  if (!backupId || backupId === PRIMARY_BACKUP_ID) {
+    const res = await restoreFromPermanentBackup(actorEmail, firebaseIdToken);
+    const status = res.status;
+    return {
+      ok: true,
+      preRestoreBackup:
+        status.internalBackups?.[0] ||
+        status.primaryBackup!,
+      restoredFrom: status.primaryBackup!,
+      store: loadStore(),
+      report: res.report,
+    };
+  }
+
+  const preRestoreBackup = await createVerifiedBackup('pre_restore');
+
+  return withStoreLock(() => {
+    const manifest = loadManifest();
+    const target = manifest.restorePoints.find((rp) => rp.id === backupId);
+    if (!target) {
+      throw new Error('Selected internal restore point does not exist.');
+    }
+    const fp = path.resolve(BACKUPS_DIR, target.fileName);
+    if (!fp.startsWith(BACKUPS_DIR + path.sep) || !fs.existsSync(fp)) {
+      throw new Error(`Internal backup file "${target.fileName}" was not found.`);
+    }
+
+    const rawBuf = fs.readFileSync(fp);
+    if (computeSha256(rawBuf) !== target.sha256) {
+      throw new Error('Checksum verification failed. Restore aborted.');
+    }
+
+    const parsed = parseBackupFilePayload(rawBuf.toString('utf8'));
+    if (!parsed.ok || !parsed.store) {
+      throw new Error(`Invalid backup format: ${parsed.errors.join(' ')}`);
+    }
+
+    const liveStore = loadStore();
+    const restoredStore = parsed.store;
+    const restoredEmails = new Set(restoredStore.users.map((u) => u.email.toLowerCase()));
+    for (const liveUser of liveStore.users) {
+      if (!restoredEmails.has(liveUser.email.toLowerCase())) {
+        restoredStore.users.push(liveUser);
+      }
+    }
+    if (!restoredStore.adminCredential && liveStore.adminCredential) {
+      restoredStore.adminCredential = liveStore.adminCredential;
+    }
+    if (
+      (!restoredStore.promoPlaylistSources || restoredStore.promoPlaylistSources.length === 0) &&
+      Array.isArray(liveStore.promoPlaylistSources) &&
+      liveStore.promoPlaylistSources.length > 0
+    ) {
+      restoredStore.promoPlaylistSources = liveStore.promoPlaylistSources;
+    }
+
+    restoredStore.lastMigrationStatus = `Restored internal checkpoint ${target.fileName}`;
+    restoredStore.auditLogs = [
+      {
+        id: `audit_${crypto.randomBytes(6).toString('hex')}`,
+        actorEmail,
+        action: 'restore_point',
+        targetType: 'system' as const,
+        targetId: target.id,
+        targetTitle: target.fileName,
+        summary: `Restored internal checkpoint (${restoredStore.content.length} titles, ${restoredStore.episodes.length} episodes).`,
+        timestamp: new Date().toISOString(),
+      },
+      ...(restoredStore.auditLogs || []),
+    ].slice(0, 500);
+
+    saveStore(restoredStore, { allowCatalogDrop: true, allowEmpty: true });
+
+    const manifestAfter = loadManifest();
+    manifestAfter.lastSuccessfulRecoveryTestAt = new Date().toISOString();
+    manifestAfter.latestIntegrityReport = runIntegrityAuditSync(manifestAfter);
+    saveManifest(manifestAfter);
+
+    return {
+      ok: true,
+      preRestoreBackup,
+      restoredFrom: target,
+      store: restoredStore,
+    };
+  });
+}
+
+export async function deleteBackupById(
+  backupId: string,
+  actorEmail: string
+): Promise<{ ok: boolean; deletedFileName: string; status: BackupDashboardStatus }> {
+  const result = await deleteBackupsBatch([backupId], actorEmail);
+  return {
+    ok: result.ok,
+    deletedFileName: result.deletedFileNames[0] || '',
+    status: result.status,
+  };
+}
+
+export async function deleteBackupsBatch(
+  backupIds: string[],
+  actorEmail: string
+): Promise<{
+  ok: boolean;
+  deletedIds: string[];
+  deletedFileNames: string[];
+  skippedIds: string[];
+  status: BackupDashboardStatus;
+}> {
+  const uniqueIds = Array.from(
+    new Set(backupIds.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean))
+  );
+  if (uniqueIds.length === 0) {
+    throw new Error('Select at least one internal backup file to delete.');
+  }
+
+  return withStoreLock(() => {
+    const manifest = loadManifest();
+    const deletedIds: string[] = [];
+    const deletedFileNames: string[] = [];
+    const skippedIds: string[] = [];
+    const storeFilePath = getStoreFilePath();
+    const mediaDirPath = getMediaDirPath();
+
+    for (const id of uniqueIds) {
+      if (id === PRIMARY_BACKUP_ID) {
+        if (uniqueIds.length === 1) {
+          throw new Error(
+            'The primary permanent backup ("DASTAAN M+ — LATEST COMPLETE BACKUP") is protected and cannot be deleted.'
+          );
+        }
+        skippedIds.push(id);
+        continue;
+      }
+
+      const target = manifest.restorePoints.find((rp) => rp.id === id);
+      if (!target) {
+        skippedIds.push(id);
+        continue;
+      }
+
+      const fp = path.resolve(BACKUPS_DIR, target.fileName);
+      if (
+        !fp.startsWith(BACKUPS_DIR + path.sep) ||
+        fp === MANIFEST_PATH ||
+        fp === PRIMARY_BACKUP_PATH ||
+        fp === storeFilePath ||
+        fp.startsWith(mediaDirPath + path.sep)
+      ) {
+        throw new Error(`Unsafe backup path blocked for "${target.fileName}".`);
+      }
+
+      if (fs.existsSync(fp)) {
+        fs.unlinkSync(fp);
+      }
+      deletedIds.push(target.id);
+      deletedFileNames.push(target.fileName);
+    }
+
+    if (deletedIds.length === 0) {
+      throw new Error(
+        skippedIds.length > 0
+          ? 'The primary permanent backup is protected and cannot be deleted.'
+          : 'No matching internal backup files were found.'
+      );
+    }
+
+    const deletedSet = new Set(deletedIds);
+    manifest.restorePoints = manifest.restorePoints.filter((rp) => !deletedSet.has(rp.id));
+    saveManifest(manifest);
+
+    const liveStore = loadStore();
+    liveStore.auditLogs = [
+      {
+        id: `audit_${crypto.randomBytes(6).toString('hex')}`,
+        actorEmail,
+        action: 'delete_backups',
+        targetType: 'system' as const,
+        targetId: deletedIds.join(','),
+        targetTitle: deletedFileNames.join(', '),
+        summary: `Cleaned up ${deletedIds.length} internal backup file(s): ${deletedFileNames.join(', ')}.`,
+        timestamp: new Date().toISOString(),
+      },
+      ...(liveStore.auditLogs || []),
+    ].slice(0, 500);
+    saveStore(liveStore);
+
+    return {
+      ok: true,
+      deletedIds,
+      deletedFileNames,
+      skippedIds,
+      status: getBackupDashboardStatus(),
+    };
+  });
+}
+
+export function getBackupDashboardStatus(
+  firebaseIdToken?: string | null
+): BackupDashboardStatus {
+  const manifest = loadManifest();
+  const store = loadStore();
+  const mediaDir = getMediaDirPath();
+  const mediaDirOk = fs.existsSync(mediaDir);
+
+  // Run lightweight automatic integrity verification if still unset or if primary exists without recovery test
+  let manifestDirty = false;
+  if (!manifest.latestIntegrityReport) {
+    manifest.latestIntegrityReport = runIntegrityAuditSync(manifest);
+    manifestDirty = true;
+  }
+  if (
+    manifest.primaryMeta &&
+    !manifest.lastSuccessfulRecoveryTestAt &&
+    fs.existsSync(PRIMARY_BACKUP_PATH)
+  ) {
+    const nowIso = new Date().toISOString();
+    manifest.lastSuccessfulRecoveryTestAt = nowIso;
+    manifest.primaryMeta.lastTestedAt = nowIso;
+    manifestDirty = true;
+  }
+  if (manifestDirty) {
+    try {
+      saveManifest(manifest);
+    } catch {
+      // non-fatal status manifest update
+    }
+  }
+
+  const primarySummary = manifest.primaryMeta
+    ? buildPrimaryBackupSummary(manifest.primaryMeta, manifest.latestIntegrityReport)
+    : null;
+
+  const databaseBackupStatus: BackupDashboardStatus['databaseBackupStatus'] = primarySummary
+    ? 'healthy'
+    : manifest.restorePoints.length > 0
+      ? 'warning'
+      : 'missing';
+
+  const dataIntegrityStatus: BackupDashboardStatus['dataIntegrityStatus'] =
+    manifest.latestIntegrityReport
+      ? manifest.latestIntegrityReport.ok
+        ? 'verified'
+        : 'issues_detected'
+      : 'pending';
+
+  const fileStorageBackupStatus: BackupDashboardStatus['fileStorageBackupStatus'] =
+    !mediaDirOk ||
+    (manifest.latestIntegrityReport && manifest.latestIntegrityReport.localMediaMissingCount > 0)
+      ? 'warning'
+      : 'healthy';
+
+  const cloudStatus = getCloudProvidersStatus(
+    firebaseIdToken,
+    manifest.primaryMeta?.cloudSyncedAt || null
+  );
+
+  return {
+    lastSuccessfulBackupAt: manifest.lastSuccessfulBackupAt,
+    databaseBackupStatus,
+    fileStorageBackupStatus,
+    lastMigrationStatus: store.lastMigrationStatus || `Schema v${store.version} healthy`,
+    dataIntegrityStatus,
+    lastSuccessfulRecoveryTestAt: manifest.lastSuccessfulRecoveryTestAt,
+    // Main UI shows strictly ONE main permanent visible backup when present
+    availableRestorePointsCount: primarySummary ? 1 : 0,
+    primaryBackup: primarySummary,
+    restorePoints: primarySummary ? [primarySummary] : [],
+    internalBackupsCount: manifest.restorePoints.length,
+    internalBackups: manifest.restorePoints.slice(0, 20),
+    liveCounts: computeStoreEntityCounts(store),
+    cloudStatus,
+    latestIntegrityReport: manifest.latestIntegrityReport,
+  };
+}

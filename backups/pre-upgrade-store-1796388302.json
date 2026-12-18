@@ -1,0 +1,419 @@
+{
+  "version": 1,
+  "adminCredential": null,
+  "users": [
+    {
+      "uid": "z2ULiBEmNygSazodbB6FSQKCjrw1",
+      "email": "livinglegend9800@gmail.com",
+      "displayName": "livinglegend9800",
+      "passwordHash": "",
+      "emailVerified": true,
+      "authProvider": "firebase_google",
+      "preferences": {
+        "language": "en",
+        "preferredQuality": "auto",
+        "preferredAudio": "Urdu",
+        "preferredSubtitle": "English",
+        "autoPlayNext": true,
+        "notifyNewEpisodes": true,
+        "notifyNewReleases": true,
+        "notifyPromos": true
+      },
+      "watchlist": [],
+      "history": [],
+      "createdAt": "2026-12-03T19:35:33.802Z",
+      "updatedAt": "2026-12-03T19:35:33.802Z"
+    },
+    {
+      "uid": "UPnYKMKWQugTD5kcTT8Y1dhaKQC2",
+      "email": "aicartoons2650@gmail.com",
+      "displayName": "aicartoons2650",
+      "passwordHash": "",
+      "emailVerified": true,
+      "authProvider": "firebase_google",
+      "preferences": {
+        "language": "en",
+        "preferredQuality": "auto",
+        "preferredAudio": "Urdu",
+        "preferredSubtitle": "English",
+        "autoPlayNext": true,
+        "notifyNewEpisodes": true,
+        "notifyNewReleases": true,
+        "notifyPromos": true
+      },
+      "watchlist": [],
+      "history": [],
+      "createdAt": "2026-12-03T19:39:26.489Z",
+      "updatedAt": "2026-12-03T19:39:26.489Z"
+    }
+  ],
+  "otps": [],
+  "content": [
+    {
+      "id": "demo_drama_1",
+      "type": "drama",
+      "title": "Demonstration Drama Showcase (Sample)",
+      "titleConfirmed": true,
+      "description": "Clearly labeled demonstration sample entry for testing Dastaan M+ adaptive HLS playback, episode switching, subtitles, and My List synchronization. Replace with verified broadcaster content via the Admin Verification Queue.",
+      "channelOrStudio": "Dastaan M+ Demo Feed",
+      "genres": [
+        "Drama",
+        "Family"
+      ],
+      "cast": [
+        {
+          "name": "Demonstration Actor A",
+          "role": "Lead"
+        },
+        {
+          "name": "Demonstration Actor B",
+          "role": "Supporting"
+        }
+      ],
+      "posterUrl": "/demo/poster-drama-sample.svg",
+      "backdropUrl": "/demo/backdrop-sample.svg",
+      "releaseStatus": "released",
+      "releaseDate": "2026-01-15",
+      "releaseDateConfirmed": true,
+      "releaseYear": 2026,
+      "releaseYearConfirmed": true,
+      "durationMinutes": 42,
+      "durationConfirmed": true,
+      "audioLanguages": [
+        "Urdu",
+        "English"
+      ],
+      "subtitleLanguages": [
+        "English",
+        "Urdu"
+      ],
+      "verificationStatus": "approved",
+      "isPublished": true,
+      "sourceReference": "Demonstration Sample — Official Mux Public HLS Test Stream",
+      "isDemonstration": true,
+      "isFeatured": true,
+      "isTrending": true,
+      "isRecommended": true,
+      "viewCount": 0,
+      "createdAt": "2026-12-03T19:41:24.811Z",
+      "updatedAt": "2026-12-03T19:41:24.811Z"
+    },
+    {
+      "id": "demo_movie_1",
+      "type": "movie",
+      "title": "Demonstration Feature Showcase (Sample)",
+      "titleConfirmed": true,
+      "description": "Clearly labeled demonstration feature film entry configured with an adaptive multi-bitrate HLS test stream for player verification.",
+      "channelOrStudio": "Dastaan M+ Demo Studio",
+      "genres": [
+        "Action",
+        "Thriller"
+      ],
+      "cast": [
+        {
+          "name": "Demonstration Performer",
+          "role": "Protagonist"
+        }
+      ],
+      "posterUrl": "/demo/poster-movie-sample.svg",
+      "backdropUrl": "/demo/backdrop-sample.svg",
+      "releaseStatus": "released",
+      "releaseDate": "2026-02-01",
+      "releaseDateConfirmed": true,
+      "releaseYear": 2026,
+      "releaseYearConfirmed": true,
+      "durationMinutes": 98,
+      "durationConfirmed": true,
+      "audioLanguages": [
+        "Urdu",
+        "English"
+      ],
+      "subtitleLanguages": [
+        "English"
+      ],
+      "source": {
+        "kind": "hls",
+        "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+        "availableQualities": [
+          "auto"
+        ],
+        "subtitles": [
+          {
+            "id": "sub_en_demo",
+            "label": "English (Demo)",
+            "lang": "en",
+            "src": "/demo/sample-en.vtt"
+          }
+        ],
+        "audioTracks": [
+          {
+            "id": "aud_orig",
+            "label": "Original Audio",
+            "lang": "en"
+          }
+        ]
+      },
+      "verificationStatus": "approved",
+      "isPublished": true,
+      "sourceReference": "Demonstration Sample — Official Mux Public HLS Test Stream",
+      "isDemonstration": true,
+      "isFeatured": false,
+      "isTrending": true,
+      "isRecommended": true,
+      "viewCount": 0,
+      "createdAt": "2026-12-03T19:41:24.811Z",
+      "updatedAt": "2026-12-03T19:41:24.811Z"
+    },
+    {
+      "id": "demo_upcoming_1",
+      "type": "drama",
+      "title": "Demonstration Upcoming Release (Sample)",
+      "titleConfirmed": true,
+      "description": "Sample upcoming series demonstrating confirmed release countdowns in Coming Soon & Upcoming.",
+      "channelOrStudio": "Dastaan M+ Demo Studio",
+      "genres": [
+        "Romance",
+        "Drama"
+      ],
+      "cast": [],
+      "posterUrl": "/demo/poster-upcoming-sample.svg",
+      "backdropUrl": "/demo/backdrop-sample.svg",
+      "releaseStatus": "upcoming",
+      "releaseDate": "2026-12-08",
+      "releaseDateConfirmed": true,
+      "audioLanguages": [
+        "Urdu"
+      ],
+      "subtitleLanguages": [
+        "English"
+      ],
+      "verificationStatus": "approved",
+      "isPublished": true,
+      "sourceReference": "Demonstration Sample Entry",
+      "isDemonstration": true,
+      "viewCount": 0,
+      "createdAt": "2026-12-03T19:41:24.811Z",
+      "updatedAt": "2026-12-03T19:41:24.811Z"
+    }
+  ],
+  "episodes": [
+    {
+      "id": "demo_ep_1",
+      "contentId": "demo_drama_1",
+      "seasonNumber": 1,
+      "episodeNumber": 1,
+      "episodeNumberConfirmed": true,
+      "title": "Episode 1 — Demonstration Stream",
+      "titleConfirmed": true,
+      "description": "First demonstration episode using adaptive HLS test stream.",
+      "thumbnailUrl": "/demo/backdrop-sample.svg",
+      "durationMinutes": 10,
+      "durationConfirmed": true,
+      "releaseDate": "2026-01-15",
+      "releaseDateConfirmed": true,
+      "releaseStatus": "released",
+      "source": {
+        "kind": "hls",
+        "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+        "availableQualities": [
+          "auto"
+        ],
+        "subtitles": [
+          {
+            "id": "sub_ep1_en",
+            "label": "English (Demo)",
+            "lang": "en",
+            "src": "/demo/sample-en.vtt"
+          }
+        ],
+        "audioTracks": [
+          {
+            "id": "aud_1",
+            "label": "Original Audio",
+            "lang": "en"
+          }
+        ]
+      },
+      "verificationStatus": "approved",
+      "isPublished": true,
+      "sourceReference": "Demonstration Sample — Mux HLS Test Stream",
+      "isDemonstration": true,
+      "viewCount": 0,
+      "updatedAt": "2026-12-03T19:41:24.811Z"
+    },
+    {
+      "id": "demo_ep_2",
+      "contentId": "demo_drama_1",
+      "seasonNumber": 1,
+      "episodeNumber": 2,
+      "episodeNumberConfirmed": true,
+      "title": "Episode 2 — Demonstration Follow-Up",
+      "titleConfirmed": true,
+      "description": "Second demonstration episode to test Previous/Next episode switching.",
+      "thumbnailUrl": "/demo/backdrop-sample.svg",
+      "durationMinutes": 10,
+      "durationConfirmed": true,
+      "releaseDate": "2026-01-22",
+      "releaseDateConfirmed": true,
+      "releaseStatus": "released",
+      "source": {
+        "kind": "hls",
+        "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+        "availableQualities": [
+          "auto"
+        ],
+        "subtitles": [
+          {
+            "id": "sub_ep2_en",
+            "label": "English (Demo)",
+            "lang": "en",
+            "src": "/demo/sample-en.vtt"
+          }
+        ],
+        "audioTracks": [
+          {
+            "id": "aud_2",
+            "label": "Original Audio",
+            "lang": "en"
+          }
+        ]
+      },
+      "verificationStatus": "approved",
+      "isPublished": true,
+      "sourceReference": "Demonstration Sample — Mux HLS Test Stream",
+      "isDemonstration": true,
+      "viewCount": 0,
+      "updatedAt": "2026-12-03T19:41:24.811Z"
+    }
+  ],
+  "promos": [
+    {
+      "id": "demo_promo_1",
+      "contentId": "demo_drama_1",
+      "dramaTitle": "Demonstration Drama Showcase (Sample)",
+      "episodeNumber": 3,
+      "episodeNumberConfirmed": true,
+      "title": "Episode 3 Promo (Demonstration)",
+      "description": "Sample upcoming episode promo demonstrating scheduled episode promo cards.",
+      "thumbnailUrl": "/demo/backdrop-sample.svg",
+      "releaseDate": "2026-12-08",
+      "releaseDateConfirmed": true,
+      "releaseStatus": "upcoming",
+      "verificationStatus": "approved",
+      "isPublished": true,
+      "sourceReference": "Demonstration Sample Promo",
+      "isDemonstration": true,
+      "updatedAt": "2026-12-03T19:41:24.811Z"
+    }
+  ],
+  "channels": [
+    {
+      "id": "demo_ch_1",
+      "name": "Demo Live Test Stream",
+      "logoUrl": "/demo/channel-sample.svg",
+      "category": "Demonstration",
+      "isLive": true,
+      "streamSource": {
+        "kind": "hls",
+        "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+        "availableQualities": [
+          "auto"
+        ],
+        "subtitles": [],
+        "audioTracks": []
+      },
+      "verificationStatus": "approved",
+      "isPublished": true,
+      "sourceReference": "Demonstration Sample — Mux HLS Test Stream",
+      "isDemonstration": true,
+      "updatedAt": "2026-12-03T19:41:24.811Z"
+    },
+    {
+      "id": "demo_ch_2",
+      "name": "Unconfigured Channel (Demo)",
+      "logoUrl": "/demo/channel-sample.svg",
+      "category": "Demonstration",
+      "isLive": false,
+      "streamSource": {
+        "kind": "none",
+        "url": "",
+        "availableQualities": [],
+        "subtitles": [],
+        "audioTracks": []
+      },
+      "verificationStatus": "approved",
+      "isPublished": true,
+      "sourceReference": "Demonstration Sample — Unavailable Stream Test",
+      "isDemonstration": true,
+      "updatedAt": "2026-12-03T19:41:24.811Z"
+    }
+  ],
+  "notifications": [],
+  "auditLogs": [
+    {
+      "id": "audit_6def0b748c4346dc",
+      "actorEmail": "livinglegend9800@gmail.com",
+      "action": "seed_demonstration",
+      "targetType": "system",
+      "targetId": "demo",
+      "targetTitle": "Demonstration Showcase",
+      "summary": "Loaded clearly-labeled demonstration samples for playback testing.",
+      "timestamp": "2026-12-03T19:41:30.277Z"
+    },
+    {
+      "id": "audit_8f4ec7a51121465d",
+      "actorEmail": "livinglegend9800@gmail.com",
+      "action": "seed_demonstration",
+      "targetType": "system",
+      "targetId": "demo",
+      "targetTitle": "Demonstration Showcase",
+      "summary": "Loaded clearly-labeled demonstration samples for playback testing.",
+      "timestamp": "2026-12-03T19:41:30.100Z"
+    },
+    {
+      "id": "audit_e01c87d34fdd4662",
+      "actorEmail": "livinglegend9800@gmail.com",
+      "action": "seed_demonstration",
+      "targetType": "system",
+      "targetId": "demo",
+      "targetTitle": "Demonstration Showcase",
+      "summary": "Loaded clearly-labeled demonstration samples for playback testing.",
+      "timestamp": "2026-12-03T19:41:28.846Z"
+    },
+    {
+      "id": "audit_762e95cd5cf14f10",
+      "actorEmail": "livinglegend9800@gmail.com",
+      "action": "seed_demonstration",
+      "targetType": "system",
+      "targetId": "demo",
+      "targetTitle": "Demonstration Showcase",
+      "summary": "Loaded clearly-labeled demonstration samples for playback testing.",
+      "timestamp": "2026-12-03T19:41:28.452Z"
+    },
+    {
+      "id": "audit_72ccfb470fc144a1",
+      "actorEmail": "livinglegend9800@gmail.com",
+      "action": "seed_demonstration",
+      "targetType": "system",
+      "targetId": "demo",
+      "targetTitle": "Demonstration Showcase",
+      "summary": "Loaded clearly-labeled demonstration samples for playback testing.",
+      "timestamp": "2026-12-03T19:41:26.641Z"
+    },
+    {
+      "id": "audit_eeaebac569724aae",
+      "actorEmail": "livinglegend9800@gmail.com",
+      "action": "seed_demonstration",
+      "targetType": "system",
+      "targetId": "demo",
+      "targetTitle": "Demonstration Showcase",
+      "summary": "Loaded clearly-labeled demonstration samples for playback testing.",
+      "timestamp": "2026-12-03T19:41:24.811Z"
+    }
+  ],
+  "analytics": {
+    "guestSessions": 0,
+    "totalPlays": 0,
+    "recentPlayEvents": []
+  }
+}

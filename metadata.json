@@ -1,0 +1,6 @@
+{
+  "name": "Dastaan M+",
+  "description": "Dastaan M+ is a modern OTT streaming platform for verified dramas, movies, live TV channels, and upcoming releases.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

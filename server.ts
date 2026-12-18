@@ -1,0 +1,6966 @@
+import 'dotenv/config';
+import { execFile } from 'child_process';
+import crypto from 'crypto';
+import express, { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import { isSmtpConfigured, sendVerificationEmail, verifySmtpConnection } from './server/email';
+import {
+  copyUrlToCloudflareStream,
+  createCloudflareDirectUpload,
+  deleteCloudflareVideo,
+  extractCloudflareUid,
+  getCloudflareVideoPlayback,
+  isCloudflareConfigured,
+  listCloudflareVideos,
+  validateVideoSource,
+} from './server/cloudflare';
+import {
+  classifyPromoCategory,
+  evaluateDramaStaleOnAirReview,
+  extractDramaNameFromPromoTitle,
+  getCompleteAutoSyncJob,
+  inferDramaReleaseStatus,
+  listCompleteAutoSyncJobs,
+  pauseCompleteAutoSyncJob,
+  PROMO_INITIAL_CUTOFF_DATE,
+  resumeCompleteAutoSyncJob,
+  retryFailedCompleteAutoSyncTasks,
+  startCompleteAutoSyncJob,
+} from './server/autoSync';
+import {
+  deleteBackupById,
+  deleteBackupsBatch,
+  ensureVerifiedPreOperationBackup,
+  getBackupDashboardStatus,
+  restoreFromBackupId,
+  restoreFromPermanentBackup,
+  runRecoveryTest,
+  saveOrUpdatePermanentBackup,
+  setCachedOwnerFirebaseToken,
+  verifySystemIntegrity,
+} from './server/backup';
+import {
+  healLocalMediaFilenameFromStore,
+  persistContentAssets,
+  persistEpisodeThumbnail,
+  recoverMissingLocalMediaFromStore,
+  resolveLocalMediaVariant,
+} from './server/mediaStorage';
+import {
+  detectCanonicalPakistaniChannel,
+  lookupVerifiedDramaMetadata,
+  normalizeMediaTitle,
+  recoverDramaMetadata,
+} from './server/metadata';
+import {
+  classifyYouTubePlaylistTitle,
+  cleanYouTubeThumbnailUrl,
+  discoverChannelDramaPlaylists,
+  enrichPlaylistPublishedDates,
+  fetchAuthorizedPlaylistUrl,
+  fetchYouTubeVideoDescription,
+  getPlaylistFetchJob,
+  isShortOrNonEpisodeVideo,
+  lookupOfficialTmdbMetadata,
+  retryPlaylistFetchJob,
+  startPlaylistFetchJob,
+  testYouTubeDataApiKey,
+  type DiscoveredPlaylistItem,
+} from './server/playlist';
+
+interface FirebaseAppletConfig {
+  projectId?: string;
+  apiKey?: string;
+  authDomain?: string;
+  firestoreDatabaseId?: string;
+}
+
+function loadFirebaseConfig(): FirebaseAppletConfig | null {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = fs.readFileSync(cfgPath, 'utf8');
+    const parsed = JSON.parse(raw) as FirebaseAppletConfig;
+    return parsed?.projectId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+import {
+  checkRateLimit,
+  cleanEnvSecret,
+  generateSixDigitCode,
+  hashOtpCode,
+  hashPassword,
+  signSessionToken,
+  validateSafeExternalUrl,
+  verifyFirebaseIdToken,
+  verifyPassword,
+  verifySessionToken,
+} from './server/security';
+import {
+  AppStoreData,
+  loadStore,
+  registerCatalogChangeHook,
+  saveStore,
+  StoredUser,
+  validateStoreStructure,
+  withStoreLock,
+} from './server/store';
+import type {
+  AuditLogEntry,
+  Episode,
+  LiveChannel,
+  MediaContent,
+  MediaSourceConfig,
+  MetadataRecoveryCandidate,
+  MetadataRecoveryDraft,
+  NotificationItem,
+  PromoCategory,
+  PromoPlaylistSource,
+  ReleaseStatus,
+  UpcomingPromo,
+  UploadJobItem,
+  UploadJobMode,
+  UserPreferences,
+} from './src/types';
+
+const PORT = Number(process.env.PORT || 3000);
+const DEFAULT_ADMIN_EMAILS = ['livinglegend9800@gmail.com'];
+
+function getConfiguredAdminEmails(): string[] {
+  const fromEnv = cleanEnvSecret(process.env.ADMIN_EMAILS)
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return Array.from(new Set([...DEFAULT_ADMIN_EMAILS, ...fromEnv]));
+}
+
+function isAuthorizedOwnerEmail(email?: string, emailVerified?: boolean): boolean {
+  if (!email || !emailVerified) return false;
+  return getConfiguredAdminEmails().includes(email.trim().toLowerCase());
+}
+
+function sanitizeMediaUrl(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return trimmed;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeCastMembers(rawCast: unknown): MediaContent['cast'] {
+  if (!Array.isArray(rawCast)) return [];
+  const seen = new Set<string>();
+  const clean: MediaContent['cast'] = [];
+  for (const entry of rawCast) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 120) : '';
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const role = typeof obj.role === 'string' && obj.role.trim() ? obj.role.trim().slice(0, 140) : undefined;
+    const imageUrl = sanitizeMediaUrl(obj.imageUrl) || undefined;
+    clean.push({
+      name,
+      ...(role ? { role } : {}),
+      ...(imageUrl ? { imageUrl } : {}),
+    });
+    if (clean.length >= 30) break;
+  }
+  return clean;
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const result: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = decodeURIComponent(part.slice(idx + 1).trim());
+    result[key] = val;
+  }
+  return result;
+}
+
+function setSessionCookie(req: Request, res: Response, name: string, token: string, maxAgeSec: number) {
+  const isHttps =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    process.env.NODE_ENV === 'production';
+  const attrs = [
+    `${name}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response, name: string) {
+  const isHttps =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    process.env.NODE_ENV === 'production';
+  const attrs = [`${name}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function verifyMutationOrigin(req: Request): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return true;
+  }
+  if (req.headers['x-requested-with'] === 'DastaanMPlus') {
+    return true;
+  }
+  const authHeader = req.headers.authorization;
+  if (authHeader?.startsWith('Bearer ')) {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  if (origin && host) {
+    try {
+      return new URL(origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function computeAutomaticReleaseStatus(
+  explicitStatus: ReleaseStatus,
+  releaseDate?: string,
+  releaseDateConfirmed?: boolean
+): ReleaseStatus {
+  // Always honor explicit admin editorial statuses: ON AIR, FINISHED, UPCOMING, DELAYED, RELEASED
+  if (
+    explicitStatus === 'on_air' ||
+    explicitStatus === 'finished' ||
+    explicitStatus === 'upcoming' ||
+    explicitStatus === 'delayed' ||
+    explicitStatus === 'released'
+  ) {
+    return explicitStatus;
+  }
+  if (!releaseDateConfirmed || !releaseDate) {
+    return explicitStatus || 'coming_soon';
+  }
+  const todayStr = new Date().toISOString().slice(0, 10);
+  if (releaseDate === todayStr) return 'releasing_today';
+  if (releaseDate > todayStr) return 'upcoming';
+  return 'on_air';
+}
+
+function isPlayableStatus(status?: ReleaseStatus): boolean {
+  return status === 'released' || status === 'on_air' || status === 'finished';
+}
+
+function isPubliclyVisible(item: {
+  verificationStatus: string;
+  isPublished: boolean;
+  scheduledPublishAt?: string;
+  expiresAt?: string;
+}): boolean {
+  if (item.verificationStatus !== 'approved' || !item.isPublished) return false;
+  const now = Date.now();
+  if (item.scheduledPublishAt) {
+    const schedMs = Date.parse(item.scheduledPublishAt);
+    if (!Number.isNaN(schedMs) && schedMs > now) return false;
+  }
+  if (item.expiresAt) {
+    const expMs = Date.parse(item.expiresAt);
+    if (!Number.isNaN(expMs) && expMs <= now) return false;
+  }
+  return true;
+}
+
+function defaultUserPreferences(): UserPreferences {
+  return {
+    language: 'en',
+    preferredQuality: 'auto',
+    preferredAudio: 'Urdu',
+    preferredSubtitle: 'English',
+    autoPlayNext: true,
+    notifyNewEpisodes: true,
+    notifyNewReleases: true,
+    notifyPromos: true,
+  };
+}
+
+function addAuditLog(
+  store: AppStoreData,
+  actorEmail: string,
+  action: string,
+  targetType: AuditLogEntry['targetType'],
+  targetId: string,
+  targetTitle: string,
+  summary: string
+) {
+  store.auditLogs.unshift({
+    id: `audit_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+    actorEmail,
+    action,
+    targetType,
+    targetId,
+    targetTitle,
+    summary,
+    timestamp: new Date().toISOString(),
+  });
+  if (store.auditLogs.length > 500) {
+    store.auditLogs = store.auditLogs.slice(0, 500);
+  }
+}
+
+function pushVerifiedNotification(
+  store: AppStoreData,
+  item: Omit<NotificationItem, 'id' | 'verified' | 'createdAt'>
+) {
+  store.notifications.unshift({
+    ...item,
+    id: `notif_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+    verified: true,
+    createdAt: new Date().toISOString(),
+  });
+  if (store.notifications.length > 100) {
+    store.notifications = store.notifications.slice(0, 100);
+  }
+}
+
+function hasPlayableVideoSource(source?: MediaSourceConfig): boolean {
+  if (!source || source.kind === 'none') return false;
+  return Boolean(source.url?.trim() || source.cloudflareVideoId?.trim());
+}
+
+function isYouTubeUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    return (
+      host.includes('youtube.com') ||
+      host.includes('youtu.be') ||
+      host.includes('youtube-nocookie.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function normalizeImportedMediaSource(raw: Record<string, unknown>): MediaSourceConfig | undefined {
+  const emptyLists = {
+    availableQualities: ['auto' as const],
+    subtitles: [],
+    audioTracks: [],
+  };
+
+  if (raw.source && typeof raw.source === 'object') {
+    const srcObj = raw.source as Record<string, unknown>;
+    const rawKind = typeof srcObj.kind === 'string' ? srcObj.kind : '';
+    const rawUrl = sanitizeMediaUrl(srcObj.url);
+    const cfUid = extractCloudflareUid(
+      typeof srcObj.cloudflareVideoId === 'string' ? srcObj.cloudflareVideoId : rawUrl
+    );
+    if (rawKind && rawKind !== 'none' && (rawUrl || cfUid)) {
+      if (rawKind === 'cloudflare_stream' || cfUid) {
+        return {
+          kind: 'cloudflare_stream',
+          url: rawUrl,
+          cloudflareVideoId: cfUid || undefined,
+          ...emptyLists,
+        };
+      }
+      if (rawKind === 'hls' || rawKind === 'mp4' || rawKind === 'embed') {
+        return {
+          kind: rawKind,
+          url: rawUrl,
+          ...emptyLists,
+        };
+      }
+    }
+  }
+
+  const cfIdInput =
+    typeof raw.cloudflareVideoId === 'string' ? extractCloudflareUid(raw.cloudflareVideoId) : '';
+  const candidateUrlRaw = [
+    raw.videoUrl,
+    raw.hlsUrl,
+    raw.mp4Url,
+    raw.streamUrl,
+    raw.embedUrl,
+    raw.url,
+  ].find((v) => typeof v === 'string' && v.trim().length > 0);
+  const candidateUrl = sanitizeMediaUrl(candidateUrlRaw);
+
+  if (cfIdInput) {
+    return {
+      kind: 'cloudflare_stream',
+      url: candidateUrl,
+      cloudflareVideoId: cfIdInput,
+      ...emptyLists,
+    };
+  }
+
+  if (!candidateUrl) return undefined;
+
+  const extCheck = validateSafeExternalUrl(candidateUrl);
+  if (!extCheck.valid || !extCheck.url) return undefined;
+
+  const host = extCheck.url.hostname.toLowerCase();
+  const pathname = extCheck.url.pathname.toLowerCase();
+
+  if (host.includes('youtube.com') || host.includes('youtu.be') || host.includes('youtube-nocookie.com')) {
+    let vid = extCheck.url.searchParams.get('v') || '';
+    if (!vid && host.includes('youtu.be')) {
+      vid = extCheck.url.pathname.slice(1).split('/')[0];
+    }
+    if (!vid && extCheck.url.pathname.includes('/embed/')) {
+      vid = extCheck.url.pathname.split('/embed/')[1]?.split('/')[0] || '';
+    }
+    if (!vid) return undefined;
+    return {
+      kind: 'embed',
+      url: `https://www.youtube-nocookie.com/embed/${vid}`,
+      ...emptyLists,
+    };
+  }
+
+  const urlCfUid = extractCloudflareUid(candidateUrl);
+  if (urlCfUid && host.includes('cloudflarestream.com')) {
+    return {
+      kind: 'cloudflare_stream',
+      url: candidateUrl,
+      cloudflareVideoId: urlCfUid,
+      ...emptyLists,
+    };
+  }
+
+  if (pathname.endsWith('.m3u8')) {
+    return { kind: 'hls', url: candidateUrl, ...emptyLists };
+  }
+  if (
+    pathname.endsWith('.mp4') ||
+    pathname.endsWith('.webm') ||
+    pathname.endsWith('.mov') ||
+    pathname.endsWith('.mkv') ||
+    raw.sourceKind === 'mp4'
+  ) {
+    return { kind: 'mp4', url: candidateUrl, ...emptyLists };
+  }
+  if (raw.sourceKind === 'embed') {
+    return { kind: 'embed', url: candidateUrl, ...emptyLists };
+  }
+  return { kind: 'hls', url: candidateUrl, ...emptyLists };
+}
+
+let uploadQueueActiveWorkers = 0;
+const activeUploadJobIds = new Set<string>();
+const MAX_CONCURRENT_UPLOAD_JOBS = 2;
+
+function sleepMs(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function applyResolvedSourceToTarget(
+  store: AppStoreData,
+  job: UploadJobItem,
+  nextSource: MediaSourceConfig,
+  thumbnailUrl?: string,
+  durationSeconds?: number
+) {
+  const now = new Date().toISOString();
+  if (job.episodeId) {
+    const ep = store.episodes.find((e) => e.id === job.episodeId);
+    if (ep) {
+      ep.source = {
+        ...nextSource,
+        subtitles: ep.source?.subtitles || [],
+        audioTracks: ep.source?.audioTracks || [],
+      };
+      if (!ep.thumbnailUrl && thumbnailUrl) {
+        ep.thumbnailUrl = sanitizeMediaUrl(thumbnailUrl);
+      }
+      if ((!ep.durationMinutes || ep.durationMinutes <= 0) && durationSeconds && durationSeconds > 0) {
+        ep.durationMinutes = Math.max(1, Math.round(durationSeconds / 60));
+        ep.durationConfirmed = true;
+      }
+      if (job.approveImmediately) {
+        ep.verificationStatus = 'approved';
+        ep.isPublished = true;
+      }
+      ep.updatedAt = now;
+
+      if (job.approveImmediately && ep.contentId) {
+        const parent = store.content.find((c) => c.id === ep.contentId);
+        if (parent && parent.verificationStatus === 'pending_verification') {
+          parent.verificationStatus = 'approved';
+          parent.isPublished = true;
+          parent.updatedAt = now;
+        }
+      }
+    }
+    return;
+  }
+
+  if (job.contentId) {
+    const item = store.content.find((c) => c.id === job.contentId);
+    if (item) {
+      item.source = {
+        ...nextSource,
+        subtitles: item.source?.subtitles || [],
+        audioTracks: item.source?.audioTracks || [],
+      };
+      if (!item.posterUrl && thumbnailUrl) {
+        item.posterUrl = sanitizeMediaUrl(thumbnailUrl);
+      }
+      if (!item.backdropUrl && thumbnailUrl) {
+        item.backdropUrl = sanitizeMediaUrl(thumbnailUrl);
+      }
+      if ((!item.durationMinutes || item.durationMinutes <= 0) && durationSeconds && durationSeconds > 0) {
+        item.durationMinutes = Math.max(1, Math.round(durationSeconds / 60));
+        item.durationConfirmed = true;
+      }
+      if (job.approveImmediately) {
+        item.verificationStatus = 'approved';
+        item.isPublished = true;
+      }
+      item.updatedAt = now;
+    }
+  }
+}
+
+async function processSingleUploadJob(jobId: string): Promise<void> {
+  if (activeUploadJobIds.has(jobId)) return;
+  activeUploadJobIds.add(jobId);
+
+  try {
+    const initialStore = loadStore();
+    const job = initialStore.uploadJobs.find((j) => j.id === jobId);
+    if (!job || job.status === 'completed' || job.status === 'failed') {
+      return;
+    }
+
+    job.attempts = (job.attempts || 0) + 1;
+    job.error = undefined;
+    job.updatedAt = new Date().toISOString();
+
+    if (job.targetKind === 'cloudflare_stream') {
+      let cfUid = extractCloudflareUid(job.cloudflareVideoId || '');
+
+      if (!cfUid) {
+        job.status = 'transferring';
+        job.progress = 20;
+        saveStore(initialStore);
+
+        const copyRes = await copyUrlToCloudflareStream({
+          url: job.sourceUrl,
+          name: job.title,
+        });
+
+        const latest = loadStore();
+        const latestJob = latest.uploadJobs.find((j) => j.id === jobId);
+        if (!latestJob) return;
+
+        if (!copyRes.ok || !copyRes.uid) {
+          latestJob.status = 'failed';
+          latestJob.progress = 0;
+          latestJob.error = copyRes.error || 'Failed to transfer video URL to Cloudflare Stream.';
+          latestJob.updatedAt = new Date().toISOString();
+          saveStore(latest);
+          return;
+        }
+
+        cfUid = copyRes.uid;
+        latestJob.cloudflareVideoId = cfUid;
+        latestJob.resolvedPlaybackUrl = copyRes.hlsUrl;
+        if (!latestJob.thumbnailUrl && copyRes.thumbnail) {
+          latestJob.thumbnailUrl = copyRes.thumbnail;
+        }
+        latestJob.status = 'processing';
+        latestJob.progress = 50;
+        latestJob.updatedAt = new Date().toISOString();
+        saveStore(latest);
+      } else {
+        job.status = 'processing';
+        job.progress = Math.max(50, job.progress || 50);
+        saveStore(initialStore);
+      }
+
+      // Poll Cloudflare Stream until adaptive HLS encoding completes
+      const maxAttempts = 60;
+      for (let pollIdx = 0; pollIdx < maxAttempts; pollIdx++) {
+        if (pollIdx > 0) {
+          await sleepMs(3000);
+        }
+        const cfStatus = await getCloudflareVideoPlayback(cfUid);
+        const latest = loadStore();
+        const latestJob = latest.uploadJobs.find((j) => j.id === jobId);
+        if (!latestJob) return;
+
+        if (!cfStatus.ok) {
+          if (cfStatus.statusState === 'unconfigured') {
+            latestJob.status = 'failed';
+            latestJob.progress = 0;
+            latestJob.error = cfStatus.error || 'Cloudflare Stream credentials are not configured.';
+            latestJob.updatedAt = new Date().toISOString();
+            saveStore(latest);
+            return;
+          }
+          if (pollIdx >= maxAttempts - 1) {
+            latestJob.status = 'failed';
+            latestJob.progress = 0;
+            latestJob.error = cfStatus.error || 'Timed out waiting for Cloudflare Stream status.';
+            latestJob.updatedAt = new Date().toISOString();
+            saveStore(latest);
+            return;
+          }
+          continue;
+        }
+
+        if (cfStatus.statusState === 'error') {
+          latestJob.status = 'failed';
+          latestJob.progress = 0;
+          latestJob.error = cfStatus.error || 'Cloudflare Stream encoding reported an error.';
+          latestJob.updatedAt = new Date().toISOString();
+          saveStore(latest);
+          return;
+        }
+
+        if (cfStatus.readyToStream) {
+          const nowIso = new Date().toISOString();
+          latestJob.status = 'completed';
+          latestJob.progress = 100;
+          latestJob.cloudflareVideoId = cfStatus.uid;
+          latestJob.resolvedPlaybackUrl = cfStatus.hlsUrl;
+          if (!latestJob.thumbnailUrl && cfStatus.thumbnail) {
+            latestJob.thumbnailUrl = cfStatus.thumbnail;
+          }
+          latestJob.error = undefined;
+          latestJob.updatedAt = nowIso;
+
+          applyResolvedSourceToTarget(
+            latest,
+            latestJob,
+            {
+              kind: 'cloudflare_stream',
+              url: cfStatus.hlsUrl,
+              cloudflareVideoId: cfStatus.uid,
+              availableQualities: ['auto'],
+              subtitles: [],
+              audioTracks: [],
+            },
+            cfStatus.thumbnail,
+            cfStatus.durationSeconds
+          );
+
+          addAuditLog(
+            latest,
+            'upload-worker@system',
+            'upload_job_completed',
+            latestJob.episodeId ? 'episode' : 'content',
+            latestJob.episodeId || latestJob.contentId || latestJob.id,
+            latestJob.title,
+            `Cloudflare Stream upload ready (UID: ${cfStatus.uid}).`
+          );
+          saveStore(latest);
+          return;
+        }
+
+        const nextProg = Math.min(94, 52 + pollIdx * 2);
+        if (nextProg !== latestJob.progress) {
+          latestJob.progress = nextProg;
+          latestJob.updatedAt = new Date().toISOString();
+          saveStore(latest);
+        }
+      }
+
+      const timeoutStore = loadStore();
+      const timedOutJob = timeoutStore.uploadJobs.find((j) => j.id === jobId);
+      if (timedOutJob && timedOutJob.status !== 'completed') {
+        timedOutJob.status = 'failed';
+        timedOutJob.error = 'Cloudflare Stream encoding is taking longer than expected. Click Retry to resume checking status.';
+        timedOutJob.updatedAt = new Date().toISOString();
+        saveStore(timeoutStore);
+      }
+      return;
+    }
+
+    // Direct HLS / MP4 / Official Embed verification & attach
+    job.status = 'processing';
+    job.progress = 45;
+    saveStore(initialStore);
+
+    const validated = await validateVideoSource({
+      kind: job.targetKind,
+      url: job.sourceUrl,
+    });
+
+    const latest = loadStore();
+    const latestJob = latest.uploadJobs.find((j) => j.id === jobId);
+    if (!latestJob) return;
+
+    if (!validated.playable) {
+      latestJob.status = 'failed';
+      latestJob.progress = 0;
+      latestJob.error = validated.details || 'Video source could not be verified for playback.';
+      latestJob.updatedAt = new Date().toISOString();
+      saveStore(latest);
+      return;
+    }
+
+    const finalUrl = validated.resolvedUrl || latestJob.sourceUrl;
+    latestJob.status = 'completed';
+    latestJob.progress = 100;
+    latestJob.resolvedPlaybackUrl = finalUrl;
+    if (!latestJob.thumbnailUrl && validated.thumbnail) {
+      latestJob.thumbnailUrl = validated.thumbnail;
+    }
+    latestJob.error = undefined;
+    latestJob.updatedAt = new Date().toISOString();
+
+    applyResolvedSourceToTarget(
+      latest,
+      latestJob,
+      {
+        kind: latestJob.targetKind,
+        url: finalUrl,
+        availableQualities: ['auto'],
+        subtitles: [],
+        audioTracks: [],
+      },
+      validated.thumbnail || latestJob.thumbnailUrl,
+      validated.durationMinutes ? validated.durationMinutes * 60 : undefined
+    );
+
+    saveStore(latest);
+  } catch (err) {
+    const latest = loadStore();
+    const latestJob = latest.uploadJobs.find((j) => j.id === jobId);
+    if (latestJob && latestJob.status !== 'completed') {
+      latestJob.status = 'failed';
+      latestJob.error = err instanceof Error ? err.message : 'Unexpected upload job error.';
+      latestJob.updatedAt = new Date().toISOString();
+      saveStore(latest);
+    }
+  } finally {
+    activeUploadJobIds.delete(jobId);
+  }
+}
+
+function triggerUploadQueueWorker(): void {
+  while (uploadQueueActiveWorkers < MAX_CONCURRENT_UPLOAD_JOBS) {
+    const store = loadStore();
+    const nextJob = store.uploadJobs.find(
+      (j) => (j.status === 'queued' || j.status === 'processing') && !activeUploadJobIds.has(j.id)
+    );
+    if (!nextJob) break;
+
+    uploadQueueActiveWorkers += 1;
+    void (async () => {
+      try {
+        let candidateId: string | undefined = nextJob.id;
+        while (candidateId) {
+          await processSingleUploadJob(candidateId);
+          const refreshed = loadStore();
+          const upcoming = refreshed.uploadJobs.find(
+            (j) =>
+              (j.status === 'queued' || j.status === 'processing') && !activeUploadJobIds.has(j.id)
+          );
+          candidateId = upcoming?.id;
+        }
+      } finally {
+        uploadQueueActiveWorkers = Math.max(0, uploadQueueActiveWorkers - 1);
+      }
+    })();
+  }
+}
+
+interface AuthedUserInfo {
+  uid: string;
+  email?: string;
+  emailVerified: boolean;
+  isOwner: boolean;
+  authProvider: 'custom' | 'firebase_google';
+}
+
+interface AuthedRequest extends Request {
+  userSession?: AuthedUserInfo;
+  adminSession?: { email: string };
+}
+
+function ensureStoredUserForAuth(store: AppStoreData, authUser: AuthedUserInfo): StoredUser {
+  let user = store.users.find((u) => u.uid === authUser.uid);
+  if (!user && authUser.email) {
+    const cleanEmail = authUser.email.trim().toLowerCase();
+    const byEmail = store.users.find((u) => u.email === cleanEmail && u.emailVerified);
+    if (byEmail) {
+      user = byEmail;
+    }
+  }
+  if (!user) {
+    const nowIso = new Date().toISOString();
+    const cleanEmail = (authUser.email || '').trim().toLowerCase();
+    user = {
+      uid: authUser.uid,
+      email: cleanEmail,
+      displayName: cleanEmail ? cleanEmail.split('@')[0] : 'Member',
+      passwordHash: '',
+      emailVerified: authUser.emailVerified,
+      authProvider: authUser.authProvider,
+      preferences: defaultUserPreferences(),
+      watchlist: [],
+      history: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    store.users.push(user);
+    saveStore(store);
+  }
+  return user;
+}
+
+async function resolveUserAuth(req: AuthedRequest): Promise<AuthedUserInfo | null> {
+  const authHeader = req.headers.authorization;
+  const cookies = parseCookies(req);
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const sessionToken = bearerToken || cookies.dm_user_session;
+  if (sessionToken) {
+    const verifiedCustom = verifySessionToken(sessionToken);
+    if (verifiedCustom && verifiedCustom.role === 'user') {
+      const store = loadStore();
+      const stored = store.users.find((u) => u.uid === verifiedCustom.sub);
+      const email = stored?.email || verifiedCustom.email;
+      const emailVerified = Boolean(stored ? stored.emailVerified : true);
+      if (!emailVerified) return null;
+      return {
+        uid: verifiedCustom.sub,
+        email,
+        emailVerified,
+        isOwner: isAuthorizedOwnerEmail(email, emailVerified),
+        authProvider: stored?.authProvider || 'custom',
+      };
+    }
+    if (bearerToken) {
+      const fbCfg = loadFirebaseConfig();
+      if (fbCfg?.projectId) {
+        const fbUser = await verifyFirebaseIdToken(bearerToken, fbCfg.projectId);
+        if (fbUser && fbUser.email_verified) {
+          return {
+            uid: fbUser.uid,
+            email: fbUser.email,
+            emailVerified: true,
+            isOwner: isAuthorizedOwnerEmail(fbUser.email, true),
+            authProvider: 'firebase_google',
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function resolveAdminAuth(req: AuthedRequest): Promise<{ email: string } | null> {
+  const authHeader = req.headers.authorization;
+  const cookies = parseCookies(req);
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const adminToken = cookies.dm_admin_session || bearerToken;
+  if (adminToken) {
+    const verified = verifySessionToken(adminToken);
+    if (verified && verified.role === 'admin') {
+      return { email: verified.email || 'livinglegend9800@gmail.com' };
+    }
+  }
+  // Verified backend Owner account (either Firebase Google Sign-In or OTP-verified custom session)
+  const userAuth = await resolveUserAuth(req);
+  if (userAuth && userAuth.isOwner && userAuth.email) {
+    return { email: userAuth.email };
+  }
+  return null;
+}
+
+async function requireUser(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!verifyMutationOrigin(req)) {
+    return res.status(403).json({ error: 'Invalid request origin.' });
+  }
+  const user = await resolveUserAuth(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  req.userSession = user;
+  return next();
+}
+
+async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!verifyMutationOrigin(req)) {
+    return res.status(403).json({ error: 'Invalid request origin.' });
+  }
+  const admin = await resolveAdminAuth(req);
+  if (!admin) {
+    return res.status(403).json({ error: 'Administrator authorization required.' });
+  }
+  req.adminSession = admin;
+  return next();
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '5mb' }));
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in (err as unknown as Record<string, unknown>)) {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        return res.status(400).json({ error: 'Invalid JSON request payload.' });
+      }
+    }
+    return next(err);
+  });
+
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
+
+  // Live catalog push notifications via SSE so public clients update without republishing
+  let liveCatalogVersion = Date.now();
+  let lastCatalogSignature = '';
+  const catalogSseClients = new Set<Response>();
+
+  const computeCatalogSignature = (s: AppStoreData): string => {
+    let pubContent = 0;
+    let maxContentAt = '';
+    for (const c of s.content) {
+      if (isPubliclyVisible(c)) pubContent += 1;
+      if (c.updatedAt && c.updatedAt > maxContentAt) maxContentAt = c.updatedAt;
+    }
+    let pubEps = 0;
+    let maxEpAt = '';
+    for (const ep of s.episodes) {
+      if (isPubliclyVisible(ep)) pubEps += 1;
+      if (ep.updatedAt && ep.updatedAt > maxEpAt) maxEpAt = ep.updatedAt;
+    }
+    let pubPromos = 0;
+    let maxPromoAt = '';
+    for (const p of s.promos) {
+      if (isPubliclyVisible(p)) pubPromos += 1;
+      if (p.updatedAt && p.updatedAt > maxPromoAt) maxPromoAt = p.updatedAt;
+    }
+    let pubCh = 0;
+    let maxChAt = '';
+    for (const ch of s.channels) {
+      if (isPubliclyVisible(ch)) pubCh += 1;
+      if (ch.updatedAt && ch.updatedAt > maxChAt) maxChAt = ch.updatedAt;
+    }
+    return `${s.content.length}:${pubContent}:${maxContentAt}|${s.episodes.length}:${pubEps}:${maxEpAt}|${s.promos.length}:${pubPromos}:${maxPromoAt}|${s.channels.length}:${pubCh}:${maxChAt}|${(s.bannerDramaIds || []).join(',')}`;
+  };
+
+  function broadcastCatalogUpdate(reason = 'catalog_updated') {
+    liveCatalogVersion += 1;
+    const payload = JSON.stringify({
+      version: liveCatalogVersion,
+      reason,
+      updatedAt: new Date().toISOString(),
+    });
+    for (const client of catalogSseClients) {
+      try {
+        client.write(`event: catalog_updated\ndata: ${payload}\n\n`);
+      } catch {
+        catalogSseClients.delete(client);
+      }
+    }
+  }
+
+  registerCatalogChangeHook((updatedStore) => {
+    const nextSig = computeCatalogSignature(updatedStore);
+    if (nextSig !== lastCatalogSignature) {
+      lastCatalogSignature = nextSig;
+      broadcastCatalogUpdate('store_saved');
+    }
+  });
+
+  app.get('/api/catalog/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    catalogSseClients.add(res);
+    const hello = JSON.stringify({
+      version: liveCatalogVersion,
+      updatedAt: new Date().toISOString(),
+    });
+    res.write(`event: hello\ndata: ${hello}\n\n`);
+
+    const keepalive = setInterval(() => {
+      try {
+        res.write(`: keepalive ${Date.now()}\n\n`);
+      } catch {
+        clearInterval(keepalive);
+        catalogSseClients.delete(res);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      catalogSseClients.delete(res);
+    });
+  });
+
+  // Allow Capacitor Android / iOS WebView local origins safely without wildcarding authenticated endpoints
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (
+      origin &&
+      (origin === 'https://localhost' ||
+        origin === 'http://localhost' ||
+        origin === 'capacitor://localhost')
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With, X-Firebase-Id-Token'
+      );
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      if (req.method === 'OPTIONS') {
+        return res.sendStatus(204);
+      }
+    }
+    return next();
+  });
+
+  function isValidApkArtifact(filePath: string): boolean {
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile() || stat.size < 4096) return false;
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const header = Buffer.alloc(4);
+        const bytesRead = fs.readSync(fd, header, 0, 4, 0);
+        return (
+          bytesRead === 4 &&
+          header[0] === 0x50 &&
+          header[1] === 0x4b &&
+          header[2] === 0x03 &&
+          header[3] === 0x04
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  interface ApkManifestInfo {
+    version?: string;
+    sizeBytes?: number;
+    sha256?: string;
+    builtAt?: string;
+    signedMode?: string;
+    fileName?: string;
+  }
+
+  function readApkManifest(): ApkManifestInfo | null {
+    try {
+      const manifestPath = path.resolve(process.cwd(), 'downloads', 'apk-manifest.json');
+      if (!fs.existsSync(manifestPath)) return null;
+      return JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ApkManifestInfo;
+    } catch {
+      return null;
+    }
+  }
+
+  function detectAndroidBuildTools(): { javaAvailable: boolean; androidSdkPath: string | null } {
+    const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+    const javaAvailable = pathDirs.some((dir) => fs.existsSync(path.join(dir, 'java')));
+    const sdkCandidates = [
+      process.env.ANDROID_HOME,
+      process.env.ANDROID_SDK_ROOT,
+      '/opt/android-sdk',
+      '/usr/lib/android-sdk',
+      process.env.HOME ? path.join(process.env.HOME, 'Android', 'Sdk') : '',
+    ].filter((v): v is string => Boolean(v && v.trim()));
+    const androidSdkPath =
+      sdkCandidates.find(
+        (dir) =>
+          fs.existsSync(dir) &&
+          (fs.existsSync(path.join(dir, 'platforms')) || fs.existsSync(path.join(dir, 'build-tools')))
+      ) || null;
+    return { javaAvailable, androidSdkPath };
+  }
+
+  function resolveApkPath(): string | null {
+    const candidates = [
+      path.resolve(process.cwd(), 'downloads', 'dastaan-m-plus-release.apk'),
+      path.resolve(process.cwd(), 'public', 'downloads', 'dastaan-m-plus-release.apk'),
+      path.resolve(
+        process.cwd(),
+        'android',
+        'app',
+        'build',
+        'outputs',
+        'apk',
+        'release',
+        'app-release.apk'
+      ),
+    ];
+    for (const candidate of candidates) {
+      if (isValidApkArtifact(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  function resolveExternalApkUrl(store: AppStoreData): string {
+    const raw =
+      cleanEnvSecret(store.appSettings?.apkDownloadUrl) ||
+      cleanEnvSecret(process.env.APK_DOWNLOAD_URL);
+    if (!raw) return '';
+    const check = validateSafeExternalUrl(raw);
+    return check.valid && check.url ? check.url.toString() : '';
+  }
+
+  // Health & integration readiness (never leaks credentials)
+  app.get('/api/health', async (req, res) => {
+    const store = loadStore();
+    const fbCfg = loadFirebaseConfig();
+    const apkPath = resolveApkPath();
+    const manifest = readApkManifest();
+    const externalApkUrl = resolveExternalApkUrl(store);
+    let smtpReady: boolean | undefined;
+    let smtpError: string | undefined;
+    if (req.query.checkSmtp === '1') {
+      const smtpStatus = await verifySmtpConnection();
+      smtpReady = smtpStatus.ok;
+      if (!smtpStatus.ok && smtpStatus.error) {
+        smtpError = smtpStatus.error;
+      }
+    }
+    const ytConfigured = Boolean(
+      cleanEnvSecret(process.env.YOUTUBE_API_KEY) ||
+        cleanEnvSecret(process.env.YOUTUBE_DATA_API_KEY)
+    );
+    res.json({
+      status: 'ok',
+      firebaseConfigured: Boolean(fbCfg?.projectId && fbCfg?.apiKey),
+      smtpConfigured: isSmtpConfigured(),
+      ...(smtpReady !== undefined ? { smtpReady } : {}),
+      ...(smtpError ? { smtpError } : {}),
+      cloudflareConfigured: isCloudflareConfigured(),
+      youtubeApiConfigured: ytConfigured,
+      tmdbApiConfigured: Boolean(cleanEnvSecret(process.env.TMDB_API_KEY)),
+      apkAvailable: Boolean(apkPath || externalApkUrl),
+      apkExternalRedirect: Boolean(!apkPath && externalApkUrl),
+      apkVersion: store.appSettings?.apkVersion || manifest?.version || '1.0.0',
+      apkSizeBytes: apkPath ? fs.statSync(apkPath).size : 0,
+      apkBuiltAt: manifest?.builtAt || store.appSettings?.apkUpdatedAt,
+    });
+  });
+
+  // Direct Android APK download endpoint (serves local verified .apk or redirects to admin-configured release URL)
+  const sendApkHandler = (_req: Request, res: Response) => {
+    const store = loadStore();
+    const manifest = readApkManifest();
+    const apkPath = resolveApkPath();
+    if (apkPath) {
+      const rawVer = (store.appSettings?.apkVersion || manifest?.version || '1.0.0')
+        .replace(/[^0-9A-Za-z._-]/g, '');
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="Dastaan-M-Plus-v${rawVer || '1.0.0'}-release.apk"`
+      );
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.sendFile(apkPath);
+    }
+    const externalApkUrl = resolveExternalApkUrl(store);
+    if (externalApkUrl) {
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.redirect(302, externalApkUrl);
+    }
+    return res.status(404).json({
+      error:
+        'No compiled APK artifact or release APK download URL is configured yet. Run npm run build:apk on an Android SDK build host/CI or configure the APK download URL in Admin Settings.',
+    });
+  };
+  app.get('/api/download/apk', sendApkHandler);
+  app.get('/downloads/dastaan-m-plus-release.apk', sendApkHandler);
+
+  // SSRF-safe verified cast & poster image proxy fallback for hotlink-restricted CDN images
+  const ALLOWED_IMAGE_PROXY_HOSTS = new Set([
+    'upload.wikimedia.org',
+    'commons.wikimedia.org',
+    'en.wikipedia.org',
+    'image.tmdb.org',
+    'static.tvmaze.com',
+    'i.ytimg.com',
+    'yt3.ggpht.com',
+    'videodelivery.net',
+  ]);
+  function isAllowedImageProxyHost(hostname: string): boolean {
+    const h = hostname.toLowerCase();
+    return (
+      ALLOWED_IMAGE_PROXY_HOSTS.has(h) ||
+      h.endsWith('.videodelivery.net') ||
+      h.endsWith('.cloudflarestream.com')
+    );
+  }
+
+  // Serve locally persisted high-res uncropped posters, backdrops, cast portraits, and episode thumbnails
+  app.get('/api/media/files/:filename', async (req, res) => {
+    const filename = req.params.filename || '';
+    const rawW = Number(req.query.w || 0);
+    const widthHint = Number.isFinite(rawW) && rawW > 0 ? rawW : undefined;
+    const acceptHeader = String(req.headers.accept || '').toLowerCase();
+    const preferWebp = acceptHeader.includes('image/webp');
+
+    let resolved = await resolveLocalMediaVariant(filename, {
+      width: widthHint,
+      preferWebp,
+    });
+
+    if (!resolved) {
+      // Self-heal missing local image from preserved upstream URL / catalog episodes under store lock
+      const healed = await withStoreLock(async () => {
+        const st = loadStore();
+        const attempt = await healLocalMediaFilenameFromStore(st, filename);
+        if (attempt?.updatedStore) {
+          saveStore(st);
+        }
+        return attempt;
+      });
+      if (healed) {
+        resolved =
+          (await resolveLocalMediaVariant(path.basename(healed.filePath), {
+            width: widthHint,
+            preferWebp,
+          })) || { filePath: healed.filePath, contentType: healed.contentType };
+      }
+    }
+
+    if (!resolved) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(404).json({ error: 'Stored media image not found.' });
+    }
+    res.setHeader('Content-Type', resolved.contentType);
+    res.setHeader('Vary', 'Accept');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.sendFile(resolved.filePath);
+  });
+
+  app.post('/api/admin/media/heal-missing', requireAdmin, async (req: AuthedRequest, res) => {
+    const maxItems = Math.min(200, Math.max(1, Number(req.body?.maxItems || 150)));
+    const summary = await withStoreLock(async () => {
+      const store = loadStore();
+      const result = await recoverMissingLocalMediaFromStore(store, { maxItems });
+      if (result.recoveredPosters + result.recoveredBackdrops + result.recoveredCast > 0) {
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'heal_missing_media',
+          'system',
+          'media',
+          'Media Asset Recovery',
+          `Recovered ${result.recoveredPosters} posters, ${result.recoveredBackdrops} backdrops, ${result.recoveredCast} cast photos (${result.stillMissing} still unavailable).`
+        );
+        saveStore(store);
+      }
+      return result;
+    });
+    return res.json({ ok: true, ...summary });
+  });
+
+  app.get('/api/media/image-proxy', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      return res.status(400).json({ error: 'url query parameter is required.' });
+    }
+    const check = validateSafeExternalUrl(rawUrl);
+    if (!check.valid || !check.url) {
+      return res.status(400).json({ error: check.reason || 'Invalid image URL.' });
+    }
+    if (check.url.protocol !== 'https:' || !isAllowedImageProxyHost(check.url.hostname)) {
+      return res.status(403).json({ error: 'Image host is not in the verified media allowlist.' });
+    }
+
+    try {
+      const upstream = await fetch(check.url.toString(), {
+        headers: {
+          'User-Agent': 'DastaanMPlus/1.0 (https://dastaanmplus.app)',
+          Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok) {
+        return res.status(502).json({ error: `Upstream image returned HTTP ${upstream.status}.` });
+      }
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.startsWith('image/')) {
+        return res.status(415).json({ error: 'Upstream resource is not an image.' });
+      }
+      const lenHeader = Number(upstream.headers.get('content-length') || '0');
+      if (lenHeader > 5 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Image exceeds 5MB limit.' });
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length === 0 || buf.length > 5 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Invalid image payload size.' });
+      }
+      res.setHeader('Content-Type', contentType.split(';')[0]);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(buf);
+    } catch {
+      return res.status(502).json({ error: 'Unable to retrieve image from upstream source.' });
+    }
+  });
+
+  function dedupeRecordsById<T extends { id: string }>(items: T[]): T[] {
+    const seen = new Set<string>();
+    const out: T[] = [];
+    for (const item of items) {
+      if (!item?.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }
+
+  function isExcludedShortsOrClipContent(item: MediaContent): boolean {
+    if (item.type !== 'drama') return false;
+    return classifyYouTubePlaylistTitle(item.title || '').category === 'exclude';
+  }
+
+  function isExcludedShortsEpisode(
+    ep: Episode,
+    parentType?: MediaContent['type']
+  ): boolean {
+    return isShortOrNonEpisodeVideo({
+      title: ep.title,
+      description: ep.description,
+      url: ep.source?.url || ep.sourceReference,
+      playlistMode: parentType === 'ost' ? 'ost' : parentType === 'movie' ? 'movie' : 'drama',
+    });
+  }
+
+  function normalizePublicContentItem(
+    c: MediaContent,
+    epDatesByContent: Map<string, string[]>
+  ): MediaContent {
+    const epDates = epDatesByContent.get(c.id) || [];
+    const computedStatus =
+      c.type === 'drama' && !c.statusLockedByAdmin
+        ? inferDramaReleaseStatus({
+            currentStatus: c.releaseStatus,
+            statusLockedByAdmin: c.statusLockedByAdmin,
+            releaseDate: c.releaseDate,
+            releaseDateConfirmed: c.releaseDateConfirmed,
+            episodeDates: epDates,
+          })
+        : computeAutomaticReleaseStatus(
+            c.releaseStatus,
+            c.releaseDate,
+            c.releaseDateConfirmed
+          );
+    // Strict schedule rule: broadcastSchedule ONLY appears when drama is actively ON AIR
+    const keepSchedule = computedStatus === 'on_air';
+    const reviewEval =
+      c.type === 'drama' && computedStatus === 'on_air' && c.statusReviewFlag !== null
+        ? evaluateDramaStaleOnAirReview({ ...c, releaseStatus: computedStatus }, epDates)
+        : { statusReviewFlag: c.statusReviewFlag ?? null, statusReviewReason: c.statusReviewReason };
+    return {
+      ...c,
+      releaseStatus: computedStatus,
+      broadcastSchedule: keepSchedule ? c.broadcastSchedule : undefined,
+      statusReviewFlag: reviewEval.statusReviewFlag,
+      statusReviewReason: reviewEval.statusReviewReason,
+    };
+  }
+
+  // --- Public Catalog & Search ---
+  app.get('/api/catalog', (_req, res) => {
+    const store = loadStore();
+    const epDatesByContent = new Map<string, string[]>();
+    for (const ep of store.episodes) {
+      if (!ep.releaseDate) continue;
+      const arr = epDatesByContent.get(ep.contentId);
+      if (arr) arr.push(ep.releaseDate);
+      else epDatesByContent.set(ep.contentId, [ep.releaseDate]);
+    }
+
+    const content = dedupeRecordsById(
+      store.content
+        .filter((c) => isPubliclyVisible(c) && !isExcludedShortsOrClipContent(c))
+        .map((c) => normalizePublicContentItem(c, epDatesByContent))
+    );
+    const publishedIds = new Set(content.map((c) => c.id));
+    const contentTypeById = new Map(content.map((c) => [c.id, c.type]));
+    const bannerDramaIds = Array.from(
+      new Set((store.bannerDramaIds || []).filter((id) => publishedIds.has(id)))
+    );
+    const episodes = dedupeRecordsById(
+      store.episodes
+        .filter(
+          (ep) =>
+            publishedIds.has(ep.contentId) &&
+            isPubliclyVisible(ep) &&
+            !isExcludedShortsEpisode(ep, contentTypeById.get(ep.contentId))
+        )
+        .map((ep) => ({
+          ...ep,
+          releaseStatus: computeAutomaticReleaseStatus(
+            ep.releaseStatus,
+            ep.releaseDate,
+            ep.releaseDateConfirmed
+          ),
+        }))
+    );
+    const promos = dedupeRecordsById(
+      store.promos
+        .filter((p) => isPubliclyVisible(p))
+        .sort((a, b) =>
+          (b.publishedAt || b.updatedAt || '').localeCompare(a.publishedAt || a.updatedAt || '')
+        )
+        .map((p) => ({
+          ...p,
+          releaseStatus: computeAutomaticReleaseStatus(
+            p.releaseStatus,
+            p.releaseDate,
+            p.releaseDateConfirmed
+          ),
+        }))
+    );
+    const channels = dedupeRecordsById(store.channels.filter((ch) => isPubliclyVisible(ch)));
+    const notifications = store.notifications.filter((n) => n.verified).slice(0, 30);
+
+    res.json({
+      catalogVersion: liveCatalogVersion,
+      content,
+      episodes,
+      promos,
+      channels,
+      bannerDramaIds,
+      notifications,
+    });
+  });
+
+  // Paginated Episodes endpoint (supports 17,000+ episodes smoothly without blocking initial catalog)
+  app.get('/api/episodes', (req, res) => {
+    const contentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const page = Math.max(1, Number(req.query.page || 1) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 30) || 30));
+
+    const store = loadStore();
+    const publicDramas = store.content.filter(
+      (c) =>
+        isPubliclyVisible(c) &&
+        !isExcludedShortsOrClipContent(c) &&
+        (!contentId ? c.type === 'drama' : c.id === contentId)
+    );
+    const dramaMap = new Map(publicDramas.map((d) => [d.id, d]));
+
+    let filtered = dedupeRecordsById(
+      store.episodes.filter(
+        (ep) =>
+          dramaMap.has(ep.contentId) &&
+          isPubliclyVisible(ep) &&
+          !isExcludedShortsEpisode(ep)
+      )
+    );
+
+    if (q) {
+      filtered = filtered.filter((ep) => {
+        const parent = dramaMap.get(ep.contentId);
+        return (
+          ep.title.toLowerCase().includes(q) ||
+          ep.description.toLowerCase().includes(q) ||
+          Boolean(parent && parent.title.toLowerCase().includes(q))
+        );
+      });
+    }
+
+    // Sort newest/most recent episodes first for global feed, or S/E order when scoped to one drama
+    filtered.sort((a, b) => {
+      if (contentId) {
+        if (a.seasonNumber !== b.seasonNumber) return a.seasonNumber - b.seasonNumber;
+        return a.episodeNumber - b.episodeNumber;
+      }
+      return (b.releaseDate || b.updatedAt || '').localeCompare(a.releaseDate || a.updatedAt || '');
+    });
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const offset = (safePage - 1) * limit;
+    const items = filtered.slice(offset, offset + limit).map((ep) => {
+      const parent = dramaMap.get(ep.contentId);
+      return {
+        ...ep,
+        dramaTitle: parent?.title || '',
+        dramaPosterUrl: parent?.posterUrl || '',
+      };
+    });
+
+    res.json({
+      items,
+      total,
+      page: safePage,
+      limit,
+      totalPages,
+      hasMore: safePage < totalPages,
+    });
+  });
+
+  app.get('/api/search', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const type = typeof req.query.type === 'string' ? req.query.type : 'all';
+    const genre = typeof req.query.genre === 'string' ? req.query.genre.trim().toLowerCase() : '';
+
+    const store = loadStore();
+    const epDatesByContent = new Map<string, string[]>();
+    for (const ep of store.episodes) {
+      if (!ep.releaseDate) continue;
+      const arr = epDatesByContent.get(ep.contentId);
+      if (arr) arr.push(ep.releaseDate);
+      else epDatesByContent.set(ep.contentId, [ep.releaseDate]);
+    }
+    const publicContent = dedupeRecordsById(
+      store.content
+        .filter((c) => isPubliclyVisible(c) && !isExcludedShortsOrClipContent(c))
+        .map((c) => normalizePublicContentItem(c, epDatesByContent))
+    );
+    const publishedIds = new Set(publicContent.map((c) => c.id));
+    const contentById = new Map(publicContent.map((c) => [c.id, c]));
+    const publicEpisodes = dedupeRecordsById(
+      store.episodes.filter(
+        (e) =>
+          publishedIds.has(e.contentId) &&
+          isPubliclyVisible(e) &&
+          !isExcludedShortsEpisode(e)
+      )
+    );
+    const publicChannels = dedupeRecordsById(store.channels.filter((ch) => isPubliclyVisible(ch)));
+    const publicPromos = dedupeRecordsById(
+      store.promos.filter((p) => isPubliclyVisible(p))
+    );
+
+    const matchedContent = publicContent.filter((c) => {
+      if (type === 'drama' && c.type !== 'drama') return false;
+      if (type === 'movie' && c.type !== 'movie') return false;
+      if (type === 'ost' && c.type !== 'ost') return false;
+      if (type === 'channel' || type === 'promo') return false;
+      if (genre && !c.genres.some((g) => g.toLowerCase() === genre)) return false;
+      if (!q) return true;
+      return (
+        (c.titleConfirmed && c.title.toLowerCase().includes(q)) ||
+        c.description.toLowerCase().includes(q) ||
+        c.channelOrStudio.toLowerCase().includes(q) ||
+        Boolean(c.director && c.director.toLowerCase().includes(q)) ||
+        Boolean(c.producer && c.producer.toLowerCase().includes(q)) ||
+        c.genres.some((g) => g.toLowerCase().includes(q)) ||
+        c.cast.some(
+          (m) =>
+            m.name.toLowerCase().includes(q) ||
+            Boolean(m.role && m.role.toLowerCase().includes(q))
+        )
+      );
+    });
+
+    const matchedEpisodes =
+      type === 'all' || type === 'episode'
+        ? publicEpisodes
+            .filter((ep) => {
+              if (!q) return true;
+              const parent = contentById.get(ep.contentId);
+              return (
+                (ep.titleConfirmed && ep.title.toLowerCase().includes(q)) ||
+                ep.description.toLowerCase().includes(q) ||
+                Boolean(parent && parent.title.toLowerCase().includes(q))
+              );
+            })
+            .slice(0, 120)
+        : [];
+
+    const matchedChannels =
+      type === 'all' || type === 'channel'
+        ? publicChannels.filter((ch) => {
+            if (!q) return true;
+            return (
+              ch.name.toLowerCase().includes(q) ||
+              ch.category.toLowerCase().includes(q)
+            );
+          })
+        : [];
+
+    const matchedPromos =
+      type === 'all' || type === 'promo'
+        ? publicPromos.filter((p) => {
+            if (!q) return true;
+            return (
+              p.title.toLowerCase().includes(q) ||
+              p.dramaTitle.toLowerCase().includes(q) ||
+              Boolean(p.channelName && p.channelName.toLowerCase().includes(q)) ||
+              Boolean(p.description && p.description.toLowerCase().includes(q))
+            );
+          })
+        : [];
+
+    res.json({
+      content: matchedContent,
+      episodes: matchedEpisodes,
+      channels: matchedChannels,
+      promos: matchedPromos,
+    });
+  });
+
+  app.post('/api/analytics/event', (req, res) => {
+    const { event, contentId, episodeId, title, isGuest } = req.body || {};
+    const store = loadStore();
+    if (event === 'guest_session') {
+      store.analytics.guestSessions += 1;
+      saveStore(store);
+      return res.json({ ok: true });
+    }
+    if (event === 'play' && typeof contentId === 'string') {
+      store.analytics.totalPlays += 1;
+      const item = store.content.find((c) => c.id === contentId);
+      if (item) item.viewCount += 1;
+      if (typeof episodeId === 'string') {
+        const ep = store.episodes.find((e) => e.id === episodeId);
+        if (ep) ep.viewCount += 1;
+      }
+      store.analytics.recentPlayEvents.unshift({
+        contentId,
+        episodeId: typeof episodeId === 'string' ? episodeId : undefined,
+        title: typeof title === 'string' ? title.slice(0, 120) : 'Playback',
+        isGuest: Boolean(isGuest),
+        timestamp: new Date().toISOString(),
+      });
+      store.analytics.recentPlayEvents = store.analytics.recentPlayEvents.slice(0, 100);
+      saveStore(store);
+      return res.json({ ok: true });
+    }
+    return res.status(400).json({ error: 'Unsupported analytics event.' });
+  });
+
+  // --- Custom Email/Password + 6-Digit Verification Auth ---
+  app.post('/api/auth/register', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    const rl = checkRateLimit(`reg:${ip}`, 8, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({
+        error: `Too many registration attempts. Please retry in ${rl.retryAfterSec}s.`,
+      });
+    }
+
+    const { email, password, displayName } = req.body || {};
+    if (
+      typeof email !== 'string' ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
+      email.length > 254
+    ) {
+      return res.status(400).json({ error: 'Please provide a valid email address.' });
+    }
+    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanName =
+      typeof displayName === 'string' && displayName.trim().length > 0
+        ? displayName.trim().slice(0, 80)
+        : cleanEmail.split('@')[0];
+
+    const store = loadStore();
+    const existing = store.users.find((u) => u.email === cleanEmail);
+    if (existing && existing.emailVerified) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+
+    if (!isSmtpConfigured()) {
+      return res.status(503).json({
+        emailConfigured: false,
+        error:
+          'Email delivery provider (SMTP) is not configured on this server. Configure SMTP_HOST, SMTP_USER, and SMTP_PASS in server secrets to send 6-digit verification codes, or use Google Sign-In / Guest Mode.',
+      });
+    }
+
+    const code = generateSixDigitCode();
+    const now = Date.now();
+    store.otps = store.otps.filter(
+      (o) => !(o.email === cleanEmail && o.purpose === 'verify_email')
+    );
+    store.otps.push({
+      email: cleanEmail,
+      purpose: 'verify_email',
+      codeHash: hashOtpCode(cleanEmail, 'verify_email', code),
+      expiresAt: now + 10 * 60 * 1000,
+      resendAvailableAt: now + 60 * 1000,
+      attemptsRemaining: 5,
+      pendingUserPayload: {
+        uid: `usr_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+        displayName: cleanName,
+        passwordHash: hashPassword(password),
+      },
+    });
+    saveStore(store);
+
+    try {
+      await sendVerificationEmail({
+        to: cleanEmail,
+        code,
+        purpose: 'verify_email',
+      });
+      return res.json({
+        ok: true,
+        emailConfigured: true,
+        email: cleanEmail,
+        expiresInSeconds: 600,
+        resendCooldownSeconds: 60,
+        maxAttempts: 5,
+      });
+    } catch (err) {
+      // Do not lock the user in a 60s resend cooldown if delivery itself failed
+      const latestStore = loadStore();
+      latestStore.otps = latestStore.otps.filter(
+        (o) => !(o.email === cleanEmail && o.purpose === 'verify_email')
+      );
+      saveStore(latestStore);
+      const msg = err instanceof Error ? err.message : 'Failed to deliver verification email via SMTP.';
+      return res.status(502).json({
+        error: msg,
+      });
+    }
+  });
+
+  app.post('/api/auth/verify-email', (req, res) => {
+    const ip = req.ip || 'unknown';
+    const rl = checkRateLimit(`verify:${ip}`, 15, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({
+        error: `Too many verification attempts. Retry in ${rl.retryAfterSec}s.`,
+      });
+    }
+
+    const { email, code } = req.body || {};
+    const cleanCode = typeof code === 'string' ? code.replace(/\s+/g, '') : '';
+    if (typeof email !== 'string' || !/^\d{6}$/.test(cleanCode)) {
+      return res.status(400).json({ error: 'Enter a valid email and 6-digit numeric code.' });
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    const store = loadStore();
+    const record = store.otps.find(
+      (o) => o.email === cleanEmail && o.purpose === 'verify_email'
+    );
+    if (!record) {
+      return res.status(404).json({ error: 'No active verification request found for this email.' });
+    }
+    if (Date.now() > record.expiresAt) {
+      store.otps = store.otps.filter((o) => o !== record);
+      saveStore(store);
+      return res.status(410).json({ error: 'Verification code has expired. Please request a new code.' });
+    }
+    if (record.attemptsRemaining <= 0) {
+      store.otps = store.otps.filter((o) => o !== record);
+      saveStore(store);
+      return res.status(429).json({ error: 'Maximum verification attempts exceeded. Please request a new code.' });
+    }
+
+    const expectedHash = hashOtpCode(cleanEmail, 'verify_email', cleanCode);
+    const valid = crypto.timingSafeEqual(
+      Buffer.from(expectedHash, 'hex'),
+      Buffer.from(record.codeHash, 'hex')
+    );
+
+    if (!valid) {
+      record.attemptsRemaining -= 1;
+      if (record.attemptsRemaining <= 0) {
+        store.otps = store.otps.filter((o) => o !== record);
+      }
+      saveStore(store);
+      return res.status(400).json({
+        error: 'Incorrect verification code.',
+        attemptsRemaining: record.attemptsRemaining,
+      });
+    }
+
+    const existingUser = store.users.find((u) => u.email === cleanEmail);
+    const nowIso = new Date().toISOString();
+    let activeUser: StoredUser;
+
+    if (record.pendingUserPayload) {
+      activeUser = {
+        uid: record.pendingUserPayload.uid,
+        email: cleanEmail,
+        displayName: record.pendingUserPayload.displayName,
+        passwordHash: record.pendingUserPayload.passwordHash,
+        emailVerified: true,
+        authProvider: 'custom',
+        preferences: existingUser?.preferences || defaultUserPreferences(),
+        watchlist: existingUser?.watchlist || [],
+        history: existingUser?.history || [],
+        createdAt: existingUser?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+      store.users = store.users.filter((u) => u.email !== cleanEmail);
+      store.users.push(activeUser);
+    } else if (existingUser) {
+      existingUser.emailVerified = true;
+      existingUser.updatedAt = nowIso;
+      activeUser = existingUser;
+    } else {
+      return res.status(400).json({ error: 'Registration payload missing. Please register again.' });
+    }
+
+    store.otps = store.otps.filter((o) => o !== record);
+    saveStore(store);
+
+    const isOwner = isAuthorizedOwnerEmail(activeUser.email, true);
+    const token = signSessionToken({ sub: activeUser.uid, email: activeUser.email, role: 'user' });
+    setSessionCookie(req, res, 'dm_user_session', token, 60 * 60 * 24 * 7);
+
+    return res.json({
+      ok: true,
+      token,
+      user: {
+        mode: 'registered',
+        uid: activeUser.uid,
+        email: activeUser.email,
+        displayName: activeUser.displayName,
+        emailVerified: true,
+        isOwner,
+        role: isOwner ? 'owner' : 'user',
+        authProvider: 'custom',
+        preferences: activeUser.preferences,
+      },
+      watchlist: activeUser.watchlist,
+      history: activeUser.history,
+    });
+  });
+
+  app.post('/api/auth/resend-code', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    const rl = checkRateLimit(`resend:${ip}`, 8, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({
+        error: `Rate limit reached. Retry in ${rl.retryAfterSec}s.`,
+      });
+    }
+    const { email, purpose } = req.body || {};
+    if (typeof email !== 'string' || !email.trim()) {
+      return res.status(400).json({ error: 'Email is required.' });
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    const targetPurpose = purpose === 'password_reset' ? 'password_reset' : 'verify_email';
+
+    if (!isSmtpConfigured()) {
+      return res.status(503).json({
+        emailConfigured: false,
+        error: 'Email delivery provider (SMTP) is not configured on this server.',
+      });
+    }
+
+    const store = loadStore();
+    let record = store.otps.find(
+      (o) => o.email === cleanEmail && o.purpose === targetPurpose
+    );
+    if (!record && targetPurpose === 'verify_email') {
+      const unverifiedUser = store.users.find((u) => u.email === cleanEmail && !u.emailVerified);
+      if (unverifiedUser) {
+        record = {
+          email: cleanEmail,
+          purpose: 'verify_email',
+          codeHash: '',
+          expiresAt: 0,
+          resendAvailableAt: 0,
+          attemptsRemaining: 5,
+        };
+        store.otps.push(record);
+      }
+    }
+    if (!record) {
+      return res.status(404).json({
+        error: 'No active code request found. Please submit the form again to receive a code.',
+      });
+    }
+    const now = Date.now();
+    if (now < record.resendAvailableAt) {
+      const waitSec = Math.ceil((record.resendAvailableAt - now) / 1000);
+      return res.status(429).json({
+        retryAfterSeconds: waitSec,
+        error: `Please wait ${waitSec}s before requesting another code.`,
+      });
+    }
+
+    const prevRecord = { ...record };
+    const newCode = generateSixDigitCode();
+    record.codeHash = hashOtpCode(cleanEmail, targetPurpose, newCode);
+    record.expiresAt = now + 10 * 60 * 1000;
+    record.resendAvailableAt = now + 60 * 1000;
+    record.attemptsRemaining = 5;
+    saveStore(store);
+
+    try {
+      await sendVerificationEmail({ to: cleanEmail, code: newCode, purpose: targetPurpose });
+      return res.json({ ok: true, resendCooldownSeconds: 60 });
+    } catch (err) {
+      const latestStore = loadStore();
+      const targetRec = latestStore.otps.find(
+        (o) => o.email === cleanEmail && o.purpose === targetPurpose
+      );
+      if (targetRec) {
+        targetRec.resendAvailableAt = prevRecord.resendAvailableAt;
+        saveStore(latestStore);
+      }
+      const msg = err instanceof Error ? err.message : 'SMTP failed to deliver new verification code.';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    const rl = checkRateLimit(`login:${ip}`, 15, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({
+        error: `Too many login attempts. Retry in ${rl.retryAfterSec}s.`,
+      });
+    }
+    const { email, password } = req.body || {};
+    if (typeof email !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    const store = loadStore();
+    const user = store.users.find((u) => u.email === cleanEmail);
+
+    // Handle pending unverified registration attempting to sign in -> send/resume 6-digit code
+    if (!user) {
+      const pending = store.otps.find(
+        (o) => o.email === cleanEmail && o.purpose === 'verify_email' && o.pendingUserPayload
+      );
+      if (pending?.pendingUserPayload && verifyPassword(password, pending.pendingUserPayload.passwordHash)) {
+        const now = Date.now();
+        if (now < pending.resendAvailableAt && now < pending.expiresAt) {
+          const waitSec = Math.ceil((pending.resendAvailableAt - now) / 1000);
+          return res.status(403).json({
+            requiresEmailVerification: true,
+            email: cleanEmail,
+            resendCooldownSeconds: waitSec,
+            error: 'Email verification is required. Enter the 6-digit code sent to your inbox.',
+          });
+        }
+        if (isSmtpConfigured()) {
+          const code = generateSixDigitCode();
+          pending.codeHash = hashOtpCode(cleanEmail, 'verify_email', code);
+          pending.expiresAt = now + 10 * 60 * 1000;
+          pending.resendAvailableAt = now + 60 * 1000;
+          pending.attemptsRemaining = 5;
+          saveStore(store);
+          try {
+            await sendVerificationEmail({ to: cleanEmail, code, purpose: 'verify_email' });
+          } catch (err) {
+            return res.status(502).json({
+              error: err instanceof Error ? err.message : 'SMTP delivery failed.',
+            });
+          }
+        }
+        return res.status(403).json({
+          requiresEmailVerification: true,
+          email: cleanEmail,
+          resendCooldownSeconds: 60,
+          error: 'A 6-digit verification code has been sent to your email. Verify to finish sign-in.',
+        });
+      }
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    if (!user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+      return res.status(401).json({
+        error: user.authProvider === 'firebase_google' && !user.passwordHash
+          ? 'This account uses Google Sign-In. Please tap Continue with Google.'
+          : 'Invalid email or password.',
+      });
+    }
+
+    if (!user.emailVerified) {
+      const now = Date.now();
+      let record = store.otps.find((o) => o.email === cleanEmail && o.purpose === 'verify_email');
+      if (!record || now >= record.resendAvailableAt) {
+        if (!isSmtpConfigured()) {
+          return res.status(503).json({
+            error: 'Email verification is required, and SMTP is not configured on this server.',
+          });
+        }
+        const code = generateSixDigitCode();
+        store.otps = store.otps.filter(
+          (o) => !(o.email === cleanEmail && o.purpose === 'verify_email')
+        );
+        record = {
+          email: cleanEmail,
+          purpose: 'verify_email',
+          codeHash: hashOtpCode(cleanEmail, 'verify_email', code),
+          expiresAt: now + 10 * 60 * 1000,
+          resendAvailableAt: now + 60 * 1000,
+          attemptsRemaining: 5,
+        };
+        store.otps.push(record);
+        saveStore(store);
+        try {
+          await sendVerificationEmail({ to: cleanEmail, code, purpose: 'verify_email' });
+        } catch (err) {
+          return res.status(502).json({
+            error: err instanceof Error ? err.message : 'Failed to send verification code.',
+          });
+        }
+      }
+      return res.status(403).json({
+        requiresEmailVerification: true,
+        email: cleanEmail,
+        resendCooldownSeconds: Math.max(0, Math.ceil((record.resendAvailableAt - now) / 1000)),
+        error: 'Email verification is required. Enter the 6-digit verification code sent to your inbox.',
+      });
+    }
+
+    const isOwner = isAuthorizedOwnerEmail(user.email, true);
+    const token = signSessionToken({ sub: user.uid, email: user.email, role: 'user' });
+    setSessionCookie(req, res, 'dm_user_session', token, 60 * 60 * 24 * 7);
+    return res.json({
+      ok: true,
+      token,
+      user: {
+        mode: 'registered',
+        uid: user.uid,
+        email: user.email,
+        displayName: user.displayName,
+        emailVerified: true,
+        isOwner,
+        role: isOwner ? 'owner' : 'user',
+        authProvider: user.authProvider || 'custom',
+        preferences: user.preferences,
+      },
+      watchlist: user.watchlist,
+      history: user.history,
+    });
+  });
+
+  app.post('/api/auth/request-reset', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    const rl = checkRateLimit(`reset:${ip}`, 6, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ error: `Please retry in ${rl.retryAfterSec}s.` });
+    }
+    const { email } = req.body || {};
+    if (typeof email !== 'string') {
+      return res.status(400).json({ error: 'Valid email is required.' });
+    }
+    if (!isSmtpConfigured()) {
+      return res.status(503).json({
+        emailConfigured: false,
+        error:
+          'SMTP email delivery is not configured on this server. Password reset codes require SMTP_HOST, SMTP_USER, and SMTP_PASS.',
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const store = loadStore();
+    const user = store.users.find((u) => u.email === cleanEmail && u.emailVerified);
+    if (!user) {
+      // Do not reveal account existence
+      return res.json({ ok: true, resendCooldownSeconds: 60 });
+    }
+
+    const code = generateSixDigitCode();
+    const now = Date.now();
+    store.otps = store.otps.filter(
+      (o) => !(o.email === cleanEmail && o.purpose === 'password_reset')
+    );
+    store.otps.push({
+      email: cleanEmail,
+      purpose: 'password_reset',
+      codeHash: hashOtpCode(cleanEmail, 'password_reset', code),
+      expiresAt: now + 10 * 60 * 1000,
+      resendAvailableAt: now + 60 * 1000,
+      attemptsRemaining: 5,
+    });
+    saveStore(store);
+
+    try {
+      await sendVerificationEmail({ to: cleanEmail, code, purpose: 'password_reset' });
+      return res.json({ ok: true, resendCooldownSeconds: 60 });
+    } catch (err) {
+      const latestStore = loadStore();
+      latestStore.otps = latestStore.otps.filter(
+        (o) => !(o.email === cleanEmail && o.purpose === 'password_reset')
+      );
+      saveStore(latestStore);
+      return res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to send password reset code via SMTP.',
+      });
+    }
+  });
+
+  app.post('/api/auth/confirm-reset', (req, res) => {
+    const { email, code, newPassword } = req.body || {};
+    const cleanCode = typeof code === 'string' ? code.replace(/\s+/g, '') : '';
+    if (
+      typeof email !== 'string' ||
+      !/^\d{6}$/.test(cleanCode) ||
+      typeof newPassword !== 'string' ||
+      newPassword.length < 8
+    ) {
+      return res.status(400).json({
+        error: 'Provide valid email, 6-digit code, and new password (8+ characters).',
+      });
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    const store = loadStore();
+    const record = store.otps.find(
+      (o) => o.email === cleanEmail && o.purpose === 'password_reset'
+    );
+    if (!record || Date.now() > record.expiresAt || record.attemptsRemaining <= 0) {
+      return res.status(400).json({ error: 'Invalid or expired reset code.' });
+    }
+
+    const expectedHash = hashOtpCode(cleanEmail, 'password_reset', cleanCode);
+    const valid = crypto.timingSafeEqual(
+      Buffer.from(expectedHash, 'hex'),
+      Buffer.from(record.codeHash, 'hex')
+    );
+    if (!valid) {
+      record.attemptsRemaining -= 1;
+      saveStore(store);
+      return res.status(400).json({
+        error: 'Incorrect reset code.',
+        attemptsRemaining: record.attemptsRemaining,
+      });
+    }
+
+    const user = store.users.find((u) => u.email === cleanEmail);
+    if (!user) {
+      return res.status(404).json({ error: 'User account not found.' });
+    }
+    user.passwordHash = hashPassword(newPassword);
+    user.updatedAt = new Date().toISOString();
+    store.otps = store.otps.filter((o) => o !== record);
+    saveStore(store);
+
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/auth/google', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const bodyToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    const idToken = bodyToken || bearerToken;
+    if (!idToken) {
+      return res.status(400).json({ error: 'Google ID token is required.' });
+    }
+
+    const fbCfg = loadFirebaseConfig();
+    if (!fbCfg?.projectId) {
+      return res.status(503).json({
+        error: 'Firebase project configuration is missing on the server.',
+      });
+    }
+
+    const fbUser = await verifyFirebaseIdToken(idToken, fbCfg.projectId);
+    if (!fbUser || !fbUser.email_verified || !fbUser.email) {
+      return res.status(401).json({
+        error: 'Google authentication could not be verified. Please sign in again.',
+      });
+    }
+
+    const cleanEmail = fbUser.email.trim().toLowerCase();
+    const authInfo: AuthedUserInfo = {
+      uid: fbUser.uid,
+      email: cleanEmail,
+      emailVerified: true,
+      isOwner: isAuthorizedOwnerEmail(cleanEmail, true),
+      authProvider: 'firebase_google',
+    };
+
+    const stored = await withStoreLock(() => {
+      const store = loadStore();
+      const user = ensureStoredUserForAuth(store, authInfo);
+      if (user.authProvider !== 'firebase_google' || !user.emailVerified) {
+        user.authProvider = 'firebase_google';
+        user.emailVerified = true;
+        user.updatedAt = new Date().toISOString();
+        saveStore(store);
+      }
+      return user;
+    });
+
+    const isOwner = isAuthorizedOwnerEmail(cleanEmail, true);
+    const userToken = signSessionToken({
+      sub: stored.uid,
+      email: cleanEmail,
+      role: 'user',
+    });
+    setSessionCookie(req, res, 'dm_user_session', userToken, 60 * 60 * 24 * 7);
+
+    let adminToken: string | undefined;
+    if (isOwner) {
+      setCachedOwnerFirebaseToken(idToken);
+      adminToken = signSessionToken(
+        { sub: 'admin', email: cleanEmail, role: 'admin' },
+        60 * 60 * 12
+      );
+      setSessionCookie(req, res, 'dm_admin_session', adminToken, 60 * 60 * 12);
+    }
+
+    return res.json({
+      ok: true,
+      token: userToken,
+      ...(adminToken ? { adminToken } : {}),
+      isOwner,
+      user: {
+        mode: 'registered',
+        uid: stored.uid,
+        email: stored.email,
+        displayName: stored.displayName,
+        emailVerified: true,
+        isOwner,
+        role: isOwner ? 'owner' : 'user',
+        authProvider: 'firebase_google',
+        preferences: stored.preferences,
+      },
+      watchlist: stored.watchlist,
+      history: stored.history,
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res, 'dm_user_session');
+    res.json({ ok: true });
+  });
+
+  // --- User Account & Sync ---
+  app.get('/api/user/me', async (req: AuthedRequest, res) => {
+    const authUser = await resolveUserAuth(req);
+    if (!authUser) {
+      return res.json({ authenticated: false });
+    }
+    const store = loadStore();
+    const stored = ensureStoredUserForAuth(store, authUser);
+    const isOwner = isAuthorizedOwnerEmail(stored.email || authUser.email, stored.emailVerified);
+    return res.json({
+      authenticated: true,
+      user: {
+        mode: 'registered',
+        uid: stored.uid,
+        email: stored.email,
+        displayName: stored.displayName,
+        emailVerified: stored.emailVerified,
+        isOwner,
+        role: isOwner ? 'owner' : 'user',
+        authProvider: authUser.authProvider,
+        preferences: stored.preferences,
+      },
+      watchlist: stored.watchlist,
+      history: stored.history,
+    });
+  });
+
+  app.put('/api/user/preferences', requireUser, (req: AuthedRequest, res) => {
+    const store = loadStore();
+    const user = ensureStoredUserForAuth(store, req.userSession!);
+    const { displayName, preferences } = req.body || {};
+    if (typeof displayName === 'string' && displayName.trim()) {
+      user.displayName = displayName.trim().slice(0, 80);
+    }
+    if (preferences && typeof preferences === 'object') {
+      user.preferences = {
+        ...user.preferences,
+        language: ['en', 'ur', 'roman_ur'].includes(preferences.language)
+          ? preferences.language
+          : user.preferences.language,
+        preferredQuality: ['auto', '360p', '480p', '720p', '1080p', '1440p', '2160p'].includes(
+          preferences.preferredQuality
+        )
+          ? preferences.preferredQuality
+          : user.preferences.preferredQuality,
+        preferredAudio:
+          typeof preferences.preferredAudio === 'string'
+            ? preferences.preferredAudio.slice(0, 40)
+            : user.preferences.preferredAudio,
+        preferredSubtitle:
+          typeof preferences.preferredSubtitle === 'string'
+            ? preferences.preferredSubtitle.slice(0, 40)
+            : user.preferences.preferredSubtitle,
+        autoPlayNext:
+          typeof preferences.autoPlayNext === 'boolean'
+            ? preferences.autoPlayNext
+            : user.preferences.autoPlayNext,
+        notifyNewEpisodes:
+          typeof preferences.notifyNewEpisodes === 'boolean'
+            ? preferences.notifyNewEpisodes
+            : user.preferences.notifyNewEpisodes,
+        notifyNewReleases:
+          typeof preferences.notifyNewReleases === 'boolean'
+            ? preferences.notifyNewReleases
+            : user.preferences.notifyNewReleases,
+        notifyPromos:
+          typeof preferences.notifyPromos === 'boolean'
+            ? preferences.notifyPromos
+            : user.preferences.notifyPromos,
+      };
+    }
+    user.updatedAt = new Date().toISOString();
+    saveStore(store);
+    res.json({ ok: true, preferences: user.preferences, displayName: user.displayName });
+  });
+
+  app.put('/api/user/watchlist', requireUser, (req: AuthedRequest, res) => {
+    const { watchlist } = req.body || {};
+    if (!Array.isArray(watchlist) || watchlist.length > 500) {
+      return res.status(400).json({ error: 'Invalid watchlist payload.' });
+    }
+    const store = loadStore();
+    const user = ensureStoredUserForAuth(store, req.userSession!);
+    user.watchlist = watchlist.slice(0, 500);
+    user.updatedAt = new Date().toISOString();
+    saveStore(store);
+    res.json({ ok: true, watchlist: user.watchlist });
+  });
+
+  app.put('/api/user/history', requireUser, (req: AuthedRequest, res) => {
+    const { history } = req.body || {};
+    if (!Array.isArray(history) || history.length > 500) {
+      return res.status(400).json({ error: 'Invalid history payload.' });
+    }
+    const store = loadStore();
+    const user = ensureStoredUserForAuth(store, req.userSession!);
+    user.history = history.slice(0, 500);
+    user.updatedAt = new Date().toISOString();
+    saveStore(store);
+    res.json({ ok: true, history: user.history });
+  });
+
+  app.delete('/api/user/account', requireUser, (req: AuthedRequest, res) => {
+    const store = loadStore();
+    store.users = store.users.filter((u) => u.uid !== req.userSession!.uid);
+    saveStore(store);
+    clearSessionCookie(req, res, 'dm_user_session');
+    res.json({ ok: true });
+  });
+
+  // --- Private Admin Authentication & RBAC ---
+  app.get('/api/admin/status', async (req: AuthedRequest, res) => {
+    const store = loadStore();
+    const cookies = parseCookies(req);
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const adminCookieToken = cookies.dm_admin_session || bearerToken;
+
+    let admin: { email: string } | null = null;
+    if (adminCookieToken) {
+      const verified = verifySessionToken(adminCookieToken);
+      if (verified && verified.role === 'admin') {
+        admin = { email: verified.email || 'livinglegend9800@gmail.com' };
+      }
+    }
+
+    // Resolve user session ONCE (eliminates double Google cert verification wait!)
+    const userAuth = await resolveUserAuth(req);
+    if (!admin && userAuth && userAuth.isOwner && userAuth.email) {
+      admin = { email: userAuth.email };
+    }
+
+    const fbCfg = loadFirebaseConfig();
+    const firebaseConfigured = Boolean(fbCfg?.projectId && fbCfg?.apiKey);
+    const envPasscodeConfigured = Boolean(cleanEnvSecret(process.env.ADMIN_PASSCODE));
+    const claimed = Boolean(store.adminCredential?.passwordHash);
+    res.json({
+      authenticated: Boolean(admin),
+      isOwner: Boolean(admin || userAuth?.isOwner),
+      isSignedInNonOwner: Boolean(!admin && userAuth && !userAuth.isOwner),
+      signedInEmail: userAuth?.email || null,
+      adminEmail: admin?.email || null,
+      firebaseConfigured,
+      requiresFirstRunClaim: !firebaseConfigured && !envPasscodeConfigured && !claimed,
+      envPasscodeConfigured,
+      hasCustomPasscode: claimed,
+      passcodeUpdatedAt: store.adminCredential?.claimedAt || null,
+    });
+  });
+
+  app.post('/api/admin/claim', async (req: AuthedRequest, res) => {
+    const ip = req.ip || 'unknown';
+    const rl = checkRateLimit(`admin-claim:${ip}`, 5, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ error: `Retry in ${rl.retryAfterSec}s.` });
+    }
+    const userAuth = await resolveUserAuth(req);
+    if (!userAuth || !userAuth.isOwner) {
+      return res.status(403).json({
+        error: 'Only the verified Dastaan M+ Owner account can claim administrator access.',
+      });
+    }
+    if (cleanEnvSecret(process.env.ADMIN_PASSCODE)) {
+      return res.status(403).json({
+        error: 'Admin passcode is already managed via server environment configuration.',
+      });
+    }
+    const store = loadStore();
+    if (store.adminCredential?.passwordHash) {
+      return res.status(409).json({ error: 'Administrator access has already been claimed.' });
+    }
+    const { password } = req.body || {};
+    if (typeof password !== 'string' || password.length < 10 || password.length > 128) {
+      return res.status(400).json({ error: 'Admin passcode must be 10–128 characters.' });
+    }
+    store.adminCredential = {
+      passwordHash: hashPassword(password),
+      claimedAt: new Date().toISOString(),
+      overriddenByOwner: true,
+    };
+    addAuditLog(
+      store,
+      userAuth.email || 'livinglegend9800@gmail.com',
+      'admin_claim',
+      'system',
+      'admin',
+      'Dastaan M+ Admin',
+      'First-run administrator password claimed and locked by Owner.'
+    );
+    saveStore(store);
+
+    const token = signSessionToken({
+      sub: 'admin',
+      email: userAuth.email || 'livinglegend9800@gmail.com',
+      role: 'admin',
+    });
+    setSessionCookie(req, res, 'dm_admin_session', token, 60 * 60 * 12);
+    return res.json({
+      ok: true,
+      token,
+      adminEmail: userAuth.email || 'livinglegend9800@gmail.com',
+    });
+  });
+
+  app.post('/api/admin/passcode/reset', async (req: AuthedRequest, res) => {
+    if (!verifyMutationOrigin(req)) {
+      return res.status(403).json({ error: 'Invalid request origin.' });
+    }
+    const ip = req.ip || 'unknown';
+    const rl = checkRateLimit(`admin-passcode-reset:${ip}`, 10, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ error: `Too many requests. Retry in ${rl.retryAfterSec}s.` });
+    }
+
+    const adminAuth = await resolveAdminAuth(req);
+    const userAuth = await resolveUserAuth(req);
+    const verifiedOwnerEmail =
+      adminAuth?.email || (userAuth?.isOwner && userAuth.email ? userAuth.email : '');
+
+    if (!verifiedOwnerEmail) {
+      return res.status(403).json({
+        error: 'Sign in with the verified Owner Google account before resetting the Administrator Passcode.',
+      });
+    }
+
+    const rawPasscode =
+      typeof req.body?.passcode === 'string'
+        ? req.body.passcode.trim()
+        : typeof req.body?.password === 'string'
+          ? req.body.password.trim()
+          : '';
+    if (rawPasscode.length < 10 || rawPasscode.length > 128) {
+      return res.status(400).json({
+        error: 'New Administrator Passcode must be between 10 and 128 characters (10+ digits supported).',
+      });
+    }
+
+    const updatedAt = new Date().toISOString();
+    await withStoreLock(() => {
+      const store = loadStore();
+      store.adminCredential = {
+        passwordHash: hashPassword(rawPasscode),
+        claimedAt: updatedAt,
+        overriddenByOwner: true,
+      };
+      addAuditLog(
+        store,
+        verifiedOwnerEmail,
+        'passcode_reset',
+        'system',
+        'admin_passcode',
+        'Administrator Passcode',
+        'Owner reset and encrypted a new Administrator Passcode.'
+      );
+      saveStore(store);
+    });
+
+    const adminToken = signSessionToken(
+      { sub: 'admin', email: verifiedOwnerEmail, role: 'admin' },
+      60 * 60 * 12
+    );
+    setSessionCookie(req, res, 'dm_admin_session', adminToken, 60 * 60 * 12);
+
+    return res.json({
+      ok: true,
+      adminToken,
+      hasCustomPasscode: true,
+      message: 'New 10+ character Administrator Passcode saved and encrypted securely.',
+    });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    const ip = req.ip || 'unknown';
+    const rl = checkRateLimit(`admin-login:${ip}`, 10, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ error: `Too many attempts. Retry in ${rl.retryAfterSec}s.` });
+    }
+    const { password } = req.body || {};
+    if (typeof password !== 'string' || !password) {
+      return res.status(400).json({ error: 'Admin passcode is required.' });
+    }
+
+    const envPasscode = cleanEnvSecret(process.env.ADMIN_PASSCODE);
+    const store = loadStore();
+    let authorized = false;
+
+    if (store.adminCredential?.overriddenByOwner && store.adminCredential.passwordHash) {
+      authorized = verifyPassword(password, store.adminCredential.passwordHash);
+    } else if (envPasscode) {
+      const a = Buffer.from(password);
+      const b = Buffer.from(envPasscode);
+      authorized = a.length === b.length && crypto.timingSafeEqual(a, b);
+    } else if (store.adminCredential?.passwordHash) {
+      authorized = verifyPassword(password, store.adminCredential.passwordHash);
+    } else {
+      return res.status(400).json({ error: 'Admin passcode not configured. Sign in with the Owner account.' });
+    }
+
+    if (!authorized) {
+      return res.status(401).json({ error: 'Invalid administrator credentials.' });
+    }
+
+    const token = signSessionToken({
+      sub: 'admin',
+      email: 'livinglegend9800@gmail.com',
+      role: 'admin',
+    });
+    setSessionCookie(req, res, 'dm_admin_session', token, 60 * 60 * 12);
+    return res.json({ ok: true, token, adminEmail: 'livinglegend9800@gmail.com' });
+  });
+
+  app.post('/api/admin/logout', (req, res) => {
+    clearSessionCookie(req, res, 'dm_admin_session');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/smtp/verify', requireAdmin, async (_req, res) => {
+    const status = await verifySmtpConnection();
+    res.json({
+      ...status,
+      message: status.ok
+        ? status.provider && !status.host
+          ? `${status.provider} is configured and active for 6-digit OTP email delivery.`
+          : status.provider && status.provider.includes('Fallback')
+            ? `${status.provider} (${status.host}:${status.port} unreachable, HTTPS API fallback active).`
+            : `Connected to ${status.host}:${status.port} (${status.secure ? 'SSL' : 'STARTTLS'}) successfully.`
+        : status.error,
+    });
+  });
+
+  app.post('/api/admin/integrations/youtube-test', requireAdmin, async (_req, res) => {
+    const status = await testYouTubeDataApiKey();
+    res.json(status);
+  });
+
+  app.put('/api/admin/banners', requireAdmin, (req: AuthedRequest, res) => {
+    const { bannerDramaIds } = req.body || {};
+    if (!Array.isArray(bannerDramaIds)) {
+      return res.status(400).json({ error: 'bannerDramaIds must be an array.' });
+    }
+    const store = loadStore();
+    const validIds = new Set(store.content.map((c) => c.id));
+    const uniqueClean = Array.from(
+      new Set(
+        bannerDramaIds.filter(
+          (id): id is string => typeof id === 'string' && validIds.has(id)
+        )
+      )
+    );
+    store.bannerDramaIds = uniqueClean;
+    const bannerSet = new Set(uniqueClean);
+    store.content = store.content.map((c) => ({
+      ...c,
+      isFeatured: bannerSet.has(c.id),
+    }));
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'update_banners',
+      'system',
+      'home_banners',
+      'Home Banners',
+      `Updated Home screen hero banners (${uniqueClean.length} selected).`
+    );
+    saveStore(store);
+    return res.json({ ok: true, bannerDramaIds: store.bannerDramaIds });
+  });
+
+  app.put('/api/admin/settings/apk', requireAdmin, (req: AuthedRequest, res) => {
+    const { apkDownloadUrl, apkVersion, apkReleaseNotes } = req.body || {};
+    const rawUrl = typeof apkDownloadUrl === 'string' ? apkDownloadUrl.trim() : '';
+    if (rawUrl) {
+      const check = validateSafeExternalUrl(rawUrl);
+      if (!check.valid) {
+        return res.status(400).json({
+          error: check.reason || 'Provide a valid public HTTPS/HTTP direct APK download URL.',
+        });
+      }
+    }
+    const store = loadStore();
+    store.appSettings = {
+      apkDownloadUrl: rawUrl,
+      apkVersion:
+        typeof apkVersion === 'string' && apkVersion.trim()
+          ? apkVersion.trim().slice(0, 40)
+          : store.appSettings?.apkVersion || '1.0.0',
+      apkReleaseNotes:
+        typeof apkReleaseNotes === 'string'
+          ? apkReleaseNotes.trim().slice(0, 500)
+          : '',
+      apkUpdatedAt: new Date().toISOString(),
+    };
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'update_apk_settings',
+      'system',
+      'apk',
+      'Android APK',
+      rawUrl
+        ? `Updated public APK download link (v${store.appSettings.apkVersion}).`
+        : 'Cleared custom APK download link.'
+    );
+    saveStore(store);
+    return res.json({ ok: true, appSettings: store.appSettings });
+  });
+
+  app.get('/api/admin/apk/status', requireAdmin, (_req, res) => {
+    const store = loadStore();
+    const apkPath = resolveApkPath();
+    const manifest = readApkManifest();
+    const tools = detectAndroidBuildTools();
+    const externalApkUrl = resolveExternalApkUrl(store);
+    const keystorePresent = fs.existsSync(
+      path.resolve(process.cwd(), 'android', 'keystore.properties')
+    );
+    res.json({
+      apkAvailable: Boolean(apkPath || externalApkUrl),
+      localApkBuilt: Boolean(apkPath),
+      localApkPath: apkPath ? path.relative(process.cwd(), apkPath) : null,
+      apkSizeBytes: apkPath ? fs.statSync(apkPath).size : 0,
+      apkVersion: store.appSettings?.apkVersion || manifest?.version || '1.0.0',
+      externalApkUrl,
+      manifest,
+      keystoreConfigured: keystorePresent,
+      ...tools,
+      canBuildLocally: Boolean(tools.javaAvailable && tools.androidSdkPath),
+    });
+  });
+
+  app.post('/api/admin/apk/build', requireAdmin, (req: AuthedRequest, res) => {
+    const tools = detectAndroidBuildTools();
+    if (!tools.javaAvailable || !tools.androidSdkPath) {
+      return res.status(412).json({
+        ok: false,
+        canBuildLocally: false,
+        ...tools,
+        error:
+          'Android build environment (Java JDK and Android SDK) is not installed on this runtime host. Run "npm run build:apk" locally or via the GitHub Actions workflow (.github/workflows/build-android-apk.yml) to generate a genuine installable signed .apk, or paste a release APK URL below.',
+      });
+    }
+
+    const scriptPath = path.resolve(process.cwd(), 'scripts', 'build-apk.mjs');
+    if (!fs.existsSync(scriptPath)) {
+      return res.status(500).json({ ok: false, error: 'APK build script not found.' });
+    }
+
+    execFile(
+      process.execPath,
+      [scriptPath],
+      { cwd: process.cwd(), timeout: 10 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          return res.status(500).json({
+            ok: false,
+            error: `APK build failed: ${err.message}`,
+            output: `${stdout}\n${stderr}`.trim().slice(-2000),
+          });
+        }
+        const store = loadStore();
+        const manifest = readApkManifest();
+        if (manifest?.version) {
+          store.appSettings = {
+            ...store.appSettings,
+            apkVersion: manifest.version,
+            apkUpdatedAt: manifest.builtAt || new Date().toISOString(),
+          };
+        }
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'build_apk',
+          'system',
+          'apk',
+          'Android APK',
+          `Generated verified APK artifact (${manifest?.fileName || 'dastaan-m-plus-release.apk'}).`
+        );
+        saveStore(store);
+        return res.json({
+          ok: true,
+          manifest,
+          apkAvailable: Boolean(resolveApkPath()),
+          output: stdout.trim().slice(-1500),
+        });
+      }
+    );
+  });
+
+  // --- Protected Admin Catalog, Verification, Upload, Import & Analytics ---
+  app.get('/api/admin/catalog', requireAdmin, (_req, res) => {
+    const store = loadStore();
+    const epDatesByContent = new Map<string, string[]>();
+    for (const ep of store.episodes) {
+      if (!ep.releaseDate) continue;
+      const arr = epDatesByContent.get(ep.contentId);
+      if (arr) arr.push(ep.releaseDate);
+      else epDatesByContent.set(ep.contentId, [ep.releaseDate]);
+    }
+    const annotatedContent = store.content.map((c) => {
+      if (c.type !== 'drama' || c.releaseStatus !== 'on_air' || c.statusReviewFlag === null) {
+        return {
+          ...c,
+          broadcastSchedule: c.releaseStatus === 'on_air' ? c.broadcastSchedule : undefined,
+        };
+      }
+      const review = evaluateDramaStaleOnAirReview(c, epDatesByContent.get(c.id) || []);
+      return {
+        ...c,
+        statusReviewFlag: review.statusReviewFlag,
+        statusReviewReason: review.statusReviewReason,
+      };
+    });
+    const staleOnAirCount = annotatedContent.filter(
+      (c) => c.statusReviewFlag === 'needs_finished_review'
+    ).length;
+
+    const registeredUsersCount = store.users.length;
+    const verifiedUsersCount = store.users.filter((u) => u.emailVerified).length;
+    const usersList = store.users.map((u) => ({
+      uid: u.uid,
+      displayName: u.displayName,
+      email: u.email,
+      emailVerified: u.emailVerified,
+      isOwner: isAuthorizedOwnerEmail(u.email, u.emailVerified),
+      authProvider: u.authProvider || 'custom',
+      watchlistCount: u.watchlist.length,
+      historyCount: u.history.length,
+      createdAt: u.createdAt,
+    }));
+    const topContent = [...annotatedContent]
+      .sort((a, b) => b.viewCount - a.viewCount)
+      .slice(0, 10);
+    const topEpisodes = [...store.episodes]
+      .sort((a, b) => b.viewCount - a.viewCount)
+      .slice(0, 10);
+
+    res.json({
+      content: annotatedContent,
+      episodes: store.episodes,
+      promos: store.promos,
+      promoPlaylistSources: store.promoPlaylistSources || [],
+      channels: store.channels,
+      bannerDramaIds: store.bannerDramaIds || [],
+      staleOnAirCount,
+      appSettings: store.appSettings || { apkDownloadUrl: '', apkVersion: '1.0.0' },
+      auditLogs: store.auditLogs,
+      integrations: {
+        firebaseConfigured: Boolean(loadFirebaseConfig()?.projectId),
+        smtpConfigured: isSmtpConfigured(),
+        cloudflareConfigured: isCloudflareConfigured(),
+        youtubeApiConfigured: Boolean(
+          cleanEnvSecret(process.env.YOUTUBE_API_KEY) ||
+            cleanEnvSecret(process.env.YOUTUBE_DATA_API_KEY)
+        ),
+        tmdbApiConfigured: Boolean(cleanEnvSecret(process.env.TMDB_API_KEY)),
+      },
+      analytics: {
+        registeredUsersCount,
+        verifiedUsersCount,
+        guestSessions: store.analytics.guestSessions,
+        totalPlays: store.analytics.totalPlays,
+        recentPlayEvents: store.analytics.recentPlayEvents,
+        topContent,
+        topEpisodes,
+        usersList,
+      },
+    });
+  });
+
+  app.post('/api/admin/content', requireAdmin, async (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    if (
+      (b.type !== 'drama' && b.type !== 'movie' && b.type !== 'ost') ||
+      typeof b.title !== 'string' ||
+      !b.title.trim() ||
+      typeof b.sourceReference !== 'string' ||
+      !b.sourceReference.trim()
+    ) {
+      return res.status(400).json({
+        error: 'Content type (drama, movie, or ost), title, and official verification sourceReference are required.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const releaseDateConfirmed = Boolean(b.releaseDateConfirmed && b.releaseDate);
+    const titleConfirmed = b.titleConfirmed !== false;
+    const id = `cnt_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    // Default new dramas to 'finished' unless explicitly set/verified ON AIR or UPCOMING
+    const nextStatus = computeAutomaticReleaseStatus(
+      b.releaseStatus || (b.type === 'drama' ? 'finished' : 'released'),
+      b.releaseDate,
+      releaseDateConfirmed
+    );
+    const allowSchedule = nextStatus === 'on_air';
+
+    const publishImmediately = Boolean(b.publishImmediately);
+    const parsedSource = b.source && typeof b.source === 'object' ? (b.source as MediaSourceConfig) : undefined;
+    if (
+      publishImmediately &&
+      b.type === 'movie' &&
+      isPlayableStatus(nextStatus) &&
+      !hasPlayableVideoSource(parsedSource)
+    ) {
+      return res.status(400).json({
+        error:
+          'Cannot publish an active movie without a valid playable video source (Cloudflare Stream, HLS, MP4, or permitted embed).',
+      });
+    }
+
+    const newItem: MediaContent = {
+      id,
+      type: b.type,
+      title: titleConfirmed ? b.title.trim().slice(0, 200) : 'Coming Soon',
+      titleConfirmed,
+      description: typeof b.description === 'string' ? b.description.trim().slice(0, 3000) : '',
+      channelOrStudio:
+        typeof b.channelOrStudio === 'string' ? b.channelOrStudio.trim().slice(0, 120) : '',
+      genres: Array.isArray(b.genres)
+        ? b.genres.filter((g: unknown) => typeof g === 'string').slice(0, 15)
+        : b.type === 'ost'
+          ? ['OST', 'Soundtrack']
+          : [],
+      cast: sanitizeCastMembers(b.cast),
+      director:
+        typeof b.director === 'string' && b.director.trim()
+          ? b.director.trim().slice(0, 300)
+          : undefined,
+      producer:
+        typeof b.producer === 'string' && b.producer.trim()
+          ? b.producer.trim().slice(0, 300)
+          : undefined,
+      posterUrl: sanitizeMediaUrl(b.posterUrl),
+      backdropUrl: sanitizeMediaUrl(b.backdropUrl),
+      releaseStatus: nextStatus,
+      statusLockedByAdmin: Boolean(b.releaseStatus),
+      releaseDate: releaseDateConfirmed ? String(b.releaseDate).slice(0, 20) : undefined,
+      releaseDateConfirmed,
+      releaseYear: b.releaseYearConfirmed && b.releaseYear ? Number(b.releaseYear) : undefined,
+      releaseYearConfirmed: Boolean(b.releaseYearConfirmed && b.releaseYear),
+      broadcastSchedule:
+        allowSchedule && typeof b.broadcastSchedule === 'string' && b.broadcastSchedule.trim()
+          ? b.broadcastSchedule.trim().slice(0, 120)
+          : undefined,
+      introStartSeconds:
+        typeof b.introStartSeconds === 'number' && Number.isFinite(b.introStartSeconds)
+          ? Math.max(0, Math.floor(b.introStartSeconds))
+          : undefined,
+      introEndSeconds:
+        typeof b.introEndSeconds === 'number' && Number.isFinite(b.introEndSeconds)
+          ? Math.max(0, Math.floor(b.introEndSeconds))
+          : undefined,
+      durationMinutes: b.durationConfirmed && b.durationMinutes ? Number(b.durationMinutes) : undefined,
+      durationConfirmed: Boolean(b.durationConfirmed && b.durationMinutes),
+      audioLanguages: Array.isArray(b.audioLanguages) ? b.audioLanguages.slice(0, 15) : [],
+      subtitleLanguages: Array.isArray(b.subtitleLanguages) ? b.subtitleLanguages.slice(0, 15) : [],
+      source: parsedSource,
+      teaserSource: b.teaserSource && typeof b.teaserSource === 'object' ? b.teaserSource : undefined,
+      linkedPlaylistUrl:
+        typeof b.linkedPlaylistUrl === 'string' && b.linkedPlaylistUrl.trim()
+          ? sanitizeMediaUrl(b.linkedPlaylistUrl)
+          : undefined,
+      verificationStatus: publishImmediately ? 'approved' : 'pending_verification',
+      isPublished: publishImmediately,
+      scheduledPublishAt:
+        typeof b.scheduledPublishAt === 'string' && b.scheduledPublishAt
+          ? b.scheduledPublishAt
+          : undefined,
+      expiresAt: typeof b.expiresAt === 'string' && b.expiresAt ? b.expiresAt : undefined,
+      sourceReference: b.sourceReference.trim().slice(0, 1000),
+      isFeatured: Boolean(b.isFeatured),
+      isTrending: Boolean(b.isTrending),
+      isRecommended: Boolean(b.isRecommended),
+      viewCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await persistContentAssets(newItem);
+
+    await withStoreLock(() => {
+      const store = loadStore();
+      if (newItem.isFeatured && !store.bannerDramaIds.includes(newItem.id)) {
+        store.bannerDramaIds.push(newItem.id);
+      }
+      store.content.unshift(newItem);
+      if (publishImmediately) {
+        pushVerifiedNotification(store, {
+          type:
+            newItem.releaseStatus === 'upcoming' || newItem.releaseStatus === 'coming_soon'
+              ? 'upcoming_release'
+              : newItem.type === 'drama'
+                ? 'new_drama'
+                : 'new_movie',
+          title: newItem.titleConfirmed ? newItem.title : 'Coming Soon',
+          message: newItem.releaseDateConfirmed
+            ? `Verified ${newItem.type} confirmed for ${newItem.releaseDate}.`
+            : `Verified ${newItem.type} published on Dastaan M+.`,
+          contentId: newItem.id,
+        });
+      }
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        publishImmediately ? 'publish_immediate' : 'submit_pending',
+        'content',
+        newItem.id,
+        newItem.title,
+        publishImmediately
+          ? `Published ${newItem.type} live immediately (source: ${newItem.sourceReference}).`
+          : `Submitted ${newItem.type} to Pending Verification (source: ${newItem.sourceReference}).`
+      );
+      saveStore(store);
+    });
+    res.status(201).json({ item: newItem });
+  });
+
+  app.put('/api/admin/content/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const initialStore = loadStore();
+    const existing = initialStore.content.find((c) => c.id === req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Content not found.' });
+    const b = req.body || {};
+
+    const releaseDateConfirmed =
+      typeof b.releaseDateConfirmed === 'boolean'
+        ? b.releaseDateConfirmed && Boolean(b.releaseDate ?? existing.releaseDate)
+        : existing.releaseDateConfirmed;
+    const nextReleaseDate = releaseDateConfirmed
+      ? String(b.releaseDate ?? existing.releaseDate ?? '').slice(0, 20)
+      : undefined;
+
+    const computedNextStatus = computeAutomaticReleaseStatus(
+      b.releaseStatus || existing.releaseStatus,
+      nextReleaseDate,
+      releaseDateConfirmed
+    );
+    // Strict schedule rule: only ON AIR dramas keep broadcastSchedule
+    const allowSchedule = computedNextStatus === 'on_air';
+    const clearReviewFlag =
+      b.releaseStatus !== undefined || b.statusReviewFlag === null || computedNextStatus !== 'on_air';
+
+    const updated: MediaContent = {
+      ...existing,
+      title:
+        typeof b.title === 'string' && b.title.trim()
+          ? b.title.trim().slice(0, 200)
+          : existing.title,
+      titleConfirmed:
+        typeof b.titleConfirmed === 'boolean' ? b.titleConfirmed : existing.titleConfirmed,
+      description:
+        typeof b.description === 'string' ? b.description.slice(0, 3000) : existing.description,
+      channelOrStudio:
+        typeof b.channelOrStudio === 'string'
+          ? b.channelOrStudio.slice(0, 120)
+          : existing.channelOrStudio,
+      genres: Array.isArray(b.genres) ? b.genres.slice(0, 15) : existing.genres,
+      cast: b.cast !== undefined ? sanitizeCastMembers(b.cast) : existing.cast,
+      director:
+        b.director !== undefined
+          ? typeof b.director === 'string' && b.director.trim()
+            ? b.director.trim().slice(0, 300)
+            : undefined
+          : existing.director,
+      producer:
+        b.producer !== undefined
+          ? typeof b.producer === 'string' && b.producer.trim()
+            ? b.producer.trim().slice(0, 300)
+            : undefined
+          : existing.producer,
+      posterUrl: b.posterUrl !== undefined ? sanitizeMediaUrl(b.posterUrl) : existing.posterUrl,
+      backdropUrl:
+        b.backdropUrl !== undefined ? sanitizeMediaUrl(b.backdropUrl) : existing.backdropUrl,
+      releaseDate: nextReleaseDate,
+      releaseDateConfirmed,
+      releaseStatus: computedNextStatus,
+      statusLockedByAdmin:
+        typeof b.statusLockedByAdmin === 'boolean'
+          ? b.statusLockedByAdmin
+          : b.releaseStatus !== undefined
+            ? true
+            : existing.statusLockedByAdmin,
+      statusReviewFlag: clearReviewFlag ? null : existing.statusReviewFlag,
+      statusReviewReason: clearReviewFlag ? undefined : existing.statusReviewReason,
+      introStartSeconds:
+        b.introStartSeconds !== undefined
+          ? typeof b.introStartSeconds === 'number' && Number.isFinite(b.introStartSeconds)
+            ? Math.max(0, Math.floor(b.introStartSeconds))
+            : undefined
+          : existing.introStartSeconds,
+      introEndSeconds:
+        b.introEndSeconds !== undefined
+          ? typeof b.introEndSeconds === 'number' && Number.isFinite(b.introEndSeconds)
+            ? Math.max(0, Math.floor(b.introEndSeconds))
+            : undefined
+          : existing.introEndSeconds,
+      releaseYear:
+        b.releaseYearConfirmed && b.releaseYear ? Number(b.releaseYear) : existing.releaseYear,
+      releaseYearConfirmed:
+        typeof b.releaseYearConfirmed === 'boolean'
+          ? b.releaseYearConfirmed
+          : existing.releaseYearConfirmed,
+      broadcastSchedule: allowSchedule
+        ? b.broadcastSchedule !== undefined
+          ? typeof b.broadcastSchedule === 'string' && b.broadcastSchedule.trim()
+            ? b.broadcastSchedule.trim().slice(0, 120)
+            : undefined
+          : existing.broadcastSchedule
+        : undefined,
+      durationMinutes:
+        b.durationConfirmed && b.durationMinutes
+          ? Number(b.durationMinutes)
+          : existing.durationMinutes,
+      durationConfirmed:
+        typeof b.durationConfirmed === 'boolean'
+          ? b.durationConfirmed
+          : existing.durationConfirmed,
+      audioLanguages: Array.isArray(b.audioLanguages)
+        ? b.audioLanguages.slice(0, 15)
+        : existing.audioLanguages,
+      subtitleLanguages: Array.isArray(b.subtitleLanguages)
+        ? b.subtitleLanguages.slice(0, 15)
+        : existing.subtitleLanguages,
+      source: b.source !== undefined ? b.source : existing.source,
+      teaserSource: b.teaserSource !== undefined ? b.teaserSource : existing.teaserSource,
+      linkedPlaylistUrl:
+        b.linkedPlaylistUrl !== undefined
+          ? sanitizeMediaUrl(b.linkedPlaylistUrl) || undefined
+          : existing.linkedPlaylistUrl,
+      sourceReference:
+        typeof b.sourceReference === 'string' && b.sourceReference.trim()
+          ? b.sourceReference.trim().slice(0, 1000)
+          : existing.sourceReference,
+      scheduledPublishAt:
+        b.scheduledPublishAt !== undefined ? b.scheduledPublishAt : existing.scheduledPublishAt,
+      expiresAt: b.expiresAt !== undefined ? b.expiresAt : existing.expiresAt,
+      isFeatured: typeof b.isFeatured === 'boolean' ? b.isFeatured : existing.isFeatured,
+      isTrending: typeof b.isTrending === 'boolean' ? b.isTrending : existing.isTrending,
+      isRecommended:
+        typeof b.isRecommended === 'boolean' ? b.isRecommended : existing.isRecommended,
+      isPublished:
+        existing.verificationStatus === 'approved' && typeof b.isPublished === 'boolean'
+          ? b.isPublished
+          : existing.isPublished,
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (
+      updated.type === 'movie' &&
+      updated.isPublished &&
+      isPlayableStatus(updated.releaseStatus) &&
+      !hasPlayableVideoSource(updated.source)
+    ) {
+      return res.status(400).json({
+        error:
+          'Cannot publish an active movie without a valid playable video source (Cloudflare Stream, HLS, MP4, or permitted embed).',
+      });
+    }
+
+    await persistContentAssets(updated);
+
+    const saved = await withStoreLock(() => {
+      const store = loadStore();
+      const idx = store.content.findIndex((c) => c.id === req.params.id);
+      if (idx === -1) return null;
+
+      if (
+        existing.releaseDate !== updated.releaseDate &&
+        updated.releaseDateConfirmed &&
+        updated.verificationStatus === 'approved' &&
+        updated.isPublished
+      ) {
+        pushVerifiedNotification(store, {
+          type: 'date_change',
+          title: `Release Date Confirmed: ${updated.title}`,
+          message: `Official release date updated to ${updated.releaseDate}.`,
+          contentId: updated.id,
+        });
+      }
+
+      store.content[idx] = updated;
+      if (updated.isFeatured && !store.bannerDramaIds.includes(updated.id)) {
+        store.bannerDramaIds.push(updated.id);
+      } else if (!updated.isFeatured && store.bannerDramaIds.includes(updated.id)) {
+        store.bannerDramaIds = store.bannerDramaIds.filter((bid) => bid !== updated.id);
+      }
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'update_metadata',
+        'content',
+        updated.id,
+        updated.title,
+        `Updated metadata / publish status (published: ${updated.isPublished}).`
+      );
+      saveStore(store);
+      return updated;
+    });
+
+    if (!saved) return res.status(404).json({ error: 'Content not found.' });
+    res.json({ item: saved });
+  });
+
+  app.delete('/api/admin/content/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const checkStore = loadStore();
+    const targetExists = checkStore.content.some((c) => c.id === req.params.id);
+    if (!targetExists) return res.status(404).json({ error: 'Content not found.' });
+
+    try {
+      await ensureVerifiedPreOperationBackup('pre_delete');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Delete aborted: ${err.message}`
+            : 'Delete aborted because verified pre-delete backup failed.',
+      });
+    }
+
+    const deleted = await withStoreLock(() => {
+      const store = loadStore();
+      const target = store.content.find((c) => c.id === req.params.id);
+      if (!target) return false;
+      store.content = store.content.filter((c) => c.id !== req.params.id);
+      store.episodes = store.episodes.filter((e) => e.contentId !== req.params.id);
+      store.promos = store.promos.filter((p) => p.contentId !== req.params.id);
+      store.bannerDramaIds = store.bannerDramaIds.filter((bid) => bid !== req.params.id);
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'delete_content',
+        'content',
+        target.id,
+        target.title,
+        `Deleted ${target.type} and associated episodes/promos (pre-delete backup captured).`
+      );
+      saveStore(store, { allowCatalogDrop: true });
+      return true;
+    });
+    if (!deleted) return res.status(404).json({ error: 'Content not found.' });
+    res.json({ ok: true });
+  });
+
+  // Verification Queue Approve / Reject across content, episodes, promos, channels
+  app.post('/api/admin/verification/:targetType/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const { targetType, id } = req.params;
+    const { decision, publishNow, rejectionReason } = req.body || {};
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return res.status(400).json({ error: 'Decision must be approved or rejected.' });
+    }
+    const store = loadStore();
+    const now = new Date().toISOString();
+
+    if (targetType === 'content') {
+      const item = store.content.find((c) => c.id === id);
+      if (!item) return res.status(404).json({ error: 'Item not found.' });
+      const wantsPublish = decision === 'approved' ? Boolean(publishNow ?? true) : false;
+      if (
+        wantsPublish &&
+        item.type === 'movie' &&
+        isPlayableStatus(item.releaseStatus) &&
+        !hasPlayableVideoSource(item.source)
+      ) {
+        return res.status(400).json({
+          error:
+            'Attach a valid playable video source before publishing this active movie.',
+        });
+      }
+      item.verificationStatus = decision;
+      item.isPublished = wantsPublish;
+      item.rejectionReason =
+        decision === 'rejected' && typeof rejectionReason === 'string'
+          ? rejectionReason.slice(0, 300)
+          : undefined;
+      item.updatedAt = now;
+
+      if (decision === 'approved' && item.isPublished) {
+        pushVerifiedNotification(store, {
+          type:
+            item.releaseStatus === 'upcoming' || item.releaseStatus === 'coming_soon'
+              ? 'upcoming_release'
+              : item.type === 'drama'
+                ? 'new_drama'
+                : 'new_movie',
+          title: item.titleConfirmed ? item.title : 'Coming Soon',
+          message: item.releaseDateConfirmed
+            ? `Verified ${item.type} confirmed for ${item.releaseDate}.`
+            : `Verified ${item.type} published on Dastaan M+.`,
+          contentId: item.id,
+        });
+      }
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        `verify_${decision}`,
+        'content',
+        item.id,
+        item.title,
+        decision === 'approved'
+          ? `Approved & published=${item.isPublished}`
+          : `Rejected (${item.rejectionReason || 'No reason'})`
+      );
+      saveStore(store);
+      return res.json({ ok: true, item });
+    }
+
+    if (targetType === 'episode') {
+      const ep = store.episodes.find((e) => e.id === id);
+      if (!ep) return res.status(404).json({ error: 'Episode not found.' });
+      const wantsPublish = decision === 'approved' ? Boolean(publishNow ?? true) : false;
+      if (wantsPublish && isPlayableStatus(ep.releaseStatus) && !hasPlayableVideoSource(ep.source)) {
+        return res.status(400).json({
+          error:
+            'Cannot publish an active episode without a valid video source (Cloudflare Stream, HLS, MP4, or permitted embed).',
+        });
+      }
+      ep.verificationStatus = decision;
+      ep.isPublished = wantsPublish;
+      ep.updatedAt = now;
+      if (decision === 'approved' && ep.isPublished) {
+        pushVerifiedNotification(store, {
+          type: 'new_episode',
+          title: `New Episode: ${ep.title}`,
+          message: `Season ${ep.seasonNumber} Episode ${ep.episodeNumber} is now verified.`,
+          contentId: ep.contentId,
+        });
+      }
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        `verify_${decision}`,
+        'episode',
+        ep.id,
+        ep.title,
+        `Episode verification set to ${decision}.`
+      );
+      saveStore(store);
+      return res.json({ ok: true, item: ep });
+    }
+
+    if (targetType === 'promo') {
+      const promo = store.promos.find((p) => p.id === id);
+      if (!promo) return res.status(404).json({ error: 'Promo not found.' });
+      promo.verificationStatus = decision;
+      promo.isPublished = decision === 'approved' ? Boolean(publishNow ?? true) : false;
+      promo.updatedAt = now;
+      if (decision === 'approved' && promo.isPublished) {
+        pushVerifiedNotification(store, {
+          type: 'new_teaser',
+          title: `Official Promo: ${promo.title}`,
+          message: promo.dramaTitle,
+          contentId: promo.contentId,
+        });
+      }
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        `verify_${decision}`,
+        'promo',
+        promo.id,
+        promo.title,
+        `Promo verification set to ${decision}.`
+      );
+      saveStore(store);
+      return res.json({ ok: true, item: promo });
+    }
+
+    if (targetType === 'channel') {
+      const ch = store.channels.find((c) => c.id === id);
+      if (!ch) return res.status(404).json({ error: 'Channel not found.' });
+      ch.verificationStatus = decision;
+      ch.isPublished = decision === 'approved' ? Boolean(publishNow ?? true) : false;
+      ch.updatedAt = now;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        `verify_${decision}`,
+        'channel',
+        ch.id,
+        ch.name,
+        `Channel verification set to ${decision}.`
+      );
+      saveStore(store);
+      return res.json({ ok: true, item: ch });
+    }
+
+    return res.status(400).json({ error: 'Unsupported verification target type.' });
+  });
+
+  // Episodes CRUD
+  app.post('/api/admin/episodes', requireAdmin, async (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    if (
+      typeof b.contentId !== 'string' ||
+      typeof b.title !== 'string' ||
+      !b.title.trim() ||
+      typeof b.sourceReference !== 'string' ||
+      !b.sourceReference.trim()
+    ) {
+      return res.status(400).json({ error: 'Drama ID, title, and sourceReference are required.' });
+    }
+    const initialStore = loadStore();
+    if (!initialStore.content.some((c) => c.id === b.contentId)) {
+      return res.status(404).json({ error: 'Parent drama not found.' });
+    }
+    const releaseDateConfirmed = Boolean(b.releaseDateConfirmed && b.releaseDate);
+    const nextEpStatus = computeAutomaticReleaseStatus(
+      b.releaseStatus || 'released',
+      b.releaseDate,
+      releaseDateConfirmed
+    );
+    const epSource: MediaSourceConfig = b.source || {
+      kind: 'none',
+      url: '',
+      availableQualities: [],
+      subtitles: [],
+      audioTracks: [],
+    };
+    const publishImmediately = Boolean(b.publishImmediately);
+    if (publishImmediately && isPlayableStatus(nextEpStatus) && !hasPlayableVideoSource(epSource)) {
+      return res.status(400).json({
+        error:
+          'Cannot publish an active episode without a valid playable video source (Cloudflare Stream, HLS, MP4, or permitted embed).',
+      });
+    }
+
+    const ep: Episode = {
+      id: `ep_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+      contentId: b.contentId,
+      seasonNumber: Math.max(1, Number(b.seasonNumber || 1)),
+      episodeNumber: Math.max(1, Number(b.episodeNumber || 1)),
+      episodeNumberConfirmed: b.episodeNumberConfirmed !== false,
+      title: b.title.trim().slice(0, 200),
+      titleConfirmed: b.titleConfirmed !== false,
+      description: typeof b.description === 'string' ? b.description.slice(0, 2000) : '',
+      thumbnailUrl: sanitizeMediaUrl(b.thumbnailUrl),
+      durationMinutes: b.durationConfirmed && b.durationMinutes ? Number(b.durationMinutes) : undefined,
+      durationConfirmed: Boolean(b.durationConfirmed && b.durationMinutes),
+      releaseDate: releaseDateConfirmed ? String(b.releaseDate).slice(0, 20) : undefined,
+      releaseDateConfirmed,
+      releaseStatus: nextEpStatus,
+      ...(typeof b.introStartSeconds === 'number' && Number.isFinite(b.introStartSeconds) && b.introStartSeconds >= 0
+        ? { introStartSeconds: Math.floor(b.introStartSeconds) }
+        : {}),
+      ...(typeof b.introEndSeconds === 'number' && Number.isFinite(b.introEndSeconds) && b.introEndSeconds > 0
+        ? { introEndSeconds: Math.floor(b.introEndSeconds) }
+        : {}),
+      source: epSource,
+      verificationStatus: publishImmediately ? 'approved' : 'pending_verification',
+      isPublished: publishImmediately,
+      sourceReference: b.sourceReference.trim().slice(0, 1000),
+      viewCount: 0,
+      updatedAt: new Date().toISOString(),
+    };
+    await persistEpisodeThumbnail(ep);
+
+    const created = await withStoreLock(() => {
+      const store = loadStore();
+      if (!store.content.some((c) => c.id === ep.contentId)) return false;
+      store.episodes.push(ep);
+      if (publishImmediately) {
+        pushVerifiedNotification(store, {
+          type: 'new_episode',
+          title: `New Episode: ${ep.title}`,
+          message: `Season ${ep.seasonNumber} Episode ${ep.episodeNumber} is now available.`,
+          contentId: ep.contentId,
+        });
+      }
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        publishImmediately ? 'create_episode_published' : 'create_episode',
+        'episode',
+        ep.id,
+        ep.title,
+        publishImmediately
+          ? `Published Episode S${ep.seasonNumber}E${ep.episodeNumber} live immediately.`
+          : `Created Episode S${ep.seasonNumber}E${ep.episodeNumber} in Pending Verification.`
+      );
+      saveStore(store);
+      return true;
+    });
+    if (!created) return res.status(404).json({ error: 'Parent drama not found.' });
+    res.status(201).json({ item: ep });
+  });
+
+  app.put('/api/admin/episodes/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const store = loadStore();
+    const idx = store.episodes.findIndex((e) => e.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Episode not found.' });
+    const existing = store.episodes[idx];
+    const b = req.body || {};
+    const releaseDateConfirmed =
+      typeof b.releaseDateConfirmed === 'boolean'
+        ? b.releaseDateConfirmed && Boolean(b.releaseDate ?? existing.releaseDate)
+        : existing.releaseDateConfirmed;
+    const nextReleaseDate = releaseDateConfirmed
+      ? String(b.releaseDate ?? existing.releaseDate ?? '').slice(0, 20)
+      : undefined;
+    const updated: Episode = {
+      ...existing,
+      ...b,
+      id: existing.id,
+      contentId: existing.contentId,
+      releaseDate: nextReleaseDate,
+      releaseDateConfirmed,
+      releaseStatus: computeAutomaticReleaseStatus(
+        b.releaseStatus || existing.releaseStatus,
+        nextReleaseDate,
+        releaseDateConfirmed
+      ),
+      thumbnailUrl:
+        b.thumbnailUrl !== undefined ? sanitizeMediaUrl(b.thumbnailUrl) : existing.thumbnailUrl,
+      isPublished:
+        existing.verificationStatus === 'approved' && typeof b.isPublished === 'boolean'
+          ? b.isPublished
+          : existing.isPublished,
+      updatedAt: new Date().toISOString(),
+    };
+    if (
+      updated.isPublished &&
+      updated.releaseStatus === 'released' &&
+      !hasPlayableVideoSource(updated.source)
+    ) {
+      return res.status(400).json({
+        error:
+          'Cannot publish a released episode without a valid playable video source (Cloudflare Stream, HLS, MP4, or permitted embed).',
+      });
+    }
+    await persistEpisodeThumbnail(updated);
+    store.episodes[idx] = updated;
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'update_episode',
+      'episode',
+      updated.id,
+      updated.title,
+      `Updated episode metadata.`
+    );
+    saveStore(store);
+    res.json({ item: updated });
+  });
+
+  app.delete('/api/admin/episodes/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const preStore = loadStore();
+    if (!preStore.episodes.some((e) => e.id === req.params.id)) {
+      return res.status(404).json({ error: 'Episode not found.' });
+    }
+    try {
+      await ensureVerifiedPreOperationBackup('pre_delete');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Delete aborted: ${err.message}`
+            : 'Delete aborted because verified pre-delete backup failed.',
+      });
+    }
+    const deleted = await withStoreLock(() => {
+      const store = loadStore();
+      const target = store.episodes.find((e) => e.id === req.params.id);
+      if (!target) return false;
+      store.episodes = store.episodes.filter((e) => e.id !== req.params.id);
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'delete_episode',
+        'episode',
+        target.id,
+        target.title,
+        `Deleted episode (pre-delete backup captured).`
+      );
+      saveStore(store, { allowCatalogDrop: true });
+      return true;
+    });
+    if (!deleted) return res.status(404).json({ error: 'Episode not found.' });
+    res.json({ ok: true });
+  });
+
+  // Promos CRUD (with link-to-released-episode capability)
+  app.post('/api/admin/promos', requireAdmin, async (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    if (
+      typeof b.title !== 'string' ||
+      !b.title.trim() ||
+      typeof b.sourceReference !== 'string' ||
+      !b.sourceReference.trim()
+    ) {
+      return res.status(400).json({ error: 'Promo title and sourceReference are required.' });
+    }
+    const publishImmediately = Boolean(b.publishImmediately);
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const drama =
+        typeof b.contentId === 'string' && b.contentId.trim()
+          ? store.content.find((c) => c.id === b.contentId.trim())
+          : undefined;
+      if (typeof b.contentId === 'string' && b.contentId.trim() && !drama && !b.dramaTitle) {
+        return { errorStatus: 404, error: 'Drama not found.' } as const;
+      }
+      const releaseDateConfirmed = Boolean(b.releaseDateConfirmed && b.releaseDate);
+      const promoCategory = classifyPromoCategory(
+        b.title.trim(),
+        typeof b.description === 'string' ? b.description : '',
+        b.promoCategory === 'upcoming_drama' || b.promoCategory === 'upcoming_episode'
+          ? b.promoCategory
+          : undefined,
+        b.episodeNumber ? Number(b.episodeNumber) : undefined
+      );
+      const promo: UpcomingPromo = {
+        id: `prm_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+        contentId: drama?.id || '',
+        dramaTitle:
+          drama?.title ||
+          (typeof b.dramaTitle === 'string' && b.dramaTitle.trim()
+            ? b.dramaTitle.trim().slice(0, 160)
+            : b.title.trim().slice(0, 160)),
+        channelName:
+          typeof b.channelName === 'string' && b.channelName.trim()
+            ? b.channelName.trim().slice(0, 120)
+            : drama?.channelOrStudio || undefined,
+        publishedAt:
+          typeof b.publishedAt === 'string' && b.publishedAt.trim()
+            ? b.publishedAt.trim().slice(0, 20)
+            : new Date().toISOString().slice(0, 10),
+        promoCategory,
+        episodeNumber: b.episodeNumberConfirmed && b.episodeNumber ? Number(b.episodeNumber) : undefined,
+        episodeNumberConfirmed: Boolean(b.episodeNumberConfirmed && b.episodeNumber),
+        title: b.title.trim().slice(0, 200),
+        description: typeof b.description === 'string' ? b.description.slice(0, 1500) : '',
+        thumbnailUrl: sanitizeMediaUrl(b.thumbnailUrl),
+        teaserSource: b.teaserSource,
+        releaseDate: releaseDateConfirmed ? String(b.releaseDate).slice(0, 20) : undefined,
+        releaseDateConfirmed,
+        releaseStatus: computeAutomaticReleaseStatus(
+          b.releaseStatus || 'upcoming',
+          b.releaseDate,
+          releaseDateConfirmed
+        ),
+        linkedEpisodeId: typeof b.linkedEpisodeId === 'string' ? b.linkedEpisodeId : undefined,
+        verificationStatus: publishImmediately ? 'approved' : 'pending_verification',
+        isPublished: publishImmediately,
+        sourceReference: b.sourceReference.trim().slice(0, 1000),
+        updatedAt: new Date().toISOString(),
+      };
+      store.promos.unshift(promo);
+      if (publishImmediately) {
+        pushVerifiedNotification(store, {
+          type: 'new_teaser',
+          title: `Official Promo: ${promo.title}`,
+          message: promo.dramaTitle,
+          contentId: promo.contentId,
+        });
+      }
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        publishImmediately ? 'create_promo_published' : 'create_promo',
+        'promo',
+        promo.id,
+        promo.title,
+        publishImmediately
+          ? `Published ${promoCategory === 'upcoming_drama' ? 'Upcoming Drama' : 'Upcoming Episode'} promo live immediately.`
+          : `Added ${promoCategory === 'upcoming_drama' ? 'Upcoming Drama' : 'Upcoming Episode'} promo in Pending Verification.`
+      );
+      saveStore(store);
+      return { promo } as const;
+    });
+
+    if ('error' in result) {
+      return res.status(result.errorStatus ?? 404).json({ error: result.error });
+    }
+    res.status(201).json({ item: result.promo });
+  });
+
+  app.put('/api/admin/promos/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const store = loadStore();
+    const idx = store.promos.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Promo not found.' });
+    const existing = store.promos[idx];
+    const b = req.body || {};
+    const nextPromoCategory: PromoCategory =
+      b.promoCategory === 'upcoming_drama' || b.promoCategory === 'upcoming_episode'
+        ? b.promoCategory
+        : existing.promoCategory ||
+          classifyPromoCategory(
+            typeof b.title === 'string' ? b.title : existing.title,
+            typeof b.description === 'string' ? b.description : existing.description,
+            undefined,
+            existing.episodeNumber
+          );
+    const updated: UpcomingPromo = {
+      ...existing,
+      ...b,
+      id: existing.id,
+      promoCategory: nextPromoCategory,
+      updatedAt: new Date().toISOString(),
+    };
+    store.promos[idx] = updated;
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'update_promo',
+      'promo',
+      updated.id,
+      updated.title,
+      updated.linkedEpisodeId
+        ? `Connected promo to released episode ${updated.linkedEpisodeId}.`
+        : `Updated promo (${nextPromoCategory === 'upcoming_drama' ? 'Upcoming Drama' : 'Upcoming Episode'}).`
+    );
+    saveStore(store);
+    res.json({ item: updated });
+  });
+
+  app.delete('/api/admin/promos/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const preStore = loadStore();
+    if (!preStore.promos.some((p) => p.id === req.params.id)) {
+      return res.status(404).json({ error: 'Promo not found.' });
+    }
+    try {
+      await ensureVerifiedPreOperationBackup('pre_delete');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Delete aborted: ${err.message}`
+            : 'Delete aborted because verified pre-delete backup failed.',
+      });
+    }
+    await withStoreLock(() => {
+      const store = loadStore();
+      const target = store.promos.find((p) => p.id === req.params.id);
+      store.promos = store.promos.filter((p) => p.id !== req.params.id);
+      if (target) {
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'delete_promo',
+          'promo',
+          target.id,
+          target.title,
+          'Deleted promo (pre-delete backup captured).'
+        );
+      }
+      saveStore(store, { allowCatalogDrop: true });
+    });
+    res.json({ ok: true });
+  });
+
+  // --- Auto Promo Playlists Manager (Upcoming Drama Promos vs. Upcoming Episode Promos) ---
+  const DEFAULT_PROMO_CHANNEL_SOURCES: {
+    category: PromoCategory;
+    channelName: string;
+    label: string;
+    playlistUrl: string;
+  }[] = [
+    {
+      category: 'upcoming_drama',
+      channelName: 'Geo Entertainment',
+      label: 'Geo Entertainment — Upcoming Drama Teasers',
+      playlistUrl: 'https://www.youtube.com/playlist?list=PLdZNFVCDo_1cnwWR1gVBii316UPDeU8sf',
+    },
+    {
+      category: 'upcoming_drama',
+      channelName: 'ARY Digital',
+      label: 'ARY Digital — Upcoming Drama Teasers',
+      playlistUrl: 'https://www.youtube.com/playlist?list=PLb2aaNHUy_gEl4G5cIu0raJvAF4Xnoucc',
+    },
+    {
+      category: 'upcoming_drama',
+      channelName: 'HUM TV',
+      label: 'HUM TV — Upcoming Dramas',
+      playlistUrl: 'https://www.youtube.com/playlist?list=PLbVdwtmx18sus1mR3pUUSD6d90_Eq7S7I',
+    },
+    {
+      category: 'upcoming_episode',
+      channelName: 'Geo Entertainment',
+      label: 'Geo Entertainment — Upcoming Episode Promos',
+      playlistUrl: 'https://www.youtube.com/playlist?list=PLdZNFVCDo_1c768zHVpu3qheBmN26srAp',
+    },
+    {
+      category: 'upcoming_episode',
+      channelName: 'ARY Digital',
+      label: 'ARY Digital — Upcoming Episode Promos',
+      playlistUrl: 'https://www.youtube.com/playlist?list=PLb2aaNHUy_gFdASo0H0gW92nEQ4stZq9-',
+    },
+    {
+      category: 'upcoming_episode',
+      channelName: 'HUM TV',
+      label: 'HUM TV — Upcoming Episode Promos',
+      playlistUrl: 'https://www.youtube.com/playlist?list=PLbVdwtmx18stM-CcrYVy1aoJD0Mqugvp5',
+    },
+  ];
+
+  function seedDefaultPromoSourcesIfMissing(store: AppStoreData, missingOnly = false): number {
+    if (!Array.isArray(store.promoPlaylistSources)) {
+      store.promoPlaylistSources = [];
+    }
+    if (!missingOnly && store.promoPlaylistSources.length > 0) {
+      return 0;
+    }
+    const nowIso = new Date().toISOString();
+    let added = 0;
+    for (const def of DEFAULT_PROMO_CHANNEL_SOURCES) {
+      const exists = store.promoPlaylistSources.some(
+        (s) =>
+          s.category === def.category &&
+          s.channelName.trim().toLowerCase() === def.channelName.toLowerCase()
+      );
+      if (exists) continue;
+      store.promoPlaylistSources.push({
+        id: `ppl_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        category: def.category,
+        channelName: def.channelName,
+        label: def.label,
+        playlistUrl: def.playlistUrl,
+        autoApprove: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      added += 1;
+    }
+    return added;
+  }
+
+  async function resolvePromoTargetPlaylistUrl(
+    rawUrl: string,
+    category: PromoCategory
+  ): Promise<{
+    playlistUrl: string;
+    discoveredFromChannel?: string;
+    channelTitle?: string;
+  }> {
+    const clean = rawUrl.trim();
+    try {
+      const parsed = new URL(clean);
+      if (parsed.searchParams.get('list')) {
+        return { playlistUrl: clean };
+      }
+      if (parsed.hostname.includes('youtube.com')) {
+        const disc = await discoverChannelDramaPlaylists(clean);
+        if (disc.ok && disc.promoPlaylists.length > 0) {
+          const preferred = disc.promoPlaylists.find((p) =>
+            category === 'upcoming_drama'
+              ? /upcoming\s+drama|launch|teaser|first\s+look|coming\s+soon/i.test(p.title)
+              : /digital\s+promo|latest\s+promo|promo\b/i.test(p.title)
+          );
+          const pick = preferred || disc.promoPlaylists[0];
+          return {
+            playlistUrl: pick.playlistUrl,
+            discoveredFromChannel: pick.title,
+            channelTitle: disc.channelTitle,
+          };
+        }
+      }
+    } catch {
+      // fall through to original URL
+    }
+    return { playlistUrl: clean };
+  }
+
+  async function syncSinglePromoPlaylistSource(
+    sourceId: string,
+    actorEmail: string
+  ): Promise<{
+    ok: boolean;
+    importedCount: number;
+    updatedCount: number;
+    duplicateCount: number;
+    skippedCount: number;
+    needsReviewCount: number;
+    source: PromoPlaylistSource;
+    message: string;
+  }> {
+    const preStore = loadStore();
+    const srcSnapshot = (preStore.promoPlaylistSources || []).find((s) => s.id === sourceId);
+    if (!srcSnapshot) {
+      throw new Error('Saved promo playlist source not found.');
+    }
+
+    const resolvedTarget = await resolvePromoTargetPlaylistUrl(
+      srcSnapshot.playlistUrl,
+      srcSnapshot.category
+    );
+    const plResult = await fetchAuthorizedPlaylistUrl(resolvedTarget.playlistUrl, {
+      maxPages: 3,
+      maxItems: 120,
+    });
+    if (!plResult.ok) {
+      throw new Error(plResult.error || 'Failed to fetch YouTube playlist items.');
+    }
+
+    let skippedCount = 0;
+    const cleanItems = plResult.items.filter((item) => {
+      const excluded = isShortOrNonEpisodeVideo({
+        title: item.title,
+        description: item.description,
+        channelTitle: srcSnapshot.channelName || plResult.channelTitle,
+        url: item.watchUrl,
+        durationSeconds: item.durationSeconds,
+        playlistMode: 'promo',
+      });
+      if (excluded) skippedCount += 1;
+      return !excluded;
+    });
+
+    await enrichPlaylistPublishedDates(cleanItems, {
+      playlistId: plResult.playlistId,
+      channelId: plResult.channelId,
+      maxVideoPageLookups: 20,
+    });
+
+    const nowIso = new Date().toISOString();
+    return withStoreLock(() => {
+      const store = loadStore();
+      if (!Array.isArray(store.promoPlaylistSources)) {
+        store.promoPlaylistSources = [];
+      }
+      const srcIdx = store.promoPlaylistSources.findIndex((s) => s.id === sourceId);
+      if (srcIdx === -1) {
+        throw new Error('Promo playlist source was removed before commit.');
+      }
+      const source = store.promoPlaylistSources[srcIdx];
+      let importedCount = 0;
+      let updatedCount = 0;
+      let duplicateCount = 0;
+      let needsReviewCount = 0;
+
+      for (const item of cleanItems) {
+        const playUrl = sanitizeMediaUrl(item.directMediaUrl || item.embedUrl);
+        if (!playUrl) {
+          skippedCount += 1;
+          continue;
+        }
+        const existingPromo = store.promos.find(
+          (p) =>
+            (item.videoId && p.teaserSource?.url?.includes(item.videoId)) ||
+            p.teaserSource?.url === playUrl ||
+            p.title.trim().toLowerCase() === item.title.trim().toLowerCase()
+        );
+        if (existingPromo) {
+          let changed = false;
+          if (!existingPromo.promoCategory) {
+            existingPromo.promoCategory = source.category;
+            changed = true;
+          }
+          if (!existingPromo.channelName && (source.channelName || plResult.channelTitle)) {
+            existingPromo.channelName = (source.channelName || plResult.channelTitle || '').slice(0, 120);
+            changed = true;
+          }
+          if (!existingPromo.thumbnailUrl && item.thumbnailUrl) {
+            existingPromo.thumbnailUrl = sanitizeMediaUrl(item.thumbnailUrl);
+            changed = true;
+          }
+          if (changed) {
+            existingPromo.updatedAt = nowIso;
+            updatedCount += 1;
+          } else {
+            duplicateCount += 1;
+          }
+          continue;
+        }
+
+        const guessedDramaName =
+          extractDramaNameFromPromoTitle(item.title) || source.label || item.title;
+        const normGuessed = normalizeMediaTitle(guessedDramaName);
+        const matchedDrama = store.content.find(
+          (c) => c.type === 'drama' && normGuessed && normalizeMediaTitle(c.title) === normGuessed
+        );
+
+        // Smart promo classification: auto-detect episode vs new-drama signals and flag uncertain items for Owner review
+        const detectedCat = classifyPromoCategory(item.title, item.description);
+        const hasStrongEpisodeNumber = Boolean(
+          item.episodeNumberConfirmed && item.parsedEpisodeNumber
+        );
+        let finalCategory: PromoCategory = source.category;
+        let classificationUncertain = false;
+        let classificationReason: string | undefined;
+        if (source.category === 'upcoming_drama' && hasStrongEpisodeNumber) {
+          finalCategory = 'upcoming_episode';
+          classificationUncertain = true;
+          classificationReason = 'Matched episode number inside Upcoming Drama playlist — queued for Owner review.';
+          needsReviewCount += 1;
+        } else if (
+          source.category === 'upcoming_episode' &&
+          !hasStrongEpisodeNumber &&
+          detectedCat === 'upcoming_drama'
+        ) {
+          finalCategory = 'upcoming_drama';
+          classificationUncertain = true;
+          classificationReason = 'Matched upcoming drama teaser signal inside Episode Promo playlist — queued for Owner review.';
+          needsReviewCount += 1;
+        }
+
+        const shouldApprove = source.autoApprove !== false && !classificationUncertain;
+        const promo: UpcomingPromo = {
+          id: `prm_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+          contentId: matchedDrama?.id || '',
+          dramaTitle: matchedDrama?.title || guessedDramaName.slice(0, 160),
+          channelName: (
+            source.channelName ||
+            detectCanonicalPakistaniChannel(plResult.channelTitle || resolvedTarget.channelTitle || '') ||
+            'Official Channel'
+          ).slice(0, 120),
+          publishedAt: item.publishedAt ? item.publishedAt.slice(0, 10) : nowIso.slice(0, 10),
+          promoCategory: finalCategory,
+          episodeNumber: item.parsedEpisodeNumber,
+          episodeNumberConfirmed: hasStrongEpisodeNumber,
+          title: item.title.slice(0, 200),
+          description: (item.description || '').slice(0, 1500),
+          thumbnailUrl: sanitizeMediaUrl(item.thumbnailUrl),
+          teaserSource: {
+            kind: 'embed',
+            url: playUrl,
+            availableQualities: ['auto'],
+            subtitles: [],
+            audioTracks: [],
+          },
+          releaseDate: undefined,
+          releaseDateConfirmed: false,
+          releaseStatus: 'upcoming',
+          ...(classificationUncertain
+            ? { classificationUncertain: true, classificationReason }
+            : {}),
+          verificationStatus: shouldApprove ? 'approved' : 'pending_verification',
+          isPublished: shouldApprove,
+          sourceReference: item.watchUrl || source.playlistUrl,
+          updatedAt: nowIso,
+        };
+        store.promos.unshift(promo);
+        importedCount += 1;
+      }
+
+      const parts = [`+${importedCount} new`];
+      if (updatedCount > 0) parts.push(`${updatedCount} updated`);
+      if (duplicateCount > 0) parts.push(`${duplicateCount} duplicate(s) skipped`);
+      if (skippedCount > 0) parts.push(`${skippedCount} filtered`);
+      if (needsReviewCount > 0) parts.push(`${needsReviewCount} pending review`);
+      const statusNote = parts.join(' · ');
+
+      source.lastSyncedAt = nowIso;
+      source.lastImportedCount = importedCount;
+      source.lastStatusNote = statusNote;
+      source.updatedAt = nowIso;
+
+      addAuditLog(
+        store,
+        actorEmail,
+        'refresh_promo_playlist',
+        'promo',
+        source.id,
+        `${source.channelName} · ${source.label}`,
+        `Refreshed ${source.category === 'upcoming_drama' ? 'Upcoming Drama Promos' : 'Upcoming Episode Promos'} (${statusNote}).`
+      );
+      saveStore(store);
+
+      return {
+        ok: true,
+        importedCount,
+        updatedCount,
+        duplicateCount,
+        skippedCount,
+        needsReviewCount,
+        source,
+        message: `${source.channelName}: ${statusNote}.`,
+      };
+    });
+  }
+
+  app.get('/api/admin/promo-playlists', requireAdmin, (_req, res) => {
+    const store = loadStore();
+    res.json({ sources: store.promoPlaylistSources || [] });
+  });
+
+  app.post('/api/admin/promo-playlists/seed-defaults', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const added = seedDefaultPromoSourcesIfMissing(store, true);
+      if (added > 0) {
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'seed_default_promo_channels',
+          'promo',
+          'promo_defaults',
+          'Geo / ARY / HUM Defaults',
+          `Initialized ${added} preconfigured channel promo slot(s).`
+        );
+        saveStore(store);
+      }
+      return { added, sources: store.promoPlaylistSources || [] };
+    });
+    res.json({ ok: true, ...result });
+  });
+
+  app.post('/api/admin/promo-playlists', requireAdmin, async (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    const category: PromoCategory =
+      b.category === 'upcoming_drama' ? 'upcoming_drama' : 'upcoming_episode';
+    const channelName = typeof b.channelName === 'string' ? b.channelName.trim().slice(0, 120) : '';
+    const label = typeof b.label === 'string' ? b.label.trim().slice(0, 140) : '';
+    const playlistUrl = typeof b.playlistUrl === 'string' ? b.playlistUrl.trim() : '';
+
+    if (!channelName || !playlistUrl) {
+      return res.status(400).json({ error: 'TV Channel name and Playlist URL are required.' });
+    }
+    const urlCheck = validateSafeExternalUrl(playlistUrl);
+    if (!urlCheck.valid) {
+      return res.status(400).json({ error: urlCheck.reason || 'Invalid playlist URL.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const normPlaylistUrl = playlistUrl.toLowerCase().replace(/\/+$/, '');
+    let duplicateError = '';
+    const created = await withStoreLock(() => {
+      const store = loadStore();
+      if (!Array.isArray(store.promoPlaylistSources)) {
+        store.promoPlaylistSources = [];
+      }
+      const existingDup = store.promoPlaylistSources.find(
+        (s) =>
+          s.category === category &&
+          s.playlistUrl.trim().toLowerCase().replace(/\/+$/, '') === normPlaylistUrl
+      );
+      if (existingDup) {
+        duplicateError = `This playlist is already saved under ${category === 'upcoming_drama' ? 'Upcoming Drama Promos' : 'Upcoming Episode Promos'} (${existingDup.channelName}).`;
+        return null;
+      }
+      const next: PromoPlaylistSource = {
+        id: `ppl_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        category,
+        channelName,
+        label: label || `${channelName} ${category === 'upcoming_drama' ? 'Upcoming Dramas' : 'Upcoming Episodes'}`,
+        playlistUrl,
+        autoApprove: b.autoApprove !== false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      store.promoPlaylistSources.unshift(next);
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'save_promo_playlist',
+        'promo',
+        next.id,
+        `${next.channelName} · ${next.label}`,
+        `Saved Auto Promo Playlist source (${category}).`
+      );
+      saveStore(store);
+      return next;
+    });
+
+    if (duplicateError || !created) {
+      return res.status(409).json({ error: duplicateError || 'Duplicate promo playlist.' });
+    }
+    return res.status(201).json({ ok: true, source: created });
+  });
+
+  app.put('/api/admin/promo-playlists/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    const nextUrl = typeof b.playlistUrl === 'string' ? b.playlistUrl.trim() : undefined;
+    if (nextUrl !== undefined) {
+      if (!nextUrl) return res.status(400).json({ error: 'Playlist URL cannot be empty.' });
+      const check = validateSafeExternalUrl(nextUrl);
+      if (!check.valid) return res.status(400).json({ error: check.reason || 'Invalid URL.' });
+    }
+
+    const updated = await withStoreLock(() => {
+      const store = loadStore();
+      if (!Array.isArray(store.promoPlaylistSources)) store.promoPlaylistSources = [];
+      const idx = store.promoPlaylistSources.findIndex((s) => s.id === req.params.id);
+      if (idx === -1) return null;
+      const prev = store.promoPlaylistSources[idx];
+      const next: PromoPlaylistSource = {
+        ...prev,
+        category:
+          b.category === 'upcoming_drama' || b.category === 'upcoming_episode'
+            ? b.category
+            : prev.category,
+        channelName:
+          typeof b.channelName === 'string' && b.channelName.trim()
+            ? b.channelName.trim().slice(0, 120)
+            : prev.channelName,
+        label:
+          typeof b.label === 'string' && b.label.trim()
+            ? b.label.trim().slice(0, 140)
+            : prev.label,
+        playlistUrl: nextUrl ?? prev.playlistUrl,
+        autoApprove: typeof b.autoApprove === 'boolean' ? b.autoApprove : prev.autoApprove,
+        updatedAt: new Date().toISOString(),
+      };
+      store.promoPlaylistSources[idx] = next;
+      saveStore(store);
+      return next;
+    });
+
+    if (!updated) return res.status(404).json({ error: 'Saved promo playlist not found.' });
+    return res.json({ ok: true, source: updated });
+  });
+
+  app.delete('/api/admin/promo-playlists/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const removed = await withStoreLock(() => {
+      const store = loadStore();
+      const prevLen = (store.promoPlaylistSources || []).length;
+      store.promoPlaylistSources = (store.promoPlaylistSources || []).filter(
+        (s) => s.id !== req.params.id
+      );
+      if (store.promoPlaylistSources.length === prevLen) return false;
+      saveStore(store);
+      return true;
+    });
+    if (!removed) return res.status(404).json({ error: 'Saved promo playlist not found.' });
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/admin/promo-playlists/refresh-all', requireAdmin, async (req: AuthedRequest, res) => {
+    const filterCat =
+      req.body?.category === 'upcoming_drama' || req.body?.category === 'upcoming_episode'
+        ? (req.body.category as PromoCategory)
+        : undefined;
+    const store = loadStore();
+    const sources = (store.promoPlaylistSources || []).filter(
+      (s) => !filterCat || s.category === filterCat
+    );
+    if (sources.length === 0) {
+      return res.status(400).json({ error: 'No saved promo playlists to refresh in this section.' });
+    }
+    try {
+      await ensureVerifiedPreOperationBackup('pre_sync');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Promo refresh aborted: ${err.message}`
+            : 'Promo refresh aborted because verified pre-sync backup failed.',
+      });
+    }
+
+    let refreshedSources = 0;
+    let importedCount = 0;
+    let updatedCount = 0;
+    let duplicateCount = 0;
+    const errors: string[] = [];
+
+    for (const src of sources) {
+      try {
+        const result = await syncSinglePromoPlaylistSource(src.id, req.adminSession!.email);
+        refreshedSources += 1;
+        importedCount += result.importedCount;
+        updatedCount += result.updatedCount;
+        duplicateCount += result.duplicateCount;
+      } catch (err) {
+        errors.push(`${src.channelName} (${src.label}): ${err instanceof Error ? err.message : 'Sync failed.'}`);
+      }
+    }
+
+    return res.json({
+      ok: errors.length < sources.length,
+      refreshedSources,
+      importedCount,
+      updatedCount,
+      duplicateCount,
+      errors,
+    });
+  });
+
+  app.post('/api/admin/promo-playlists/:id/refresh', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      await ensureVerifiedPreOperationBackup('pre_sync');
+      const result = await syncSinglePromoPlaylistSource(req.params.id, req.adminSession!.email);
+      return res.json(result);
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh promo playlist.',
+      });
+    }
+  });
+
+  // Channels CRUD
+  app.post('/api/admin/channels', requireAdmin, (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    if (
+      typeof b.name !== 'string' ||
+      !b.name.trim() ||
+      typeof b.sourceReference !== 'string' ||
+      !b.sourceReference.trim()
+    ) {
+      return res.status(400).json({ error: 'Channel name and sourceReference are required.' });
+    }
+    const store = loadStore();
+    const ch: LiveChannel = {
+      id: `ch_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+      name: b.name.trim().slice(0, 120),
+      logoUrl: sanitizeMediaUrl(b.logoUrl),
+      category: typeof b.category === 'string' ? b.category.trim().slice(0, 60) : 'Entertainment',
+      isLive: Boolean(b.isLive),
+      streamSource: b.streamSource || {
+        kind: 'none',
+        url: '',
+        availableQualities: [],
+        subtitles: [],
+        audioTracks: [],
+      },
+      verificationStatus: 'pending_verification',
+      isPublished: false,
+      sourceReference: b.sourceReference.trim().slice(0, 1000),
+      updatedAt: new Date().toISOString(),
+    };
+    store.channels.unshift(ch);
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'create_channel',
+      'channel',
+      ch.id,
+      ch.name,
+      `Submitted live channel to Pending Verification.`
+    );
+    saveStore(store);
+    res.status(201).json({ item: ch });
+  });
+
+  app.put('/api/admin/channels/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const store = loadStore();
+    const idx = store.channels.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Channel not found.' });
+    const existing = store.channels[idx];
+    const b = req.body || {};
+    const updated: LiveChannel = {
+      ...existing,
+      name: typeof b.name === 'string' && b.name.trim() ? b.name.trim().slice(0, 120) : existing.name,
+      logoUrl: b.logoUrl !== undefined ? sanitizeMediaUrl(b.logoUrl) : existing.logoUrl,
+      category:
+        typeof b.category === 'string' && b.category.trim()
+          ? b.category.trim().slice(0, 60)
+          : existing.category,
+      isLive: typeof b.isLive === 'boolean' ? b.isLive : existing.isLive,
+      streamSource: b.streamSource !== undefined ? b.streamSource : existing.streamSource,
+      sourceReference:
+        typeof b.sourceReference === 'string' && b.sourceReference.trim()
+          ? b.sourceReference.trim().slice(0, 1000)
+          : existing.sourceReference,
+      isPublished:
+        existing.verificationStatus === 'approved' && typeof b.isPublished === 'boolean'
+          ? b.isPublished
+          : existing.isPublished,
+      updatedAt: new Date().toISOString(),
+    };
+    store.channels[idx] = updated;
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'update_channel',
+      'channel',
+      updated.id,
+      updated.name,
+      `Updated channel metadata / publish status (published: ${updated.isPublished}).`
+    );
+    saveStore(store);
+    res.json({ item: updated });
+  });
+
+  app.delete('/api/admin/channels/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      await ensureVerifiedPreOperationBackup('pre_delete');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Delete aborted: ${err.message}`
+            : 'Delete aborted because verified pre-delete backup failed.',
+      });
+    }
+    await withStoreLock(() => {
+      const store = loadStore();
+      const target = store.channels.find((c) => c.id === req.params.id);
+      store.channels = store.channels.filter((c) => c.id !== req.params.id);
+      if (target) {
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'delete_channel',
+          'channel',
+          target.id,
+          target.name,
+          'Deleted live channel (pre-delete backup captured).'
+        );
+      }
+      saveStore(store, { allowCatalogDrop: true });
+    });
+    res.json({ ok: true });
+  });
+
+  // --- Smart Link Import, Bulk Import, Channel Sync & Duplicate Detection ---
+  app.post('/api/admin/import/smart-link', requireAdmin, (req, res) => {
+    const { url, title } = req.body || {};
+    if (typeof url !== 'string' || !url.trim()) {
+      return res.status(400).json({ error: 'URL is required.' });
+    }
+    const check = validateSafeExternalUrl(url.trim());
+    if (!check.valid || !check.url) {
+      return res.status(400).json({ error: check.reason || 'Invalid URL.' });
+    }
+
+    const host = check.url.hostname.toLowerCase();
+    const pathname = check.url.pathname.toLowerCase();
+    const store = loadStore();
+    const duplicateContent = store.content.find(
+      (c) =>
+        (title && c.title.toLowerCase() === String(title).trim().toLowerCase()) ||
+        c.source?.url === url.trim() ||
+        c.teaserSource?.url === url.trim()
+    );
+
+    // Compliance & DRM enforcement: never treat YouTube/Instagram/TV web pages as downloadable direct video files
+    if (host.includes('youtube.com') || host.includes('youtu.be')) {
+      let videoId = '';
+      if (host.includes('youtu.be')) {
+        videoId = check.url.pathname.slice(1);
+      } else {
+        videoId = check.url.searchParams.get('v') || '';
+      }
+      const embedUrl = videoId ? `https://www.youtube-nocookie.com/embed/${videoId}` : '';
+      return res.json({
+        mode: 'embed',
+        provider: 'YouTube Official Embed',
+        embedUrl,
+        warning:
+          'YouTube links cannot be downloaded as direct files. Dastaan M+ uses the permitted official embed player only.',
+        duplicateDetected: Boolean(duplicateContent),
+        duplicateTitle: duplicateContent?.title,
+      });
+    }
+
+    if (host.includes('instagram.com')) {
+      return res.status(400).json({
+        error:
+          'Instagram links cannot be scraped or imported as direct streams. Use an authorized direct HLS/MP4 or Cloudflare Stream asset.',
+      });
+    }
+
+    const isHls = pathname.endsWith('.m3u8');
+    const isMp4 = pathname.endsWith('.mp4') || pathname.endsWith('.webm');
+
+    return res.json({
+      mode: isHls ? 'hls' : isMp4 ? 'mp4' : 'hls',
+      provider: isHls ? 'Direct Adaptive HLS (.m3u8)' : isMp4 ? 'Direct Video (.mp4/.webm)' : 'Authorized Stream URL',
+      streamUrl: check.url.toString(),
+      duplicateDetected: Boolean(duplicateContent),
+      duplicateTitle: duplicateContent?.title,
+    });
+  });
+
+  app.post('/api/admin/import/bulk', requireAdmin, async (req: AuthedRequest, res) => {
+    const { items, enqueueCloudflareTransfer, approveImmediately } = req.body || {};
+    if (!Array.isArray(items) || items.length === 0 || items.length > 200) {
+      return res.status(400).json({ error: 'Provide an array of 1 to 200 items.' });
+    }
+    try {
+      await ensureVerifiedPreOperationBackup('pre_sync');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Bulk import aborted: ${err.message}`
+            : 'Bulk import aborted because verified pre-sync backup failed.',
+      });
+    }
+    const store = loadStore();
+    const now = new Date().toISOString();
+    const batchId = `bulk_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const validStatuses: ReleaseStatus[] = [
+      'on_air',
+      'finished',
+      'upcoming',
+      'coming_soon',
+      'releasing_today',
+      'released',
+      'delayed',
+    ];
+
+    let importedContentCount = 0;
+    let importedEpisodeCount = 0;
+    let queuedJobsCount = 0;
+    let skippedDuplicates = 0;
+    let skippedInvalid = 0;
+    let heldPendingForMissingSource = 0;
+
+    const createEpisodeFromRaw = (
+      rawEp: Record<string, unknown>,
+      parentDrama: MediaContent,
+      fallbackEpNum: number
+    ) => {
+      const epTitle = typeof rawEp.title === 'string' ? rawEp.title.trim() : '';
+      const epSourceRef =
+        typeof rawEp.sourceReference === 'string' && rawEp.sourceReference.trim()
+          ? rawEp.sourceReference.trim().slice(0, 1000)
+          : parentDrama.sourceReference;
+
+      if (!epTitle) {
+        skippedInvalid += 1;
+        return;
+      }
+
+      const seasonNum = Math.max(1, Number(rawEp.seasonNumber || 1));
+      const episodeNum = Math.max(1, Number(rawEp.episodeNumber || fallbackEpNum));
+      const extractedSource = normalizeImportedMediaSource(rawEp);
+      const dupEp = store.episodes.some(
+        (ep) =>
+          ep.contentId === parentDrama.id &&
+          ((ep.seasonNumber === seasonNum && ep.episodeNumber === episodeNum) ||
+            ep.title.trim().toLowerCase() === epTitle.toLowerCase())
+      );
+      if (dupEp) {
+        skippedDuplicates += 1;
+        return;
+      }
+
+      const explicitEpStatus: ReleaseStatus = validStatuses.includes(
+        rawEp.releaseStatus as ReleaseStatus
+      )
+        ? (rawEp.releaseStatus as ReleaseStatus)
+        : extractedSource
+          ? 'released'
+          : 'coming_soon';
+      const relDateConf = Boolean(rawEp.releaseDateConfirmed && rawEp.releaseDate);
+      const computedEpStatus = computeAutomaticReleaseStatus(
+        explicitEpStatus,
+        typeof rawEp.releaseDate === 'string' ? rawEp.releaseDate : undefined,
+        relDateConf
+      );
+
+      const shouldTransferCf =
+        Boolean(enqueueCloudflareTransfer) &&
+        extractedSource &&
+        (extractedSource.kind === 'hls' || extractedSource.kind === 'mp4') &&
+        Boolean(extractedSource.url) &&
+        !isYouTubeUrl(extractedSource.url);
+
+      const canApproveNow =
+        Boolean(approveImmediately) &&
+        !shouldTransferCf &&
+        (computedEpStatus !== 'released' || hasPlayableVideoSource(extractedSource));
+
+      if (Boolean(approveImmediately) && !canApproveNow && !shouldTransferCf) {
+        heldPendingForMissingSource += 1;
+      }
+
+      const epId = `ep_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+      const epRecord: Episode = {
+        id: epId,
+        contentId: parentDrama.id,
+        seasonNumber: seasonNum,
+        episodeNumber: episodeNum,
+        episodeNumberConfirmed: rawEp.episodeNumberConfirmed !== false,
+        title: epTitle.slice(0, 200),
+        titleConfirmed: rawEp.titleConfirmed !== false,
+        description: typeof rawEp.description === 'string' ? rawEp.description.slice(0, 2000) : '',
+        thumbnailUrl: sanitizeMediaUrl(rawEp.thumbnailUrl),
+        durationMinutes:
+          typeof rawEp.durationMinutes === 'number' && rawEp.durationMinutes > 0
+            ? rawEp.durationMinutes
+            : undefined,
+        durationConfirmed: Boolean(
+          typeof rawEp.durationMinutes === 'number' && rawEp.durationMinutes > 0
+        ),
+        releaseDate: relDateConf ? String(rawEp.releaseDate).slice(0, 20) : undefined,
+        releaseDateConfirmed: relDateConf,
+        releaseStatus: computedEpStatus,
+        source: extractedSource || {
+          kind: 'none',
+          url: '',
+          availableQualities: [],
+          subtitles: [],
+          audioTracks: [],
+        },
+        verificationStatus: canApproveNow ? 'approved' : 'pending_verification',
+        isPublished: canApproveNow,
+        sourceReference: epSourceRef,
+        viewCount: 0,
+        updatedAt: now,
+      };
+      store.episodes.push(epRecord);
+      importedEpisodeCount += 1;
+
+      if (shouldTransferCf && extractedSource?.url) {
+        store.uploadJobs.unshift({
+          id: `job_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+          batchId,
+          mode: 'bulk_import',
+          title: `${parentDrama.title} · S${seasonNum}E${episodeNum} — ${epRecord.title}`,
+          contentId: parentDrama.id,
+          dramaTitle: parentDrama.title,
+          episodeId: epId,
+          seasonNumber: seasonNum,
+          episodeNumber: episodeNum,
+          sourceUrl: extractedSource.url,
+          thumbnailUrl: epRecord.thumbnailUrl,
+          targetKind: 'cloudflare_stream',
+          status: 'queued',
+          progress: 0,
+          attempts: 0,
+          approveImmediately: Boolean(approveImmediately),
+          createdAt: now,
+          updatedAt: now,
+        });
+        queuedJobsCount += 1;
+      }
+    };
+
+    for (const rawEntry of items) {
+      if (!rawEntry || typeof rawEntry !== 'object') {
+        skippedInvalid += 1;
+        continue;
+      }
+      const raw = rawEntry as Record<string, unknown>;
+      const cleanTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
+      const rawSourceRef = typeof raw.sourceReference === 'string' ? raw.sourceReference.trim() : '';
+
+      // Top-level episode item support
+      if (raw.type === 'episode') {
+        if (!cleanTitle) {
+          skippedInvalid += 1;
+          continue;
+        }
+        const rawDramaName =
+          typeof raw.dramaTitle === 'string'
+            ? raw.dramaTitle.trim()
+            : typeof raw.parentTitle === 'string'
+              ? raw.parentTitle.trim()
+              : '';
+        let parentDrama =
+          typeof raw.contentId === 'string' && raw.contentId
+            ? store.content.find((c) => c.id === raw.contentId)
+            : rawDramaName
+              ? store.content.find(
+                  (c) => c.type === 'drama' && c.title.toLowerCase() === rawDramaName.toLowerCase()
+                )
+              : undefined;
+
+        if (!parentDrama && rawDramaName && rawSourceRef) {
+          parentDrama = {
+            id: `cnt_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+            type: 'drama',
+            title: rawDramaName.slice(0, 200),
+            titleConfirmed: true,
+            description: '',
+            channelOrStudio:
+              typeof raw.channelOrStudio === 'string' ? raw.channelOrStudio.slice(0, 120) : '',
+            genres: ['Drama'],
+            cast: [],
+            posterUrl: sanitizeMediaUrl(raw.posterUrl || raw.thumbnailUrl),
+            backdropUrl: sanitizeMediaUrl(raw.backdropUrl || raw.thumbnailUrl),
+            releaseStatus: 'finished',
+            releaseDateConfirmed: false,
+            audioLanguages: ['Urdu'],
+            subtitleLanguages: [],
+            verificationStatus: approveImmediately ? 'approved' : 'pending_verification',
+            isPublished: Boolean(approveImmediately),
+            sourceReference: rawSourceRef.slice(0, 1000),
+            viewCount: 0,
+            createdAt: now,
+            updatedAt: now,
+          };
+          store.content.unshift(parentDrama);
+          importedContentCount += 1;
+        }
+
+        if (!parentDrama || !rawSourceRef) {
+          skippedInvalid += 1;
+          continue;
+        }
+
+        const existingEpCount = store.episodes.filter((e) => e.contentId === parentDrama!.id).length;
+        createEpisodeFromRaw(raw, parentDrama, existingEpCount + 1);
+        continue;
+      }
+
+      // Drama or Movie item
+      if (!cleanTitle || !rawSourceRef) {
+        skippedInvalid += 1;
+        continue;
+      }
+
+      const itemType: 'drama' | 'movie' | 'ost' =
+        raw.type === 'movie' ? 'movie' : raw.type === 'ost' ? 'ost' : 'drama';
+      let contentItem = store.content.find(
+        (c) => c.title.toLowerCase() === cleanTitle.toLowerCase() && c.type === itemType
+      );
+
+      if (contentItem) {
+        if (itemType === 'drama' && Array.isArray(raw.episodes) && raw.episodes.length > 0) {
+          raw.episodes.forEach((epItem, epIdx) => {
+            if (epItem && typeof epItem === 'object') {
+              createEpisodeFromRaw(epItem as Record<string, unknown>, contentItem!, epIdx + 1);
+            }
+          });
+        } else {
+          skippedDuplicates += 1;
+        }
+        continue;
+      }
+
+      const extractedSource = normalizeImportedMediaSource(raw);
+      const explicitStatus: ReleaseStatus = validStatuses.includes(
+        raw.releaseStatus as ReleaseStatus
+      )
+        ? (raw.releaseStatus as ReleaseStatus)
+        : itemType === 'drama'
+          ? 'finished'
+          : extractedSource
+            ? 'released'
+            : 'coming_soon';
+      const relDateConf = Boolean(raw.releaseDateConfirmed && raw.releaseDate);
+      const computedStatus = computeAutomaticReleaseStatus(
+        explicitStatus,
+        typeof raw.releaseDate === 'string' ? raw.releaseDate : undefined,
+        relDateConf
+      );
+
+      const shouldTransferCf =
+        itemType === 'movie' &&
+        Boolean(enqueueCloudflareTransfer) &&
+        extractedSource &&
+        (extractedSource.kind === 'hls' || extractedSource.kind === 'mp4') &&
+        Boolean(extractedSource.url) &&
+        !isYouTubeUrl(extractedSource.url);
+
+      const canApproveMovie =
+        itemType === 'movie' &&
+        Boolean(approveImmediately) &&
+        !shouldTransferCf &&
+        (computedStatus !== 'released' || hasPlayableVideoSource(extractedSource));
+      const canApproveDrama = itemType === 'drama' && Boolean(approveImmediately);
+      const finalApproved = itemType === 'movie' ? canApproveMovie : canApproveDrama;
+
+      if (itemType === 'movie' && Boolean(approveImmediately) && !canApproveMovie && !shouldTransferCf) {
+        heldPendingForMissingSource += 1;
+      }
+
+      const newContentId = `cnt_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+      contentItem = {
+        id: newContentId,
+        type: itemType,
+        title: cleanTitle.slice(0, 200),
+        titleConfirmed: raw.titleConfirmed !== false,
+        description: typeof raw.description === 'string' ? raw.description.slice(0, 3000) : '',
+        channelOrStudio:
+          typeof raw.channelOrStudio === 'string' ? raw.channelOrStudio.slice(0, 120) : '',
+        genres: Array.isArray(raw.genres)
+          ? raw.genres.filter((g): g is string => typeof g === 'string').slice(0, 15)
+          : [],
+        cast: sanitizeCastMembers(raw.cast),
+        director:
+          typeof raw.director === 'string' && raw.director.trim()
+            ? raw.director.trim().slice(0, 300)
+            : undefined,
+        producer:
+          typeof raw.producer === 'string' && raw.producer.trim()
+            ? raw.producer.trim().slice(0, 300)
+            : undefined,
+        posterUrl: sanitizeMediaUrl(raw.posterUrl),
+        backdropUrl: sanitizeMediaUrl(raw.backdropUrl),
+        releaseStatus: computedStatus,
+        releaseDateConfirmed: relDateConf,
+        releaseDate: relDateConf ? String(raw.releaseDate).slice(0, 20) : undefined,
+        audioLanguages: Array.isArray(raw.audioLanguages)
+          ? raw.audioLanguages.filter((l): l is string => typeof l === 'string')
+          : [],
+        subtitleLanguages: Array.isArray(raw.subtitleLanguages)
+          ? raw.subtitleLanguages.filter((l): l is string => typeof l === 'string')
+          : [],
+        source: extractedSource,
+        verificationStatus: finalApproved ? 'approved' : 'pending_verification',
+        isPublished: finalApproved,
+        sourceReference: rawSourceRef.slice(0, 1000),
+        viewCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.content.unshift(contentItem);
+      importedContentCount += 1;
+
+      if (shouldTransferCf && extractedSource?.url) {
+        store.uploadJobs.unshift({
+          id: `job_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+          batchId,
+          mode: 'bulk_import',
+          title: contentItem.title,
+          contentId: contentItem.id,
+          sourceUrl: extractedSource.url,
+          thumbnailUrl: contentItem.posterUrl,
+          targetKind: 'cloudflare_stream',
+          status: 'queued',
+          progress: 0,
+          attempts: 0,
+          approveImmediately: Boolean(approveImmediately),
+          createdAt: now,
+          updatedAt: now,
+        });
+        queuedJobsCount += 1;
+      }
+
+      if (itemType === 'drama' && Array.isArray(raw.episodes) && raw.episodes.length > 0) {
+        raw.episodes.forEach((epItem, epIdx) => {
+          if (epItem && typeof epItem === 'object') {
+            createEpisodeFromRaw(epItem as Record<string, unknown>, contentItem!, epIdx + 1);
+          }
+        });
+      }
+    }
+
+    const totalImported = importedContentCount + importedEpisodeCount;
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'bulk_import',
+      'system',
+      batchId,
+      `Imported ${totalImported} items`,
+      `Bulk import: +${importedContentCount} titles, +${importedEpisodeCount} episodes, ${queuedJobsCount} Cloudflare transfers queued, ${skippedDuplicates} duplicates, ${skippedInvalid} invalid.`
+    );
+    saveStore(store);
+
+    if (queuedJobsCount > 0) {
+      triggerUploadQueueWorker();
+    }
+
+    res.json({
+      ok: true,
+      batchId,
+      importedCount: totalImported,
+      importedContentCount,
+      importedEpisodeCount,
+      queuedJobsCount,
+      skippedDuplicates,
+      skippedInvalid,
+      heldPendingForMissingSource,
+    });
+  });
+
+  app.post('/api/admin/import/channel-sync', requireAdmin, async (req: AuthedRequest, res) => {
+    const { feedUrl } = req.body || {};
+    if (typeof feedUrl !== 'string' || !feedUrl.trim()) {
+      return res.status(400).json({ error: 'Authorized JSON feed URL is required.' });
+    }
+    const check = validateSafeExternalUrl(feedUrl.trim());
+    if (!check.valid || !check.url) {
+      return res.status(400).json({ error: check.reason || 'Invalid feed URL.' });
+    }
+    try {
+      const resp = await fetch(check.url.toString(), { signal: AbortSignal.timeout(8000) });
+      if (!resp.ok) {
+        return res.status(502).json({ error: `Feed returned HTTP ${resp.status}.` });
+      }
+      const data = (await resp.json()) as { items?: unknown[] };
+      if (!Array.isArray(data.items)) {
+        return res.status(400).json({ error: 'Feed must return a JSON object with an "items" array.' });
+      }
+      return res.json({ ok: true, count: data.items.length, preview: data.items.slice(0, 10) });
+    } catch {
+      return res.status(502).json({ error: 'Failed to reach authorized channel metadata feed.' });
+    }
+  });
+
+  function annotatePlaylistDuplicates(
+    items: DiscoveredPlaylistItem[],
+    targetContentId?: string
+  ) {
+    const store = loadStore();
+    const candidateEpisodes = targetContentId
+      ? store.episodes.filter((e) => e.contentId === targetContentId)
+      : store.episodes;
+    const existingUrls = new Set(
+      candidateEpisodes.map((e) => (e.source?.url || '').trim().toLowerCase()).filter(Boolean)
+    );
+    return items.map((item) => {
+      const candidatePlayUrl = (item.directMediaUrl || item.embedUrl || '').trim().toLowerCase();
+      const dupByUrl = Boolean(candidatePlayUrl && existingUrls.has(candidatePlayUrl));
+      const dupByVideoId = Boolean(
+        item.videoId &&
+          candidateEpisodes.some((e) => (e.source?.url || '').includes(item.videoId))
+      );
+      const dupByScopedTitle = Boolean(
+        targetContentId &&
+          candidateEpisodes.some(
+            (e) => e.title.trim().toLowerCase() === item.title.trim().toLowerCase()
+          )
+      );
+      return {
+        ...item,
+        alreadyExists: dupByUrl || dupByVideoId || dupByScopedTitle,
+      };
+    });
+  }
+
+  // --- Official Playlist/Channel Importer, Async Paginated Fetch, Auto Sync & Verified Metadata Lookup ---
+  app.post('/api/admin/import/channel-playlists', requireAdmin, async (req, res) => {
+    const { url } = req.body || {};
+    if (typeof url !== 'string' || !url.trim()) {
+      return res.status(400).json({ error: 'YouTube channel or playlist URL is required.' });
+    }
+    const result = await discoverChannelDramaPlaylists(url.trim());
+    const hasAny =
+      result.dramaPlaylists.length > 0 ||
+      result.moviePlaylists.length > 0 ||
+      result.ostPlaylists.length > 0 ||
+      result.promoPlaylists.length > 0;
+    if (!result.ok && !hasAny) {
+      return res.status(400).json({
+        error:
+          result.error ||
+          'No complete drama, movie, OST, or promo playlists found on that channel (Shorts/clip playlists excluded).',
+        excludedCount: result.excludedCount,
+      });
+    }
+    return res.json(result);
+  });
+
+  app.post('/api/admin/import/youtube-playlist', requireAdmin, async (req, res) => {
+    const { url, targetContentId } = req.body || {};
+    if (typeof url !== 'string' || !url.trim()) {
+      return res.status(400).json({
+        error: 'Playlist URL is required (YouTube playlist/channel, M3U playlist, or JSON episode feed).',
+      });
+    }
+    const result = await fetchAuthorizedPlaylistUrl(url.trim());
+    if (!result.ok) {
+      return res.status(400).json({
+        error: result.error || 'Failed to inspect playlist.',
+        isChannelDirectory: result.isChannelDirectory,
+        dramaPlaylists: result.dramaPlaylists,
+        moviePlaylists: result.moviePlaylists,
+        ostPlaylists: result.ostPlaylists,
+        promoPlaylists: result.promoPlaylists,
+        excludedPlaylistsCount: result.excludedPlaylistsCount,
+      });
+    }
+    const enriched = annotatePlaylistDuplicates(
+      result.items,
+      typeof targetContentId === 'string' && targetContentId ? targetContentId : undefined
+    );
+    return res.json({
+      ...result,
+      retrievedCount: enriched.length,
+      items: enriched,
+    });
+  });
+
+  app.post('/api/admin/import/playlist-fetch/start', requireAdmin, (req, res) => {
+    const { url } = req.body || {};
+    if (typeof url !== 'string' || !url.trim()) {
+      return res.status(400).json({
+        error: 'Playlist URL is required (YouTube playlist/channel, M3U playlist, or JSON episode feed).',
+      });
+    }
+    const check = validateSafeExternalUrl(url.trim());
+    if (!check.valid) {
+      return res.status(400).json({ error: check.reason || 'Invalid playlist URL.' });
+    }
+    const job = startPlaylistFetchJob(url.trim());
+    return res.json({ ok: true, job });
+  });
+
+  app.get('/api/admin/import/playlist-fetch/:jobId', requireAdmin, (req, res) => {
+    const job = getPlaylistFetchJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Playlist fetch session not found.' });
+    }
+    const targetContentId =
+      typeof req.query.targetContentId === 'string' && req.query.targetContentId
+        ? req.query.targetContentId
+        : undefined;
+    const enrichedItems = annotatePlaylistDuplicates(job.items, targetContentId);
+    return res.json({
+      ok: true,
+      job: {
+        ...job,
+        items: enrichedItems,
+      },
+    });
+  });
+
+  app.post('/api/admin/import/playlist-fetch/:jobId/retry', requireAdmin, (req, res) => {
+    const job = retryPlaylistFetchJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Playlist fetch session not found.' });
+    }
+    return res.json({ ok: true, job });
+  });
+
+  app.post('/api/admin/import/playlist-approve', requireAdmin, async (req: AuthedRequest, res) => {
+    const {
+      contentId,
+      newDramaTitle,
+      newDramaPosterUrl,
+      linkedPlaylistUrl,
+      seasonNumber,
+      importKind,
+      items,
+      approveImmediately,
+      transferToCloudflare,
+    } = req.body || {};
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'Select at least one playlist item to import.' });
+    }
+
+    try {
+      await ensureVerifiedPreOperationBackup('pre_sync');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Playlist import aborted: ${err.message}`
+            : 'Playlist import aborted because verified pre-sync backup failed.',
+      });
+    }
+
+    const store = loadStore();
+    const now = new Date().toISOString();
+    const batchId = `pl_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const targetImportKind: 'drama' | 'movie' | 'ost' =
+      importKind === 'movie' ? 'movie' : importKind === 'ost' ? 'ost' : 'drama';
+
+    // B. Full-Length Movie Playlist Import Branch -> creates standalone type: 'movie' entries cleanly
+    if (targetImportKind === 'movie') {
+      let importedCount = 0;
+      let skippedDuplicates = 0;
+      let excludedShorts = 0;
+      const failedItems: { index: number; videoId?: string; title: string; error: string }[] = [];
+      const importedIds: { index: number; videoId?: string; episodeId: string }[] = [];
+      const duplicateIds: { index: number; videoId?: string }[] = [];
+
+      for (let idx = 0; idx < items.length; idx++) {
+        const raw = items[idx];
+        const rawTitle =
+          raw && typeof raw.title === 'string' && raw.title.trim()
+            ? raw.title.trim().slice(0, 200)
+            : `Movie ${idx + 1}`;
+        const rawPlayUrl = raw?.directMediaUrl || raw?.embedUrl || '';
+        const vidId = typeof raw?.videoId === 'string' ? raw.videoId.trim() : '';
+
+        if (
+          isShortOrNonEpisodeVideo({
+            title: rawTitle,
+            description: typeof raw?.description === 'string' ? raw.description : '',
+            url: typeof raw?.watchUrl === 'string' ? raw.watchUrl : rawPlayUrl,
+            durationSeconds:
+              typeof raw?.durationSeconds === 'number' ? raw.durationSeconds : undefined,
+            playlistMode: 'movie',
+          })
+        ) {
+          excludedShorts += 1;
+          continue;
+        }
+
+        if (!raw || typeof raw.title !== 'string' || !raw.title.trim() || !rawPlayUrl) {
+          failedItems.push({
+            index: idx,
+            videoId: vidId || undefined,
+            title: rawTitle,
+            error: 'Missing movie title or media playback URL.',
+          });
+          continue;
+        }
+
+        const cleanPlayUrl = sanitizeMediaUrl(rawPlayUrl);
+        const safeExt = cleanPlayUrl ? validateSafeExternalUrl(cleanPlayUrl) : { valid: false };
+        if (!cleanPlayUrl || (!cleanPlayUrl.startsWith('/') && !safeExt.valid)) {
+          failedItems.push({
+            index: idx,
+            videoId: vidId || undefined,
+            title: rawTitle,
+            error: 'Invalid or unsafe movie playback URL.',
+          });
+          continue;
+        }
+
+        const movieTitle = rawTitle
+          .replace(/\s*\|\s*(?:Full Movie|Full Telefilm|Telefilm|HD).*$/i, '')
+          .trim()
+          .slice(0, 200);
+
+        const isDup = store.content.some(
+          (c) =>
+            c.type === 'movie' &&
+            ((vidId && c.source?.url?.includes(vidId)) ||
+              c.source?.url === cleanPlayUrl ||
+              c.title.trim().toLowerCase() === movieTitle.toLowerCase())
+        );
+        if (isDup) {
+          skippedDuplicates += 1;
+          duplicateIds.push({ index: idx, videoId: vidId || undefined });
+          continue;
+        }
+
+        const isYt = isYouTubeUrl(cleanPlayUrl);
+        const sourceKind: MediaSourceConfig['kind'] = isYt
+          ? 'embed'
+          : raw.sourceKindHint === 'mp4'
+            ? 'mp4'
+            : raw.sourceKindHint === 'hls' || cleanPlayUrl.toLowerCase().includes('.m3u8')
+              ? 'hls'
+              : raw.sourceKindHint === 'embed'
+                ? 'embed'
+                : 'mp4';
+
+        const moviePoster = sanitizeMediaUrl(
+          cleanYouTubeThumbnailUrl(raw.thumbnailUrl || newDramaPosterUrl || '', vidId)
+        );
+
+        const movieId = `cnt_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+        const movieItem: MediaContent = {
+          id: movieId,
+          type: 'movie',
+          title: movieTitle || rawTitle,
+          titleConfirmed: true,
+          description: typeof raw.description === 'string' ? raw.description.slice(0, 3000) : '',
+          channelOrStudio:
+            typeof raw.channelTitle === 'string' ? raw.channelTitle.slice(0, 120) : '',
+          genres: ['Movie'],
+          cast: [],
+          posterUrl: moviePoster,
+          backdropUrl: moviePoster,
+          releaseStatus: 'released',
+          releaseDate:
+            typeof raw.publishedAt === 'string' && raw.publishedAt
+              ? raw.publishedAt.slice(0, 10)
+              : undefined,
+          releaseDateConfirmed: Boolean(raw.publishedAt),
+          durationMinutes:
+            typeof raw.durationSeconds === 'number' && raw.durationSeconds > 60
+              ? Math.round(raw.durationSeconds / 60)
+              : undefined,
+          durationConfirmed: Boolean(
+            typeof raw.durationSeconds === 'number' && raw.durationSeconds > 60
+          ),
+          audioLanguages: ['Urdu'],
+          subtitleLanguages: [],
+          source: {
+            kind: sourceKind,
+            url: cleanPlayUrl,
+            availableQualities: ['auto'],
+            subtitles: [],
+            audioTracks: [],
+          },
+          linkedPlaylistUrl:
+            typeof linkedPlaylistUrl === 'string' && linkedPlaylistUrl.trim()
+              ? sanitizeMediaUrl(linkedPlaylistUrl.trim())
+              : undefined,
+          lastSyncedAt: now,
+          verificationStatus: approveImmediately ? 'approved' : 'pending_verification',
+          isPublished: Boolean(approveImmediately),
+          sourceReference:
+            typeof raw.watchUrl === 'string' && raw.watchUrl ? raw.watchUrl : cleanPlayUrl,
+          viewCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        await persistContentAssets(movieItem);
+        store.content.unshift(movieItem);
+        importedCount += 1;
+        importedIds.push({ index: idx, videoId: vidId || undefined, episodeId: movieId });
+      }
+
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'movie_playlist_import',
+        'content',
+        batchId,
+        typeof newDramaTitle === 'string' && newDramaTitle.trim()
+          ? newDramaTitle.trim()
+          : 'Movie Playlist',
+        `Imported ${importedCount} full-length movie(s) (${skippedDuplicates} duplicates skipped, ${excludedShorts} short clips excluded).`
+      );
+      saveStore(store);
+
+      return res.json({
+        ok: true,
+        batchId,
+        importKind: 'movie',
+        dramaTitle:
+          typeof newDramaTitle === 'string' && newDramaTitle.trim()
+            ? newDramaTitle.trim()
+            : 'Movie Playlist',
+        importedCount,
+        skippedDuplicates,
+        excludedShorts,
+        queuedJobsCount: 0,
+        skippedCloudflareForEmbedCount: 0,
+        failedItems,
+        importedIds,
+        duplicateIds,
+      });
+    }
+
+    // A. Drama OR OST Playlist Items Import Branch
+    let targetDrama =
+      typeof contentId === 'string' && contentId
+        ? store.content.find((c) => c.id === contentId)
+        : undefined;
+
+    if (!targetDrama && typeof newDramaTitle === 'string' && newDramaTitle.trim()) {
+      const existingByTitle = store.content.find(
+        (c) =>
+          c.type === targetImportKind &&
+          c.title.trim().toLowerCase() === newDramaTitle.trim().toLowerCase()
+      );
+      if (existingByTitle) {
+        targetDrama = existingByTitle;
+      } else {
+        const firstThumb = sanitizeMediaUrl(
+          cleanYouTubeThumbnailUrl(newDramaPosterUrl || items[0]?.thumbnailUrl || '', items[0]?.videoId)
+        );
+        const firstPlayUrl = sanitizeMediaUrl(items[0]?.directMediaUrl || items[0]?.embedUrl || '');
+        targetDrama = {
+          id: `cnt_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+          type: targetImportKind,
+          title: newDramaTitle.trim().slice(0, 200),
+          titleConfirmed: true,
+          description:
+            targetImportKind === 'ost'
+              ? `Official OST Playlist${items[0]?.channelTitle ? ` · ${items[0].channelTitle}` : ''}`
+              : '',
+          channelOrStudio: typeof items[0]?.channelTitle === 'string' ? items[0].channelTitle : '',
+          genres: targetImportKind === 'ost' ? ['OST', 'Soundtrack'] : ['Drama'],
+          cast: [],
+          posterUrl: firstThumb,
+          backdropUrl: firstThumb,
+          releaseStatus: targetImportKind === 'drama' ? 'finished' : 'released',
+          releaseDateConfirmed: false,
+          audioLanguages: ['Urdu'],
+          subtitleLanguages: [],
+          ...(targetImportKind === 'ost' && firstPlayUrl
+            ? {
+                source: {
+                  kind: 'embed',
+                  url: firstPlayUrl,
+                  availableQualities: ['auto'],
+                  subtitles: [],
+                  audioTracks: [],
+                },
+              }
+            : {}),
+          linkedPlaylistUrl:
+            typeof linkedPlaylistUrl === 'string' ? sanitizeMediaUrl(linkedPlaylistUrl) : undefined,
+          lastSyncedAt: now,
+          verificationStatus: approveImmediately ? 'approved' : 'pending_verification',
+          isPublished: Boolean(approveImmediately),
+          sourceReference:
+            typeof linkedPlaylistUrl === 'string' && linkedPlaylistUrl
+              ? linkedPlaylistUrl.trim()
+              : 'Authorized Episode Playlist',
+          viewCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await persistContentAssets(targetDrama);
+        store.content.unshift(targetDrama);
+      }
+    }
+
+    if (!targetDrama) {
+      return res.status(400).json({ error: 'Select an existing title or enter a new title.' });
+    }
+
+    if (typeof linkedPlaylistUrl === 'string' && linkedPlaylistUrl.trim()) {
+      targetDrama.linkedPlaylistUrl = sanitizeMediaUrl(linkedPlaylistUrl.trim());
+      targetDrama.lastSyncedAt = now;
+      targetDrama.updatedAt = now;
+    }
+    await persistContentAssets(targetDrama);
+
+    let importedCount = 0;
+    let skippedDuplicates = 0;
+    let excludedShorts = 0;
+    let queuedJobsCount = 0;
+    let skippedCloudflareForEmbedCount = 0;
+    const failedItems: { index: number; videoId?: string; title: string; error: string }[] = [];
+    const importedIds: { index: number; videoId?: string; episodeId: string }[] = [];
+    const duplicateIds: { index: number; videoId?: string }[] = [];
+
+    const baseSeason = Math.max(1, Number(seasonNumber || 1));
+    const orderedItems = [...items].sort((a, b) => {
+      const pa = typeof a?.playlistPosition === 'number' ? a.playlistPosition : 0;
+      const pb = typeof b?.playlistPosition === 'number' ? b.playlistPosition : 0;
+      return pa - pb;
+    });
+
+    for (let idx = 0; idx < orderedItems.length; idx++) {
+      const raw = orderedItems[idx];
+      const itemTitle =
+        raw && typeof raw.title === 'string' && raw.title.trim()
+          ? raw.title.trim().slice(0, 200)
+          : `Episode ${idx + 1}`;
+      const rawPlayUrl = raw?.directMediaUrl || raw?.embedUrl || '';
+      const vidId = typeof raw?.videoId === 'string' ? raw.videoId.trim() : '';
+
+      if (
+        isShortOrNonEpisodeVideo({
+          title: itemTitle,
+          description: typeof raw?.description === 'string' ? raw.description : '',
+          url: typeof raw?.watchUrl === 'string' ? raw.watchUrl : rawPlayUrl,
+          durationSeconds:
+            typeof raw?.durationSeconds === 'number' ? raw.durationSeconds : undefined,
+          playlistMode: targetImportKind,
+        })
+      ) {
+        excludedShorts += 1;
+        continue;
+      }
+
+      if (!raw || typeof raw.title !== 'string' || !raw.title.trim() || !rawPlayUrl) {
+        failedItems.push({
+          index: idx,
+          videoId: vidId || undefined,
+          title: itemTitle,
+          error: 'Missing episode title or media playback URL.',
+        });
+        continue;
+      }
+
+      const cleanPlayUrl = sanitizeMediaUrl(rawPlayUrl);
+      const safeExt = cleanPlayUrl ? validateSafeExternalUrl(cleanPlayUrl) : { valid: false };
+      if (!cleanPlayUrl || (!cleanPlayUrl.startsWith('/') && !safeExt.valid)) {
+        failedItems.push({
+          index: idx,
+          videoId: vidId || undefined,
+          title: itemTitle,
+          error: 'Invalid or unsafe episode playback URL.',
+        });
+        continue;
+      }
+
+      const epNum =
+        typeof raw.episodeNumber === 'number' && raw.episodeNumber > 0
+          ? raw.episodeNumber
+          : typeof raw.parsedEpisodeNumber === 'number' && raw.parsedEpisodeNumber > 0
+            ? raw.parsedEpisodeNumber
+            : typeof raw.playlistPosition === 'number' && raw.playlistPosition > 0
+              ? raw.playlistPosition
+              : idx + 1;
+      const epSeason =
+        typeof raw.seasonNumber === 'number' && raw.seasonNumber > 0
+          ? raw.seasonNumber
+          : typeof raw.parsedSeasonNumber === 'number' && raw.parsedSeasonNumber > 0
+            ? raw.parsedSeasonNumber
+            : baseSeason;
+
+      const isDup = store.episodes.some(
+        (ep) =>
+          ep.contentId === targetDrama!.id &&
+          ((vidId && ep.source?.url?.includes(vidId)) ||
+            ep.source?.url === cleanPlayUrl ||
+            ep.title.trim().toLowerCase() === itemTitle.toLowerCase())
+      );
+      if (isDup) {
+        skippedDuplicates += 1;
+        duplicateIds.push({ index: idx, videoId: vidId || undefined });
+        continue;
+      }
+
+      const isYt = isYouTubeUrl(cleanPlayUrl);
+      const sourceKind: MediaSourceConfig['kind'] = isYt
+        ? 'embed'
+        : raw.sourceKindHint === 'mp4'
+          ? 'mp4'
+          : raw.sourceKindHint === 'hls' || cleanPlayUrl.toLowerCase().includes('.m3u8')
+            ? 'hls'
+            : raw.sourceKindHint === 'embed'
+              ? 'embed'
+              : 'mp4';
+
+      const shouldTransferCf =
+        Boolean(transferToCloudflare) && !isYt && (sourceKind === 'hls' || sourceKind === 'mp4');
+      if (Boolean(transferToCloudflare) && isYt) {
+        skippedCloudflareForEmbedCount += 1;
+      }
+
+      const epId = `ep_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+      const ep: Episode = {
+        id: epId,
+        contentId: targetDrama.id,
+        seasonNumber: epSeason,
+        episodeNumber: epNum,
+        episodeNumberConfirmed: Boolean(raw.episodeNumberConfirmed || raw.episodeNumber > 0),
+        title: itemTitle,
+        titleConfirmed: true,
+        description: typeof raw.description === 'string' ? raw.description.slice(0, 2000) : '',
+        thumbnailUrl: sanitizeMediaUrl(cleanYouTubeThumbnailUrl(raw.thumbnailUrl || '', vidId)),
+        releaseDate:
+          typeof raw.publishedAt === 'string' && raw.publishedAt
+            ? raw.publishedAt.slice(0, 10)
+            : undefined,
+        releaseDateConfirmed: Boolean(raw.publishedAt),
+        releaseStatus: 'released',
+        source: {
+          kind: sourceKind,
+          url: cleanPlayUrl,
+          availableQualities: ['auto'],
+          subtitles: [],
+          audioTracks: [],
+        },
+        verificationStatus:
+          !shouldTransferCf && approveImmediately ? 'approved' : 'pending_verification',
+        isPublished: !shouldTransferCf && Boolean(approveImmediately),
+        sourceReference:
+          typeof raw.watchUrl === 'string' && raw.watchUrl ? raw.watchUrl : cleanPlayUrl,
+        viewCount: 0,
+        updatedAt: now,
+      };
+      await persistEpisodeThumbnail(ep);
+      store.episodes.push(ep);
+      importedCount += 1;
+      importedIds.push({ index: idx, videoId: vidId || undefined, episodeId: epId });
+
+      if (shouldTransferCf) {
+        store.uploadJobs.unshift({
+          id: `job_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+          batchId,
+          mode: 'playlist_url',
+          title: `${targetDrama.title} · S${epSeason}E${epNum} — ${ep.title}`,
+          contentId: targetDrama.id,
+          dramaTitle: targetDrama.title,
+          episodeId: epId,
+          seasonNumber: epSeason,
+          episodeNumber: epNum,
+          sourceUrl: cleanPlayUrl,
+          thumbnailUrl: ep.thumbnailUrl,
+          targetKind: 'cloudflare_stream',
+          status: 'queued',
+          progress: 0,
+          attempts: 0,
+          approveImmediately: Boolean(approveImmediately),
+          createdAt: now,
+          updatedAt: now,
+        });
+        queuedJobsCount += 1;
+      }
+    }
+
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'playlist_import',
+      'content',
+      targetDrama.id,
+      targetDrama.title,
+      `Imported ${importedCount} playlist episodes (${skippedDuplicates} duplicates skipped, ${excludedShorts} shorts excluded, ${failedItems.length} failed, ${queuedJobsCount} queued for Cloudflare).`
+    );
+    saveStore(store);
+
+    if (queuedJobsCount > 0) {
+      triggerUploadQueueWorker();
+    }
+
+    res.json({
+      ok: true,
+      batchId,
+      importKind: 'drama',
+      contentId: targetDrama.id,
+      dramaTitle: targetDrama.title,
+      importedCount,
+      skippedDuplicates,
+      excludedShorts,
+      queuedJobsCount,
+      skippedCloudflareForEmbedCount,
+      failedItems,
+      importedIds,
+      duplicateIds,
+    });
+  });
+
+  app.post('/api/admin/dramas/:id/auto-sync', requireAdmin, async (req: AuthedRequest, res) => {
+    const initialCheck = loadStore();
+    const dramaPre = initialCheck.content.find((c) => c.id === req.params.id && c.type === 'drama');
+    if (!dramaPre) return res.status(404).json({ error: 'Drama not found.' });
+    const playlistUrl =
+      (typeof req.body?.playlistUrl === 'string' && req.body.playlistUrl.trim()) ||
+      dramaPre.linkedPlaylistUrl;
+    if (!playlistUrl) {
+      return res.status(400).json({ error: 'No official playlist or channel URL linked to this drama.' });
+    }
+
+    try {
+      await ensureVerifiedPreOperationBackup('pre_sync');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Auto sync aborted: ${err.message}`
+            : 'Auto sync aborted because verified pre-sync backup failed.',
+      });
+    }
+
+    const result = await fetchAuthorizedPlaylistUrl(playlistUrl);
+    if (!result.ok) {
+      return res.status(502).json({ error: result.error || 'Auto sync failed.' });
+    }
+
+    const cleanItems = result.items.filter(
+      (item) =>
+        !isShortOrNonEpisodeVideo({
+          title: item.title,
+          description: item.description,
+          url: item.watchUrl,
+          durationSeconds: item.durationSeconds,
+          playlistMode: 'drama',
+        })
+    );
+
+    const now = new Date().toISOString();
+    let bestScheduleMeta: { airStatus?: MediaContent['releaseStatus']; broadcastSchedule?: string } | undefined;
+    if (req.body?.refreshMetadata !== false) {
+      try {
+        const metaLookup = await lookupVerifiedDramaMetadata(dramaPre.title, 'tv', {
+          year: dramaPre.releaseYear,
+          channel: dramaPre.channelOrStudio,
+        });
+        bestScheduleMeta = metaLookup.results[0];
+      } catch {
+        // non-fatal metadata schedule check
+      }
+    }
+
+    const dramaClone: MediaContent = structuredClone(dramaPre);
+    await persistContentAssets(dramaClone);
+
+    const preparedThumbs = new Map<string, string>();
+    for (const item of cleanItems) {
+      const thumbHolder = {
+        thumbnailUrl: sanitizeMediaUrl(item.thumbnailUrl),
+        source: { url: item.directMediaUrl || item.embedUrl },
+      };
+      await persistEpisodeThumbnail(thumbHolder);
+      if (thumbHolder.thumbnailUrl) {
+        preparedThumbs.set(item.videoId || item.watchUrl || item.title, thumbHolder.thumbnailUrl);
+      }
+    }
+
+    const syncOutcome = await withStoreLock(() => {
+      const store = loadStore();
+      const drama = store.content.find((c) => c.id === req.params.id && c.type === 'drama');
+      if (!drama) return null;
+
+      drama.linkedPlaylistUrl = sanitizeMediaUrl(playlistUrl);
+      drama.lastSyncedAt = now;
+      drama.updatedAt = now;
+      if (dramaClone.posterUrl) drama.posterUrl = dramaClone.posterUrl;
+      if (dramaClone.posterOriginalUrl) drama.posterOriginalUrl = dramaClone.posterOriginalUrl;
+      if (dramaClone.backdropUrl) drama.backdropUrl = dramaClone.backdropUrl;
+      if (dramaClone.backdropOriginalUrl) drama.backdropOriginalUrl = dramaClone.backdropOriginalUrl;
+      if (dramaClone.cast) drama.cast = dramaClone.cast;
+
+      if (req.body?.refreshMetadata !== false) {
+        const epDates = store.episodes
+          .filter((e) => e.contentId === drama.id && e.releaseDate)
+          .map((e) => e.releaseDate!);
+        if (!drama.statusLockedByAdmin) {
+          drama.releaseStatus = inferDramaReleaseStatus({
+            currentStatus: drama.releaseStatus,
+            statusLockedByAdmin: drama.statusLockedByAdmin,
+            metaAirStatus: bestScheduleMeta?.airStatus,
+            releaseDate: drama.releaseDate,
+            releaseDateConfirmed: drama.releaseDateConfirmed,
+            episodeDates: epDates,
+          });
+        }
+        if (drama.releaseStatus === 'on_air') {
+          if (!drama.broadcastSchedule && bestScheduleMeta?.broadcastSchedule) {
+            drama.broadcastSchedule = bestScheduleMeta.broadcastSchedule.slice(0, 120);
+          }
+        } else {
+          drama.broadcastSchedule = undefined;
+        }
+      }
+
+      let syncedNewCount = 0;
+      let updatedMetadataCount = 0;
+      let skippedCount = 0;
+      const existingEps = store.episodes.filter((e) => e.contentId === drama.id);
+      let maxEpNum = existingEps.reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0);
+
+      for (const item of cleanItems) {
+        const playUrl = item.directMediaUrl || item.embedUrl;
+        const playKind: MediaSourceConfig['kind'] =
+          item.sourceKindHint === 'mp4'
+            ? 'mp4'
+            : item.sourceKindHint === 'hls'
+              ? 'hls'
+              : 'embed';
+        const thumbUrl =
+          preparedThumbs.get(item.videoId || item.watchUrl || item.title) ||
+          sanitizeMediaUrl(item.thumbnailUrl);
+        const existing = existingEps.find(
+          (ep) =>
+            (item.videoId && ep.source?.url?.includes(item.videoId)) ||
+            ep.source?.url === playUrl ||
+            ep.title.trim().toLowerCase() === item.title.trim().toLowerCase()
+        );
+        if (existing) {
+          let changed = false;
+          if (!existing.thumbnailUrl && thumbUrl) {
+            existing.thumbnailUrl = thumbUrl;
+            changed = true;
+          }
+          if (!existing.description && item.description) {
+            existing.description = item.description.slice(0, 2000);
+            changed = true;
+          }
+          if (changed) {
+            existing.updatedAt = now;
+            updatedMetadataCount += 1;
+          } else {
+            skippedCount += 1;
+          }
+          continue;
+        }
+
+        maxEpNum += 1;
+        const newEp: Episode = {
+          id: `ep_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+          contentId: drama.id,
+          seasonNumber: item.parsedSeasonNumber || 1,
+          episodeNumber: item.parsedEpisodeNumber || item.playlistPosition || maxEpNum,
+          episodeNumberConfirmed: item.episodeNumberConfirmed,
+          title: item.title.slice(0, 200),
+          titleConfirmed: true,
+          description: item.description.slice(0, 2000),
+          thumbnailUrl: thumbUrl,
+          releaseDate: item.publishedAt ? item.publishedAt.slice(0, 10) : undefined,
+          releaseDateConfirmed: Boolean(item.publishedAt),
+          releaseStatus: 'released',
+          source: {
+            kind: playKind,
+            url: playUrl,
+            availableQualities: ['auto'],
+            subtitles: [],
+            audioTracks: [],
+          },
+          verificationStatus: drama.verificationStatus === 'approved' ? 'approved' : 'pending_verification',
+          isPublished: Boolean(drama.verificationStatus === 'approved' && drama.isPublished),
+          sourceReference: item.watchUrl,
+          viewCount: 0,
+          updatedAt: now,
+        };
+        store.episodes.push(newEp);
+        existingEps.push(newEp);
+        syncedNewCount += 1;
+      }
+
+      if (syncedNewCount > 0 && drama.isPublished) {
+        pushVerifiedNotification(store, {
+          type: 'new_episode',
+          title: `${drama.title}: ${syncedNewCount} New Episode${syncedNewCount > 1 ? 's' : ''}`,
+          message: 'Auto Sync added newly published official episodes.',
+          contentId: drama.id,
+        });
+      }
+
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'auto_sync_playlist',
+        'content',
+        drama.id,
+        drama.title,
+        `Auto Sync checked ${cleanItems.length} items: +${syncedNewCount} new, ${updatedMetadataCount} updated, ${skippedCount} unchanged.`
+      );
+      saveStore(store);
+
+      return {
+        syncedNewCount,
+        updatedMetadataCount,
+        skippedCount,
+        releaseStatus: drama.releaseStatus,
+        broadcastSchedule: drama.broadcastSchedule,
+      };
+    });
+
+    if (!syncOutcome) return res.status(404).json({ error: 'Drama not found.' });
+
+    return res.json({
+      ok: true,
+      syncedNewCount: syncOutcome.syncedNewCount,
+      updatedMetadataCount: syncOutcome.updatedMetadataCount,
+      skippedCount: syncOutcome.skippedCount,
+      totalFound: cleanItems.length,
+      pagesFetched: result.pagesFetched,
+      totalResultsReported: result.totalResultsReported,
+      failedPages: result.failedPages,
+      truncated: result.truncated,
+      providerLimitation: result.providerLimitation,
+      notice: result.notice,
+      lastSyncedAt: now,
+      releaseStatus: syncOutcome.releaseStatus,
+      broadcastSchedule: syncOutcome.broadcastSchedule,
+    });
+  });
+
+  const autoSyncHelpers = {
+    sanitizeMediaUrl,
+    computeAutomaticReleaseStatus,
+    pushVerifiedNotification,
+    addAuditLog,
+  };
+
+  app.get('/api/admin/auto-sync/jobs', requireAdmin, (_req, res) => {
+    res.json({
+      jobs: listCompleteAutoSyncJobs(),
+      promoCutoffDate: PROMO_INITIAL_CUTOFF_DATE,
+    });
+  });
+
+  app.post('/api/admin/auto-sync/complete', requireAdmin, async (req: AuthedRequest, res) => {
+    const { mode, sourceUrls, refreshMetadata, publishNewDramas } = req.body || {};
+    const urls: string[] = Array.isArray(sourceUrls)
+      ? sourceUrls
+          .filter((u: unknown): u is string => typeof u === 'string')
+          .map((u) => u.trim())
+          .filter(Boolean)
+          .slice(0, 20)
+      : [];
+
+    for (const u of urls) {
+      const check = validateSafeExternalUrl(u);
+      if (!check.valid) {
+        return res.status(400).json({ error: `${u}: ${check.reason || 'Invalid source URL.'}` });
+      }
+    }
+
+    const syncMode: 'catalog_all' | 'source_urls' | 'both' =
+      mode === 'source_urls' || mode === 'catalog_all' || mode === 'both'
+        ? mode
+        : urls.length > 0
+          ? 'both'
+          : 'catalog_all';
+
+    if (syncMode === 'source_urls' && urls.length === 0) {
+      return res.status(400).json({
+        error: 'Provide at least one authorized channel or drama playlist URL to discover and sync.',
+      });
+    }
+
+    // Always capture a verified pre-sync restore point before Auto-Sync mutates catalog
+    try {
+      await ensureVerifiedPreOperationBackup('pre_sync');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Complete Auto-Sync aborted: ${err.message}`
+            : 'Complete Auto-Sync aborted because verified pre-sync backup failed.',
+      });
+    }
+
+    const job = startCompleteAutoSyncJob({
+      actorEmail: req.adminSession!.email,
+      mode: syncMode,
+      sourceUrls: urls,
+      refreshMetadata: refreshMetadata !== false,
+      publishNewDramas: publishNewDramas !== false,
+      helpers: autoSyncHelpers,
+    });
+    return res.json({ job });
+  });
+
+  app.get('/api/admin/auto-sync/complete/:jobId', requireAdmin, (req, res) => {
+    const job = getCompleteAutoSyncJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Complete Auto-Sync job not found.' });
+    }
+    return res.json({ job });
+  });
+
+  app.post('/api/admin/auto-sync/complete/:jobId/pause', requireAdmin, (req, res) => {
+    const job = pauseCompleteAutoSyncJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Complete Auto-Sync job not found.' });
+    }
+    return res.json({ job });
+  });
+
+  app.post('/api/admin/auto-sync/complete/:jobId/resume', requireAdmin, (req, res) => {
+    const job = resumeCompleteAutoSyncJob(req.params.jobId, autoSyncHelpers);
+    if (!job) {
+      return res.status(404).json({ error: 'Complete Auto-Sync job not found.' });
+    }
+    return res.json({ job });
+  });
+
+  app.post('/api/admin/auto-sync/complete/:jobId/retry-failed', requireAdmin, (req, res) => {
+    const job = retryFailedCompleteAutoSyncTasks(req.params.jobId, autoSyncHelpers);
+    if (!job) {
+      return res.status(404).json({ error: 'Complete Auto-Sync job not found.' });
+    }
+    return res.json({ job });
+  });
+
+  // --- Backup, Integrity Verification & Restore Testing Dashboard ---
+  async function extractVerifiedOwnerFirebaseToken(req: Request): Promise<string | null> {
+    const fbCfg = loadFirebaseConfig();
+    if (!fbCfg?.projectId) return null;
+    const headerToken =
+      typeof req.headers['x-firebase-id-token'] === 'string'
+        ? req.headers['x-firebase-id-token'].trim()
+        : '';
+    const bearer = req.headers.authorization?.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : '';
+    const candidates = [headerToken, bearer].filter((t) => t.length > 20 && !t.includes('..'));
+    for (const candidate of candidates) {
+      if (verifySessionToken(candidate)) continue; // internal session JWT, not Firebase ID token
+      const fb = await verifyFirebaseIdToken(candidate, fbCfg.projectId);
+      if (fb && isAuthorizedOwnerEmail(fb.email, fb.email_verified)) {
+        setCachedOwnerFirebaseToken(candidate);
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  app.get('/api/admin/backups/status', requireAdmin, async (req, res) => {
+    const fbToken = await extractVerifiedOwnerFirebaseToken(req);
+    return res.json(getBackupDashboardStatus(fbToken));
+  });
+
+  app.post('/api/admin/backups/save-primary', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const fbToken = await extractVerifiedOwnerFirebaseToken(req);
+      const allowEmptyOverwrite = Boolean(req.body?.allowEmptyOverwrite);
+      const result = await saveOrUpdatePermanentBackup(req.adminSession!.email, fbToken, {
+        allowEmptyOverwrite,
+      });
+      return res.json({
+        ok: true,
+        backup: result.backup,
+        cloudWarnings: result.cloudWarnings,
+        status: result.status,
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to save permanent backup.',
+      });
+    }
+  });
+
+  app.post('/api/admin/backups/restore-primary', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const fbToken = await extractVerifiedOwnerFirebaseToken(req);
+      const result = await restoreFromPermanentBackup(req.adminSession!.email, fbToken);
+      return res.json(result);
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to restore from permanent backup.',
+      });
+    }
+  });
+
+  app.post('/api/admin/backups/create', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const fbToken = await extractVerifiedOwnerFirebaseToken(req);
+      const result = await saveOrUpdatePermanentBackup(req.adminSession!.email, fbToken);
+      return res.json({
+        ok: true,
+        backup: result.backup,
+        cloudWarnings: result.cloudWarnings,
+        status: result.status,
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to create verified backup.',
+      });
+    }
+  });
+
+  app.post('/api/admin/backups/verify-integrity', requireAdmin, async (req: AuthedRequest, res) => {
+    const fbToken = await extractVerifiedOwnerFirebaseToken(req);
+    const report = await verifySystemIntegrity();
+    await withStoreLock(() => {
+      const st = loadStore();
+      addAuditLog(
+        st,
+        req.adminSession!.email,
+        'verify_integrity',
+        'system',
+        'integrity',
+        'System Integrity Check',
+        report.ok
+          ? `Integrity verified clean (${report.contentCount} titles, ${report.episodesCount} episodes, ${report.localMediaFilesOnDisk} media assets).`
+          : `Integrity check detected ${report.issues.length} issue(s): ${report.issues.join('; ')}`
+      );
+      saveStore(st);
+    });
+    return res.json({ ok: true, report, status: getBackupDashboardStatus(fbToken) });
+  });
+
+  app.post('/api/admin/backups/:id/test-restore', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const fbToken = await extractVerifiedOwnerFirebaseToken(req);
+      const result = await runRecoveryTest(req.params.id, fbToken);
+      await withStoreLock(() => {
+        const st = loadStore();
+        addAuditLog(
+          st,
+          req.adminSession!.email,
+          'recovery_test',
+          'system',
+          result.backupId,
+          result.fileName,
+          result.message
+        );
+        saveStore(st);
+      });
+      return res.json({ ok: true, result, status: getBackupDashboardStatus(fbToken) });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Recovery test failed.',
+      });
+    }
+  });
+
+  app.post('/api/admin/backups/:id/restore', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const fbToken = await extractVerifiedOwnerFirebaseToken(req);
+      const result = await restoreFromBackupId(req.params.id, req.adminSession!.email, fbToken);
+      return res.json({
+        ok: true,
+        preRestoreBackup: result.preRestoreBackup,
+        restoredFrom: result.restoredFrom,
+        report: result.report,
+        status: getBackupDashboardStatus(fbToken),
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Restore operation failed.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/backups/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const result = await deleteBackupById(req.params.id, req.adminSession!.email);
+      return res.json(result);
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Backup delete failed.',
+      });
+    }
+  });
+
+  app.post('/api/admin/backups/delete-batch', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const ids = Array.isArray(req.body?.backupIds) ? req.body.backupIds : [];
+      const result = await deleteBackupsBatch(ids, req.adminSession!.email);
+      return res.json(result);
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Batch backup delete failed.',
+      });
+    }
+  });
+
+  // --- 30-Day ON AIR Review Queue & Smart Drama Metadata Recovery ---
+  app.post('/api/admin/dramas/:id/review-status', requireAdmin, async (req: AuthedRequest, res) => {
+    const decision = req.body?.decision;
+    if (decision !== 'finished' && decision !== 'keep_on_air') {
+      return res.status(400).json({ error: 'decision must be "finished" or "keep_on_air".' });
+    }
+    const updatedItem = await withStoreLock(() => {
+      const store = loadStore();
+      const drama = store.content.find((c) => c.id === req.params.id && c.type === 'drama');
+      if (!drama) return null;
+      const nowIso = new Date().toISOString();
+      if (decision === 'finished') {
+        drama.releaseStatus = 'finished';
+        drama.broadcastSchedule = undefined;
+      } else {
+        drama.releaseStatus = 'on_air';
+      }
+      drama.statusLockedByAdmin = true;
+      drama.statusReviewFlag = null;
+      drama.statusReviewReason = undefined;
+      drama.updatedAt = nowIso;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'review_drama_status',
+        'content',
+        drama.id,
+        drama.title,
+        decision === 'finished'
+          ? 'Confirmed drama as FINISHED after 30-day review.'
+          : 'Confirmed drama remains ON AIR after 30-day review.'
+      );
+      saveStore(store);
+      return drama;
+    });
+    if (!updatedItem) return res.status(404).json({ error: 'Drama not found.' });
+    return res.json({ ok: true, item: updatedItem });
+  });
+
+  app.get('/api/admin/metadata/incomplete', requireAdmin, (_req, res) => {
+    const store = loadStore();
+    const epDatesByContent = new Map<string, string[]>();
+    for (const ep of store.episodes) {
+      if (!ep.releaseDate) continue;
+      const arr = epDatesByContent.get(ep.contentId);
+      if (arr) arr.push(ep.releaseDate);
+      else epDatesByContent.set(ep.contentId, [ep.releaseDate]);
+    }
+
+    const candidates: MetadataRecoveryCandidate[] = [];
+    for (const item of store.content) {
+      const missingFields: string[] = [];
+      if (!item.description || item.description.trim().length < 25) missingFields.push('description');
+      if (!item.posterUrl) missingFields.push('posterUrl');
+      if (item.type !== 'ost') {
+        if (!item.cast || item.cast.length === 0) missingFields.push('cast');
+        else if (item.cast.some((c) => !c.imageUrl)) missingFields.push('cast_photos');
+        if (!item.director) missingFields.push('director');
+        if (!item.producer) missingFields.push('producer');
+        if (!item.releaseDateConfirmed) missingFields.push('releaseDate');
+      }
+      if (!item.channelOrStudio) missingFields.push('channelOrStudio');
+
+      const staleEval =
+        item.type === 'drama' && item.releaseStatus === 'on_air' && item.statusReviewFlag !== null
+          ? evaluateDramaStaleOnAirReview(item, epDatesByContent.get(item.id) || [])
+          : { statusReviewFlag: null, statusReviewReason: undefined };
+
+      if (missingFields.length > 0 || staleEval.statusReviewFlag === 'needs_finished_review') {
+        candidates.push({
+          id: item.id,
+          type: item.type,
+          title: item.title,
+          channelOrStudio: item.channelOrStudio,
+          releaseStatus: item.releaseStatus,
+          statusReviewFlag: staleEval.statusReviewFlag,
+          missingFields,
+          uncertainFields: item.uncertainFields || [],
+        });
+      }
+    }
+
+    return res.json({
+      totalIncomplete: candidates.length,
+      candidates,
+    });
+  });
+
+  app.post('/api/admin/metadata/recover-batch', requireAdmin, async (req, res) => {
+    const rawIds = req.body?.contentIds;
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return res.status(400).json({ error: 'Provide an array of contentIds to recover.' });
+    }
+    const targetIds = Array.from(
+      new Set(rawIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+    ).slice(0, 25);
+
+    const store = loadStore();
+    const targets = targetIds
+      .map((id) => store.content.find((c) => c.id === id))
+      .filter((c): c is MediaContent => Boolean(c));
+
+    if (targets.length === 0) {
+      return res.status(404).json({ error: 'No matching catalog items found.' });
+    }
+
+    const extractYtVid = (url?: string): string => {
+      if (!url) return '';
+      const embedMatch = url.match(/\/embed\/([a-zA-Z0-9_-]{8,15})/);
+      if (embedMatch) return embedMatch[1];
+      const watchMatch = url.match(/[?&]v=([a-zA-Z0-9_-]{8,15})/);
+      return watchMatch ? watchMatch[1] : '';
+    };
+
+    const drafts: MetadataRecoveryDraft[] = new Array(targets.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(5, targets.length) }, async () => {
+      while (cursor < targets.length) {
+        const idx = cursor;
+        cursor += 1;
+        const item = targets[idx];
+        try {
+          const itemEps = store.episodes.filter((e) => e.contentId === item.id);
+          const videoDescriptions: string[] = [];
+          for (const ep of itemEps) {
+            if (ep.description && ep.description.trim().length >= 30) {
+              videoDescriptions.push(ep.description);
+            }
+            if (videoDescriptions.length >= 3) break;
+          }
+
+          // If local episodes lack rich descriptions, fetch directly from official YouTube watch pages (up to 3)
+          if (videoDescriptions.length < 2) {
+            for (const ep of itemEps.slice(0, 3)) {
+              const vid = extractYtVid(ep.source?.url || ep.sourceReference);
+              if (!vid) continue;
+              const fetched = await fetchYouTubeVideoDescription(vid);
+              if (fetched.description && fetched.description.length >= 25) {
+                videoDescriptions.push(fetched.description);
+              }
+            }
+          }
+          if (videoDescriptions.length === 0 && item.source?.url) {
+            const vid = extractYtVid(item.source.url);
+            if (vid) {
+              const fetched = await fetchYouTubeVideoDescription(vid);
+              if (fetched.description) videoDescriptions.push(fetched.description);
+            }
+          }
+
+          let playlistDescription: string | undefined;
+          if (item.linkedPlaylistUrl && item.linkedPlaylistUrl.includes('list=')) {
+            try {
+              const pl = await fetchAuthorizedPlaylistUrl(item.linkedPlaylistUrl);
+              if (pl.playlistDescription) playlistDescription = pl.playlistDescription;
+            } catch {
+              // optional playlist description lookup
+            }
+          }
+
+          const draft = await recoverDramaMetadata({
+            contentId: item.id,
+            title: item.title,
+            type: item.type,
+            channelOrStudio: item.channelOrStudio || detectCanonicalPakistaniChannel(item.sourceReference),
+            releaseYear: item.releaseYear,
+            current: {
+              description: item.description,
+              cast: item.cast,
+              director: item.director,
+              producer: item.producer,
+              genres: item.genres,
+              channelOrStudio: item.channelOrStudio,
+              releaseDate: item.releaseDate,
+              releaseDateConfirmed: item.releaseDateConfirmed,
+              posterUrl: item.posterUrl,
+              backdropUrl: item.backdropUrl,
+              broadcastSchedule: item.broadcastSchedule,
+              releaseStatus: item.releaseStatus,
+              metadataSources: item.metadataSources,
+            },
+            playlistDescription,
+            videoDescriptions,
+          });
+          drafts[idx] = draft;
+        } catch (err) {
+          drafts[idx] = {
+            contentId: item.id,
+            title: item.title,
+            ok: false,
+            error: err instanceof Error ? err.message : 'Smart recovery failed.',
+            proposed: {},
+            fieldSources: item.metadataSources || {},
+            uncertainFields: [],
+            sourceSummary: [],
+          };
+        }
+      }
+    });
+    await Promise.all(workers);
+
+    return res.json({ ok: true, drafts });
+  });
+
+  async function applyMetadataRecoveryEntry(
+    item: MediaContent,
+    payload: {
+      proposed?: MetadataRecoveryDraft['proposed'];
+      fieldSources?: Record<string, string>;
+      uncertainFields?: string[];
+      replaceNonEmpty?: boolean;
+    }
+  ): Promise<boolean> {
+    const p = payload.proposed || {};
+    const replace = Boolean(payload.replaceNonEmpty);
+    let changed = false;
+
+    if (p.description && (replace || !item.description || item.description.trim().length < 25)) {
+      item.description = p.description.trim().slice(0, 3000);
+      changed = true;
+    }
+    if (p.director && (replace || !item.director)) {
+      item.director = p.director.trim().slice(0, 300);
+      changed = true;
+    }
+    if (p.producer && (replace || !item.producer)) {
+      item.producer = p.producer.trim().slice(0, 300);
+      changed = true;
+    }
+    if (p.channelOrStudio && (replace || !item.channelOrStudio)) {
+      item.channelOrStudio = detectCanonicalPakistaniChannel(p.channelOrStudio) || p.channelOrStudio.trim().slice(0, 120);
+      changed = true;
+    }
+    if (Array.isArray(p.genres) && p.genres.length > 0) {
+      if (replace || item.genres.length === 0 || (item.genres.length === 1 && item.genres[0] === 'Drama')) {
+        item.genres = p.genres.slice(0, 10);
+        changed = true;
+      }
+    }
+    if (p.releaseDate && (replace || !item.releaseDateConfirmed)) {
+      item.releaseDate = p.releaseDate.slice(0, 20);
+      item.releaseDateConfirmed = true;
+      const yr = p.releaseYear || Number(p.releaseDate.slice(0, 4));
+      if (Number.isFinite(yr) && yr > 1950) {
+        item.releaseYear = yr;
+        item.releaseYearConfirmed = true;
+      }
+      changed = true;
+    }
+    if (p.posterUrl && (replace || !item.posterUrl)) {
+      item.posterUrl = sanitizeMediaUrl(p.posterUrl);
+      changed = true;
+    }
+    if (p.backdropUrl && (replace || !item.backdropUrl)) {
+      item.backdropUrl = sanitizeMediaUrl(p.backdropUrl);
+      changed = true;
+    }
+    if (Array.isArray(p.cast) && p.cast.length > 0) {
+      const merged = sanitizeCastMembers([...(replace ? [] : item.cast), ...p.cast]);
+      if (merged.length > 0) {
+        item.cast = merged;
+        changed = true;
+      }
+    }
+    if (p.releaseStatus && !item.statusLockedByAdmin) {
+      item.releaseStatus = p.releaseStatus;
+      changed = true;
+    }
+    if (item.releaseStatus === 'on_air' && p.broadcastSchedule && (replace || !item.broadcastSchedule)) {
+      item.broadcastSchedule = p.broadcastSchedule.slice(0, 120);
+      changed = true;
+    } else if (item.releaseStatus !== 'on_air') {
+      item.broadcastSchedule = undefined;
+    }
+    if (payload.fieldSources) {
+      item.metadataSources = { ...(item.metadataSources || {}), ...payload.fieldSources };
+    }
+    if (Array.isArray(payload.uncertainFields)) {
+      item.uncertainFields = payload.uncertainFields;
+    }
+    if (changed) {
+      item.updatedAt = new Date().toISOString();
+      await persistContentAssets(item);
+    }
+    return changed;
+  }
+
+  app.post('/api/admin/metadata/:id/apply', requireAdmin, async (req: AuthedRequest, res) => {
+    const storePre = loadStore();
+    const existing = storePre.content.find((c) => c.id === req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Content item not found.' });
+
+    const clone: MediaContent = structuredClone(existing);
+    const changed = await applyMetadataRecoveryEntry(clone, req.body || {});
+    if (!changed) {
+      return res.json({ ok: true, changed: false, item: existing });
+    }
+
+    const updated = await withStoreLock(() => {
+      const store = loadStore();
+      const idx = store.content.findIndex((c) => c.id === req.params.id);
+      if (idx === -1) return null;
+      store.content[idx] = clone;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'apply_metadata_recovery',
+        'content',
+        clone.id,
+        clone.title,
+        'Applied smart metadata recovery fields.'
+      );
+      saveStore(store);
+      return clone;
+    });
+    return res.json({ ok: true, changed: true, item: updated });
+  });
+
+  app.post('/api/admin/metadata/apply-batch', requireAdmin, async (req: AuthedRequest, res) => {
+    const entries = req.body?.entries;
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return res.status(400).json({ error: 'Provide metadata entries array to apply.' });
+    }
+
+    try {
+      await ensureVerifiedPreOperationBackup('pre_metadata_batch');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Metadata batch aborted: ${err.message}`
+            : 'Metadata batch aborted because verified pre-operation backup failed.',
+      });
+    }
+
+    const snapshot = loadStore();
+    const updatedClones: MediaContent[] = [];
+    const failedIds: { contentId: string; error: string }[] = [];
+
+    for (const entry of entries.slice(0, 40)) {
+      const cid = typeof entry?.contentId === 'string' ? entry.contentId : '';
+      const existing = snapshot.content.find((c) => c.id === cid);
+      if (!existing) {
+        failedIds.push({ contentId: cid, error: 'Item not found.' });
+        continue;
+      }
+      try {
+        const clone: MediaContent = structuredClone(existing);
+        await applyMetadataRecoveryEntry(clone, entry);
+        updatedClones.push(clone);
+      } catch (err) {
+        failedIds.push({
+          contentId: cid,
+          error: err instanceof Error ? err.message : 'Failed to persist metadata.',
+        });
+      }
+    }
+
+    await withStoreLock(() => {
+      const store = loadStore();
+      const byId = new Map(updatedClones.map((c) => [c.id, c]));
+      store.content = store.content.map((c) => byId.get(c.id) || c);
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'apply_metadata_batch',
+        'system',
+        'metadata_batch',
+        `Updated ${updatedClones.length} item(s)`,
+        `Applied owner-reviewed Smart Metadata Recovery across ${updatedClones.length} title(s) (pre-batch backup captured).`
+      );
+      saveStore(store);
+    });
+
+    return res.json({
+      ok: true,
+      appliedCount: updatedClones.length,
+      failedIds,
+    });
+  });
+
+  app.get('/api/admin/metadata/lookup', requireAdmin, async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const mediaType = req.query.type === 'movie' ? 'movie' : 'tv';
+    const yearRaw = typeof req.query.year === 'string' ? Number(req.query.year) : NaN;
+    const year = !Number.isNaN(yearRaw) && yearRaw > 1900 ? yearRaw : undefined;
+    const channel =
+      typeof req.query.channel === 'string' && req.query.channel.trim()
+        ? req.query.channel.trim()
+        : undefined;
+    if (!q) {
+      return res.status(400).json({ error: 'Search query "q" is required.' });
+    }
+    const result = await lookupOfficialTmdbMetadata(q, mediaType, { year, channel });
+    return res.json(result);
+  });
+
+  // --- Playback Stream Resolution & Source Validation ---
+  app.post('/api/stream/resolve', async (req, res) => {
+    const { kind, url, cloudflareVideoId } = req.body || {};
+    const uid = extractCloudflareUid(
+      typeof cloudflareVideoId === 'string' && cloudflareVideoId.trim()
+        ? cloudflareVideoId
+        : typeof url === 'string'
+          ? url
+          : ''
+    );
+
+    if (kind === 'cloudflare_stream' || (!url && uid)) {
+      if (!uid) {
+        return res.status(400).json({ error: 'Cloudflare Stream video ID or HLS URL is required.' });
+      }
+      if (!isCloudflareConfigured()) {
+        if (typeof url === 'string' && url.trim().startsWith('http')) {
+          return res.json({
+            ok: true,
+            kind: 'cloudflare_stream',
+            hlsUrl: url.trim(),
+            uid,
+            readyToStream: true,
+            statusState: 'external_url',
+          });
+        }
+        return res.status(503).json({
+          error: 'Cloudflare Stream API credentials are required to resolve a Video UID.',
+        });
+      }
+      const cf = await getCloudflareVideoPlayback(uid);
+      if (!cf.ok) {
+        // Fallback cleanly if public HLS URL was directly stored and Cloudflare API call failed
+        if (typeof url === 'string' && url.includes('.m3u8')) {
+          return res.json({ ok: true, kind: 'cloudflare_stream', hlsUrl: url.trim(), uid, readyToStream: true });
+        }
+        return res.status(502).json({ error: cf.error || 'Failed to resolve Cloudflare Stream asset.' });
+      }
+      return res.json({
+        ok: true,
+        kind: 'cloudflare_stream',
+        uid: cf.uid,
+        hlsUrl: cf.hlsUrl,
+        readyToStream: cf.readyToStream,
+        statusState: cf.statusState,
+        thumbnail: cf.thumbnail,
+        durationSeconds: cf.durationSeconds,
+        error: !cf.readyToStream ? `Cloudflare Stream asset is currently ${cf.statusState}.` : cf.error,
+      });
+    }
+
+    if (kind === 'embed' && typeof url === 'string') {
+      const validated = await validateVideoSource({ kind: 'embed', url });
+      return res.json({
+        ok: validated.playable,
+        kind: 'embed',
+        hlsUrl: validated.resolvedUrl || url.trim(),
+        readyToStream: validated.playable,
+        error: validated.playable ? undefined : validated.details,
+      });
+    }
+
+    const cleanUrl = typeof url === 'string' ? url.trim() : '';
+    return res.json({
+      ok: Boolean(cleanUrl),
+      kind: kind || 'hls',
+      hlsUrl: cleanUrl,
+      readyToStream: Boolean(cleanUrl),
+    });
+  });
+
+  app.post('/api/admin/sources/validate', requireAdmin, async (req, res) => {
+    const { kind, url, cloudflareVideoId } = req.body || {};
+    const result = await validateVideoSource({ kind, url, cloudflareVideoId });
+    return res.json(result);
+  });
+
+  // --- Cloudflare Stream Integration (Server-side Credentials Only) ---
+  app.get('/api/admin/cloudflare/status', requireAdmin, async (_req, res) => {
+    const configured = isCloudflareConfigured();
+    res.json({
+      configured,
+      subdomainConfigured: Boolean(process.env.CLOUDFLARE_STREAM_SUBDOMAIN?.trim()),
+    });
+  });
+
+  app.post('/api/admin/cloudflare/direct-upload', requireAdmin, async (req, res) => {
+    const result = await createCloudflareDirectUpload({
+      name: req.body?.name,
+      maxDurationSeconds: req.body?.maxDurationSeconds,
+    });
+    if (!result.ok) {
+      return res.status(result.configured === false ? 503 : 502).json(result);
+    }
+    return res.json(result);
+  });
+
+  app.post('/api/admin/cloudflare/import-url', requireAdmin, async (req, res) => {
+    const { url, name } = req.body || {};
+    const result = await copyUrlToCloudflareStream({
+      url: String(url || ''),
+      name: typeof name === 'string' ? name : undefined,
+    });
+    if (!result.ok) {
+      const code = result.configured === false ? 503 : result.error?.includes('Invalid') ? 400 : 502;
+      return res.status(code).json(result);
+    }
+    return res.json(result);
+  });
+
+  app.get('/api/admin/cloudflare/videos', requireAdmin, async (_req, res) => {
+    const result = await listCloudflareVideos(50);
+    return res.json(result);
+  });
+
+  app.get('/api/admin/cloudflare/video/:uid', requireAdmin, async (req, res) => {
+    const result = await getCloudflareVideoPlayback(req.params.uid);
+    return res.status(result.ok ? 200 : 404).json(result);
+  });
+
+  app.delete('/api/admin/cloudflare/video/:uid', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await deleteCloudflareVideo(req.params.uid);
+    if (!result.ok) {
+      return res.status(result.configured === false ? 503 : 400).json(result);
+    }
+    const store = loadStore();
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'delete_cloudflare_video',
+      'system',
+      result.uid,
+      `Cloudflare UID ${result.uid}`,
+      'Deleted video asset from Cloudflare Stream library.'
+    );
+    saveStore(store);
+    return res.json(result);
+  });
+
+  // --- Background Upload Jobs Queue, History & Retry ---
+  app.get('/api/admin/upload-jobs', requireAdmin, (_req, res) => {
+    const store = loadStore();
+    const jobs = [...store.uploadJobs].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const active = jobs.filter(
+      (j) => j.status === 'queued' || j.status === 'transferring' || j.status === 'processing'
+    ).length;
+    const completed = jobs.filter((j) => j.status === 'completed').length;
+    const failed = jobs.filter((j) => j.status === 'failed').length;
+    res.json({
+      jobs,
+      summary: {
+        total: jobs.length,
+        active,
+        completed,
+        failed,
+      },
+    });
+  });
+
+  app.post('/api/admin/upload-jobs/batch', requireAdmin, (req: AuthedRequest, res) => {
+    const {
+      mode,
+      dramaMode,
+      contentId,
+      newDramaTitle,
+      newDramaChannel,
+      newDramaPosterUrl,
+      approveImmediately,
+      transferToCloudflare,
+      items,
+    } = req.body || {};
+
+    if (!Array.isArray(items) || items.length === 0 || items.length > 200) {
+      return res.status(400).json({ error: 'Provide 1 to 200 upload items.' });
+    }
+
+    const store = loadStore();
+    const now = new Date().toISOString();
+    const batchId = `batch_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const validModes: UploadJobMode[] = [
+      'single_episode',
+      'playlist_url',
+      'bulk_import',
+      'file_upload',
+      'url_copy',
+    ];
+    const jobMode: UploadJobMode = validModes.includes(mode) ? mode : 'single_episode';
+
+    let targetDrama: MediaContent | undefined;
+    if (dramaMode !== 'none') {
+      targetDrama =
+        typeof contentId === 'string' && contentId
+          ? store.content.find((c) => c.id === contentId)
+          : undefined;
+
+      if (!targetDrama && dramaMode === 'new' && typeof newDramaTitle === 'string' && newDramaTitle.trim()) {
+        const cleanDramaTitle = newDramaTitle.trim().slice(0, 200);
+        const existingSame = store.content.find(
+          (c) => c.type === 'drama' && c.title.toLowerCase() === cleanDramaTitle.toLowerCase()
+        );
+        if (existingSame) {
+          targetDrama = existingSame;
+        } else {
+          const thumb = sanitizeMediaUrl(newDramaPosterUrl || items[0]?.thumbnailUrl || '');
+          targetDrama = {
+            id: `cnt_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+            type: 'drama',
+            title: cleanDramaTitle,
+            titleConfirmed: true,
+            description: '',
+            channelOrStudio:
+              typeof newDramaChannel === 'string' ? newDramaChannel.trim().slice(0, 120) : '',
+            genres: ['Drama'],
+            cast: [],
+            posterUrl: thumb,
+            backdropUrl: thumb,
+            releaseStatus: 'finished',
+            releaseDateConfirmed: false,
+            audioLanguages: ['Urdu'],
+            subtitleLanguages: [],
+            verificationStatus: approveImmediately ? 'approved' : 'pending_verification',
+            isPublished: Boolean(approveImmediately),
+            sourceReference: 'Dastaan M+ Upload Center',
+            viewCount: 0,
+            createdAt: now,
+            updatedAt: now,
+          };
+          store.content.unshift(targetDrama);
+        }
+      }
+
+      if ((jobMode === 'single_episode' || dramaMode === 'existing' || dramaMode === 'new') && !targetDrama) {
+        return res.status(400).json({ error: 'Select an existing drama or provide a new drama title.' });
+      }
+    }
+
+    const createdJobs: UploadJobItem[] = [];
+    let createdEpisodesCount = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const raw = items[i];
+      if (!raw || typeof raw !== 'object') continue;
+      const itemTitle =
+        typeof raw.title === 'string' && raw.title.trim()
+          ? raw.title.trim().slice(0, 200)
+          : `Upload ${i + 1}`;
+      const rawUrl = typeof raw.sourceUrl === 'string' ? raw.sourceUrl.trim() : '';
+      const rawCfUid = extractCloudflareUid(
+        typeof raw.cloudflareVideoId === 'string' ? raw.cloudflareVideoId : rawUrl
+      );
+
+      if (!rawUrl && !rawCfUid) continue;
+      if (rawUrl) {
+        const ext = validateSafeExternalUrl(rawUrl);
+        if (!ext.valid) {
+          return res.status(400).json({ error: `${itemTitle}: ${ext.reason || 'Invalid URL.'}` });
+        }
+      }
+
+      const seasonNum = Math.max(1, Number(raw.seasonNumber || 1));
+      const episodeNum = Math.max(1, Number(raw.episodeNumber || i + 1));
+      const isYt = rawUrl ? isYouTubeUrl(rawUrl) : false;
+
+      let targetKind: UploadJobItem['targetKind'];
+      if (rawCfUid || (transferToCloudflare && !isYt) || jobMode === 'url_copy' || jobMode === 'file_upload') {
+        targetKind = 'cloudflare_stream';
+      } else if (isYt || raw.targetKind === 'embed') {
+        targetKind = 'embed';
+      } else if (raw.targetKind === 'mp4' || rawUrl.toLowerCase().includes('.mp4')) {
+        targetKind = 'mp4';
+      } else {
+        targetKind = 'hls';
+      }
+
+      let episodeId: string | undefined;
+      if (targetDrama) {
+        const epId = `ep_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+        const readyImmediately = Boolean(rawCfUid && raw.readyToStream);
+        const relStatus: ReleaseStatus =
+          raw.releaseStatus === 'on_air' ||
+          raw.releaseStatus === 'finished' ||
+          raw.releaseStatus === 'coming_soon' ||
+          raw.releaseStatus === 'upcoming' ||
+          raw.releaseStatus === 'releasing_today' ||
+          raw.releaseStatus === 'delayed'
+            ? raw.releaseStatus
+            : 'released';
+
+        const ep: Episode = {
+          id: epId,
+          contentId: targetDrama.id,
+          seasonNumber: seasonNum,
+          episodeNumber: episodeNum,
+          episodeNumberConfirmed: true,
+          title: itemTitle,
+          titleConfirmed: true,
+          description: '',
+          thumbnailUrl: sanitizeMediaUrl(raw.thumbnailUrl || ''),
+          releaseStatus: relStatus,
+          releaseDateConfirmed: false,
+          source: {
+            kind: rawCfUid ? 'cloudflare_stream' : targetKind === 'cloudflare_stream' ? 'none' : targetKind,
+            url: rawCfUid ? rawUrl : targetKind === 'cloudflare_stream' ? '' : rawUrl,
+            ...(rawCfUid ? { cloudflareVideoId: rawCfUid } : {}),
+            availableQualities: ['auto'],
+            subtitles: [],
+            audioTracks: [],
+          },
+          verificationStatus:
+            readyImmediately && approveImmediately ? 'approved' : 'pending_verification',
+          isPublished: Boolean(readyImmediately && approveImmediately),
+          sourceReference:
+            typeof raw.sourceReference === 'string' && raw.sourceReference.trim()
+              ? raw.sourceReference.trim().slice(0, 1000)
+              : rawUrl || `Cloudflare Stream UID: ${rawCfUid}`,
+          viewCount: 0,
+          updatedAt: now,
+        };
+        store.episodes.push(ep);
+        episodeId = epId;
+        createdEpisodesCount += 1;
+      }
+
+      const job: UploadJobItem = {
+        id: `job_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+        batchId,
+        mode: jobMode,
+        title: targetDrama ? `${targetDrama.title} · S${seasonNum}E${episodeNum} — ${itemTitle}` : itemTitle,
+        contentId: targetDrama?.id,
+        dramaTitle: targetDrama?.title,
+        episodeId,
+        seasonNumber: targetDrama ? seasonNum : undefined,
+        episodeNumber: targetDrama ? episodeNum : undefined,
+        sourceUrl: rawUrl,
+        thumbnailUrl: sanitizeMediaUrl(raw.thumbnailUrl || ''),
+        targetKind,
+        cloudflareVideoId: rawCfUid || undefined,
+        status: rawCfUid && raw.readyToStream ? 'completed' : 'queued',
+        progress: rawCfUid && raw.readyToStream ? 100 : 0,
+        attempts: 0,
+        approveImmediately: Boolean(approveImmediately),
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.uploadJobs.unshift(job);
+      createdJobs.push(job);
+    }
+
+    if (createdJobs.length === 0) {
+      return res.status(400).json({ error: 'No valid upload items found in request.' });
+    }
+
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'enqueue_upload_batch',
+      'system',
+      batchId,
+      `${createdJobs.length} upload job(s)`,
+      `Queued ${createdJobs.length} job(s) via ${jobMode}${targetDrama ? ` for "${targetDrama.title}"` : ''}.`
+    );
+    saveStore(store);
+    triggerUploadQueueWorker();
+
+    return res.json({
+      ok: true,
+      batchId,
+      contentId: targetDrama?.id,
+      dramaTitle: targetDrama?.title,
+      createdEpisodesCount,
+      jobs: createdJobs,
+    });
+  });
+
+  app.post('/api/admin/upload-jobs/:id/retry', requireAdmin, (req: AuthedRequest, res) => {
+    const store = loadStore();
+    const job = store.uploadJobs.find((j) => j.id === req.params.id);
+    if (!job) return res.status(404).json({ error: 'Upload job not found.' });
+    job.status = 'queued';
+    job.progress = job.cloudflareVideoId ? 50 : 0;
+    job.error = undefined;
+    job.updatedAt = new Date().toISOString();
+    saveStore(store);
+    triggerUploadQueueWorker();
+    return res.json({ ok: true, job });
+  });
+
+  app.delete('/api/admin/upload-jobs/clear-finished', requireAdmin, (_req, res) => {
+    const store = loadStore();
+    store.uploadJobs = store.uploadJobs.filter((j) => j.status !== 'completed');
+    saveStore(store);
+    return res.json({ ok: true });
+  });
+
+  // --- Database Backup & Recovery ---
+  app.get('/api/admin/backup', requireAdmin, (req: AuthedRequest, res) => {
+    const store = loadStore();
+    addAuditLog(
+      store,
+      req.adminSession!.email,
+      'export_backup',
+      'system',
+      'backup',
+      'Database Snapshot',
+      'Exported full catalog and audit backup.'
+    );
+    saveStore(store);
+    res.json({
+      exportedAt: new Date().toISOString(),
+      content: store.content,
+      episodes: store.episodes,
+      promos: store.promos,
+      channels: store.channels,
+      notifications: store.notifications,
+      auditLogs: store.auditLogs,
+    });
+  });
+
+  app.post('/api/admin/restore', requireAdmin, async (req: AuthedRequest, res) => {
+    const { content, episodes, promos, channels } = req.body || {};
+    if (!Array.isArray(content) || !Array.isArray(episodes)) {
+      return res.status(400).json({ error: 'Invalid backup snapshot structure.' });
+    }
+
+    try {
+      await ensureVerifiedPreOperationBackup('pre_restore');
+    } catch (err) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Restore aborted: ${err.message}`
+            : 'Restore aborted because verified pre-restore backup failed.',
+      });
+    }
+
+    try {
+      await withStoreLock(() => {
+        const liveStore = loadStore();
+        const candidate = {
+          ...liveStore,
+          content,
+          episodes,
+          promos: Array.isArray(promos) ? promos : liveStore.promos,
+          channels: Array.isArray(channels) ? channels : liveStore.channels,
+        };
+        const validated = validateStoreStructure(candidate);
+        if (!validated.ok || !validated.data) {
+          throw new Error(`Invalid snapshot payload: ${validated.errors.join(' ')}`);
+        }
+        const restored = validated.data;
+        restored.users = liveStore.users;
+        restored.adminCredential = liveStore.adminCredential;
+        restored.promoPlaylistSources = liveStore.promoPlaylistSources;
+        addAuditLog(
+          restored,
+          req.adminSession!.email,
+          'restore_backup',
+          'system',
+          'backup',
+          'Database Snapshot',
+          `Safely restored ${restored.content.length} catalog items and ${restored.episodes.length} episodes (pre-restore backup captured, user accounts & credentials preserved).`
+        );
+        saveStore(restored, { allowCatalogDrop: true, allowEmpty: true });
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to safely restore snapshot.',
+      });
+    }
+  });
+
+  // Guarantee every unmatched /api/* route & Express error returns clean JSON (never HTML <!DOCTYPE)
+  app.use('/api', (_req, res) => {
+    return res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    if (req.path === '/api' || req.path.startsWith('/api/')) {
+      const msg = err instanceof Error ? err.message : 'Internal server error.';
+      return res.status(500).json({ error: msg });
+    }
+    return next(err);
+  });
+
+  // --- Vite Dev Middleware or Production Static Serving ---
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve('dist/index.html'));
+  if (!isProd) {
+    // Ensure any browser that previously installed a production PWA Service Worker
+    // on this origin immediately unregisters it and clears stale caches in dev Preview.
+    app.get('/sw.js', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.send(`
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll({ type: 'window' });
+    clients.forEach((client) => client.navigate(client.url));
+  })());
+});
+`);
+    });
+    app.get('/registerSW.js', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.send('/* Dev mode: service worker registration disabled */');
+    });
+
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/') && !req.path.includes('.')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      }
+      next();
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  // Recover interrupted upload transfers & seed default channel promo slots if unconfigured
+  const bootStore = loadStore();
+  let bootModified = false;
+  for (const job of bootStore.uploadJobs) {
+    if (job.status === 'transferring') {
+      job.status = 'queued';
+      bootModified = true;
+    }
+  }
+  if ((bootStore.promoPlaylistSources || []).length === 0) {
+    const seededCount = seedDefaultPromoSourcesIfMissing(bootStore, false);
+    if (seededCount > 0) bootModified = true;
+  }
+  lastCatalogSignature = computeCatalogSignature(bootStore);
+  if (bootModified) {
+    saveStore(bootStore);
+  }
+  if (bootStore.uploadJobs.some((j) => j.status === 'queued' || j.status === 'processing')) {
+    triggerUploadQueueWorker();
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Dastaan M+ server listening on http://0.0.0.0:${PORT}`);
+
+    // Non-blocking background pass to heal missing local media & upgrade posters/backdrops to /data/media/
+    setTimeout(() => {
+      void (async () => {
+        try {
+          const snapshot = loadStore();
+          const healRes = await recoverMissingLocalMediaFromStore(snapshot, { maxItems: 60 });
+          if (healRes.recoveredPosters + healRes.recoveredBackdrops + healRes.recoveredCast > 0) {
+            await withStoreLock(() => {
+              const latest = loadStore();
+              for (const healedItem of snapshot.content) {
+                const target = latest.content.find((c) => c.id === healedItem.id);
+                if (!target) continue;
+                if (healedItem.posterUrl) target.posterUrl = healedItem.posterUrl;
+                if (healedItem.posterOriginalUrl) target.posterOriginalUrl = healedItem.posterOriginalUrl;
+                if (healedItem.backdropUrl) target.backdropUrl = healedItem.backdropUrl;
+                if (healedItem.backdropOriginalUrl) target.backdropOriginalUrl = healedItem.backdropOriginalUrl;
+                if (healedItem.cast) target.cast = healedItem.cast;
+              }
+              saveStore(latest);
+            });
+          }
+
+          const latestSnap = loadStore();
+          const updatesById = new Map<
+            string,
+            {
+              posterUrl: string;
+              posterOriginalUrl?: string;
+              backdropUrl: string;
+              backdropOriginalUrl?: string;
+              cast: MediaContent['cast'];
+            }
+          >();
+          for (const item of latestSnap.content) {
+            if (isExcludedShortsOrClipContent(item)) continue;
+            const needsPoster = Boolean(item.posterUrl && !item.posterUrl.startsWith('/api/media/files/'));
+            const needsBackdrop = Boolean(item.backdropUrl && !item.backdropUrl.startsWith('/api/media/files/'));
+            const needsCast = Boolean(
+              item.cast?.some((m) => m.imageUrl && !m.imageUrl.startsWith('/api/media/files/'))
+            );
+            if (!needsPoster && !needsBackdrop && !needsCast) continue;
+
+            const clone: Pick<
+              MediaContent,
+              'posterUrl' | 'backdropUrl' | 'posterOriginalUrl' | 'backdropOriginalUrl' | 'cast'
+            > = {
+              posterUrl: item.posterUrl,
+              posterOriginalUrl: item.posterOriginalUrl,
+              backdropUrl: item.backdropUrl,
+              backdropOriginalUrl: item.backdropOriginalUrl,
+              cast: item.cast ? item.cast.map((c) => ({ ...c })) : [],
+            };
+            const changed = await persistContentAssets(clone);
+            if (changed) {
+              updatesById.set(item.id, clone);
+            }
+          }
+          if (updatesById.size > 0) {
+            await withStoreLock(() => {
+              const latest = loadStore();
+              for (const contentItem of latest.content) {
+                const patch = updatesById.get(contentItem.id);
+                if (!patch) continue;
+                if (patch.posterUrl) contentItem.posterUrl = patch.posterUrl;
+                if (patch.posterOriginalUrl) contentItem.posterOriginalUrl = patch.posterOriginalUrl;
+                if (patch.backdropUrl) contentItem.backdropUrl = patch.backdropUrl;
+                if (patch.backdropOriginalUrl) contentItem.backdropOriginalUrl = patch.backdropOriginalUrl;
+                if (patch.cast) contentItem.cast = patch.cast;
+              }
+              saveStore(latest);
+            });
+          }
+        } catch {
+          // non-fatal background media recovery pass
+        }
+      })();
+    }, 3500);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

@@ -1,0 +1,629 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import type {
+  AuditLogEntry,
+  Episode,
+  LiveChannel,
+  MediaContent,
+  NotificationItem,
+  PromoCategory,
+  PromoPlaylistSource,
+  UpcomingPromo,
+  UploadJobItem,
+  UserPreferences,
+  WatchHistoryItem,
+  WatchlistItem,
+} from '../src/types';
+
+export interface StoredUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  passwordHash: string;
+  emailVerified: boolean;
+  authProvider?: 'custom' | 'firebase_google';
+  preferences: UserPreferences;
+  watchlist: WatchlistItem[];
+  history: WatchHistoryItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PendingOtpRecord {
+  email: string;
+  purpose: 'verify_email' | 'password_reset';
+  codeHash: string;
+  expiresAt: number;
+  resendAvailableAt: number;
+  attemptsRemaining: number;
+  pendingUserPayload?: {
+    uid: string;
+    displayName: string;
+    passwordHash: string;
+  };
+}
+
+export interface AppSettings {
+  apkDownloadUrl: string;
+  apkVersion: string;
+  apkReleaseNotes?: string;
+  apkUpdatedAt?: string;
+}
+
+export interface AppStoreData {
+  version: number;
+  lastMigrationStatus?: string;
+  adminCredential: {
+    passwordHash: string;
+    claimedAt: string;
+    overriddenByOwner?: boolean;
+  } | null;
+  users: StoredUser[];
+  otps: PendingOtpRecord[];
+  content: MediaContent[];
+  episodes: Episode[];
+  promos: UpcomingPromo[];
+  promoPlaylistSources?: PromoPlaylistSource[];
+  channels: LiveChannel[];
+  bannerDramaIds: string[];
+  appSettings: AppSettings;
+  notifications: NotificationItem[];
+  auditLogs: AuditLogEntry[];
+  uploadJobs: UploadJobItem[];
+  analytics: {
+    guestSessions: number;
+    totalPlays: number;
+    recentPlayEvents: {
+      contentId: string;
+      episodeId?: string;
+      title: string;
+      isGuest: boolean;
+      timestamp: string;
+    }[];
+  };
+}
+
+export const CURRENT_STORE_SCHEMA_VERSION = 3;
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const STORE_PATH = path.resolve(DATA_DIR, 'dastaan-store.json');
+const SHADOW_STORE_PATH = path.resolve(DATA_DIR, 'dastaan-store.shadow.json');
+const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
+const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
+const AUTO_SYNC_JOBS_PATH = path.resolve(DATA_DIR, 'autosync-jobs.json');
+
+if (!STORE_PATH.startsWith(DATA_DIR + path.sep) || !SHADOW_STORE_PATH.startsWith(DATA_DIR + path.sep)) {
+  throw new Error('Invalid store path resolution');
+}
+
+export function getDataDirPath(): string {
+  return DATA_DIR;
+}
+
+export function getStoreFilePath(): string {
+  return STORE_PATH;
+}
+
+export function getShadowStoreFilePath(): string {
+  return SHADOW_STORE_PATH;
+}
+
+export function getMediaDirPath(): string {
+  return MEDIA_DIR;
+}
+
+const DEFAULT_APP_SETTINGS: AppSettings = {
+  apkDownloadUrl: '',
+  apkVersion: '1.0.0',
+  apkReleaseNotes: '',
+};
+
+const DEFAULT_STORE: AppStoreData = {
+  version: CURRENT_STORE_SCHEMA_VERSION,
+  lastMigrationStatus: `Schema v${CURRENT_STORE_SCHEMA_VERSION} initialized`,
+  adminCredential: null,
+  users: [],
+  otps: [],
+  content: [],
+  episodes: [],
+  promos: [],
+  promoPlaylistSources: [],
+  channels: [],
+  bannerDramaIds: [],
+  appSettings: { ...DEFAULT_APP_SETTINGS },
+  notifications: [],
+  auditLogs: [],
+  uploadJobs: [],
+  analytics: {
+    guestSessions: 0,
+    totalPlays: 0,
+    recentPlayEvents: [],
+  },
+};
+
+// Serialized async mutex preventing concurrent read-modify-write races across workers
+let storeLockChain: Promise<void> = Promise.resolve();
+
+export async function withStoreLock<T>(task: () => Promise<T> | T): Promise<T> {
+  const previous = storeLockChain;
+  let release!: () => void;
+  storeLockChain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous.catch(() => {});
+  try {
+    return await task();
+  } finally {
+    release();
+  }
+}
+
+function inferPromoCategoryFallback(promo: Partial<UpcomingPromo>): PromoCategory {
+  if (promo.promoCategory === 'upcoming_drama' || promo.promoCategory === 'upcoming_episode') {
+    return promo.promoCategory;
+  }
+  const text = `${promo.title || ''} ${promo.description || ''}`.toLowerCase();
+  if (
+    typeof promo.episodeNumber === 'number' &&
+    Number.isFinite(promo.episodeNumber) &&
+    promo.episodeNumber > 0
+  ) {
+    return 'upcoming_episode';
+  }
+  if (
+    /\b(ep|episode|qist)\s*\d+/i.test(text) ||
+    /\b(next episode|upcoming episode|last episode|mega episode|2nd last episode)\b/i.test(text)
+  ) {
+    return 'upcoming_episode';
+  }
+  if (
+    /\b(new drama|upcoming drama|coming soon|first look|grand entry|new serial|drama promo)\b/i.test(
+      text
+    )
+  ) {
+    return 'upcoming_drama';
+  }
+  return promo.linkedEpisodeId || promo.contentId ? 'upcoming_episode' : 'upcoming_drama';
+}
+
+export function migrateStoreData(parsed: Partial<AppStoreData>): AppStoreData {
+  const isLegacyDemo = (item: unknown): boolean =>
+    Boolean((item as { isDemonstration?: boolean } | null)?.isDemonstration);
+
+  const cleanContent = Array.isArray(parsed.content)
+    ? parsed.content
+        .filter((c) => c && typeof c === 'object' && !isLegacyDemo(c))
+        .map((c) => ({
+          ...c,
+          genres: Array.isArray(c.genres) ? c.genres : [],
+          cast: Array.isArray(c.cast) ? c.cast : [],
+          audioLanguages: Array.isArray(c.audioLanguages) ? c.audioLanguages : [],
+          subtitleLanguages: Array.isArray(c.subtitleLanguages) ? c.subtitleLanguages : [],
+          viewCount: typeof c.viewCount === 'number' && Number.isFinite(c.viewCount) ? c.viewCount : 0,
+        }))
+    : [];
+
+  const cleanEpisodes = Array.isArray(parsed.episodes)
+    ? parsed.episodes.filter((e) => e && typeof e === 'object' && !isLegacyDemo(e))
+    : [];
+  const cleanPromos = Array.isArray(parsed.promos)
+    ? parsed.promos
+        .filter((p) => p && typeof p === 'object' && !isLegacyDemo(p))
+        .map((p) => ({
+          ...p,
+          promoCategory: inferPromoCategoryFallback(p),
+        }))
+    : [];
+  const cleanPromoPlaylists: PromoPlaylistSource[] = Array.isArray(parsed.promoPlaylistSources)
+    ? parsed.promoPlaylistSources.filter(
+        (src): src is PromoPlaylistSource =>
+          Boolean(src && typeof src === 'object' && typeof src.playlistUrl === 'string')
+      )
+    : [];
+  const cleanChannels = Array.isArray(parsed.channels)
+    ? parsed.channels.filter((ch) => ch && typeof ch === 'object' && !isLegacyDemo(ch))
+    : [];
+
+  const validContentIds = new Set(cleanContent.map((c) => c.id));
+  const bannerDramaIds = Array.isArray(parsed.bannerDramaIds)
+    ? parsed.bannerDramaIds.filter((id) => typeof id === 'string' && validContentIds.has(id))
+    : cleanContent.filter((c) => Boolean(c.isFeatured)).map((c) => c.id);
+
+  const prevVersion = typeof parsed.version === 'number' ? parsed.version : 1;
+  const migrationNote =
+    prevVersion < CURRENT_STORE_SCHEMA_VERSION
+      ? `Migrated v${prevVersion} -> v${CURRENT_STORE_SCHEMA_VERSION} cleanly`
+      : parsed.lastMigrationStatus || `Schema v${CURRENT_STORE_SCHEMA_VERSION} healthy`;
+
+  return {
+    ...structuredClone(DEFAULT_STORE),
+    ...parsed,
+    version: CURRENT_STORE_SCHEMA_VERSION,
+    lastMigrationStatus: migrationNote,
+    users: Array.isArray(parsed.users) ? parsed.users : [],
+    otps: Array.isArray(parsed.otps) ? parsed.otps : [],
+    content: cleanContent,
+    episodes: cleanEpisodes,
+    promos: cleanPromos,
+    promoPlaylistSources: cleanPromoPlaylists,
+    channels: cleanChannels,
+    bannerDramaIds,
+    appSettings: {
+      ...DEFAULT_APP_SETTINGS,
+      ...(parsed.appSettings || {}),
+    },
+    notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
+    auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+    uploadJobs: Array.isArray(parsed.uploadJobs) ? parsed.uploadJobs : [],
+    analytics: {
+      ...DEFAULT_STORE.analytics,
+      ...(parsed.analytics || {}),
+      recentPlayEvents: Array.isArray(parsed.analytics?.recentPlayEvents)
+        ? parsed.analytics!.recentPlayEvents
+        : [],
+    },
+  };
+}
+
+export function validateStoreStructure(
+  candidate: unknown
+): { ok: boolean; errors: string[]; data?: AppStoreData } {
+  const errors: string[] = [];
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return { ok: false, errors: ['Store root payload must be a JSON object.'] };
+  }
+  const obj = candidate as Partial<AppStoreData>;
+  if (!Array.isArray(obj.users)) errors.push('Missing or invalid users array.');
+  if (!Array.isArray(obj.content)) errors.push('Missing or invalid content array.');
+  if (!Array.isArray(obj.episodes)) errors.push('Missing or invalid episodes array.');
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return {
+    ok: true,
+    errors: [],
+    data: migrateStoreData(obj),
+  };
+}
+
+function tryReadValidStoreFromFile(filePath: string): AppStoreData | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw.trim()) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    const checked = validateStoreStructure(parsed);
+    if (!checked.ok || !checked.data) return null;
+    return checked.data;
+  } catch {
+    return null;
+  }
+}
+
+function scorePopulatedStore(s: AppStoreData): number {
+  return (
+    s.content.length * 100 +
+    s.episodes.length * 5 +
+    s.promos.length * 5 +
+    s.channels.length * 10 +
+    (s.promoPlaylistSources?.length || 0) * 10 +
+    s.users.length * 2 +
+    (s.adminCredential?.passwordHash ? 5 : 0)
+  );
+}
+
+function recoverStoreFromShadowOrBackups(): { data: AppStoreData; recoveredFrom: string } | null {
+  const candidates: { name: string; full: string; mtimeMs: number; score: number; data: AppStoreData }[] = [];
+
+  const shadow = tryReadValidStoreFromFile(SHADOW_STORE_PATH);
+  if (shadow) {
+    let mtime = 0;
+    try {
+      mtime = fs.statSync(SHADOW_STORE_PATH).mtimeMs;
+    } catch {
+      mtime = 0;
+    }
+    candidates.push({
+      name: path.basename(SHADOW_STORE_PATH),
+      full: SHADOW_STORE_PATH,
+      mtimeMs: mtime,
+      score: scorePopulatedStore(shadow),
+      data: shadow,
+    });
+  }
+
+  if (fs.existsSync(BACKUPS_DIR)) {
+    try {
+      const files = fs
+        .readdirSync(BACKUPS_DIR)
+        .filter(
+          (name) =>
+            name.endsWith('.json') &&
+            name !== 'manifest.json' &&
+            name !== 'primary-backup-meta.json' &&
+            !name.startsWith('pre-master-upgrade-jobs-') &&
+            !name.endsWith('.tmp')
+        );
+      for (const name of files) {
+        const full = path.resolve(BACKUPS_DIR, name);
+        if (!full.startsWith(BACKUPS_DIR + path.sep)) continue;
+        try {
+          const stat = fs.statSync(full);
+          if (!stat.isFile() || stat.size === 0) continue;
+          const rawParsed = JSON.parse(fs.readFileSync(full, 'utf8')) as unknown;
+          // Support both raw AppStoreData and wrapped CompleteBackupEnvelope ({ store: AppStoreData })
+          const maybeEnvelope =
+            rawParsed && typeof rawParsed === 'object' && 'store' in rawParsed
+              ? (rawParsed as { store: unknown }).store
+              : rawParsed;
+          const checked = validateStoreStructure(maybeEnvelope);
+          if (checked.ok && checked.data) {
+            const isPrimaryFile = name === 'latest-complete-backup.json';
+            candidates.push({
+              name,
+              full,
+              mtimeMs: stat.mtimeMs,
+              score: scorePopulatedStore(checked.data) + (isPrimaryFile ? 1 : 0),
+              data: checked.data,
+            });
+          }
+        } catch {
+          // ignore unreadable candidate
+        }
+      }
+    } catch {
+      // ignore directory recovery errors
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  // Prefer most populated store first; break ties by newest mtime
+  candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
+  return { data: candidates[0].data, recoveredFrom: candidates[0].name };
+}
+
+export function loadStore(): AppStoreData {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (!fs.existsSync(STORE_PATH)) {
+      const recovered = recoverStoreFromShadowOrBackups();
+      if (recovered) {
+        console.warn(`[DLP] Primary store missing; recovered from ${recovered.recoveredFrom}.`);
+        recovered.data.lastMigrationStatus = `Auto-recovered from ${recovered.recoveredFrom}`;
+        saveStore(recovered.data, { allowEmpty: true, allowCatalogDrop: true });
+        return recovered.data;
+      }
+      fs.writeFileSync(STORE_PATH, JSON.stringify(DEFAULT_STORE, null, 2), 'utf8');
+      return structuredClone(DEFAULT_STORE);
+    }
+    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    if (!raw.trim()) {
+      throw new Error('Store file is empty.');
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    const checked = validateStoreStructure(parsed);
+    if (!checked.ok || !checked.data) {
+      throw new Error(`Invalid primary store: ${checked.errors.join(' ')}`);
+    }
+    const isPrimaryCatalogEmpty =
+      checked.data.content.length === 0 &&
+      checked.data.episodes.length === 0 &&
+      checked.data.promos.length === 0 &&
+      checked.data.channels.length === 0;
+    if (
+      isPrimaryCatalogEmpty &&
+      !checked.data.lastMigrationStatus?.toLowerCase().includes('intentional')
+    ) {
+      const recovered = recoverStoreFromShadowOrBackups();
+      if (
+        recovered &&
+        scorePopulatedStore(recovered.data) > scorePopulatedStore(checked.data) + 50
+      ) {
+        console.warn(
+          `[DLP] Primary store catalog was empty; auto-recovered ${recovered.data.content.length} titles & ${recovered.data.episodes.length} episodes from ${recovered.recoveredFrom}.`
+        );
+        recovered.data.lastMigrationStatus = `Auto-recovered from ${recovered.recoveredFrom}`;
+        saveStore(recovered.data, { allowEmpty: true, allowCatalogDrop: true });
+        return recovered.data;
+      }
+    }
+    if (!fs.existsSync(SHADOW_STORE_PATH)) {
+      try {
+        fs.copyFileSync(STORE_PATH, SHADOW_STORE_PATH);
+      } catch {
+        // non-fatal shadow seed error
+      }
+    }
+    return checked.data;
+  } catch (err) {
+    console.error('[DLP] Failed to load primary store:', err);
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        const corruptCopy = path.resolve(
+          DATA_DIR,
+          `dastaan-store.corrupted.${Date.now()}.json`
+        );
+        if (!fs.existsSync(corruptCopy)) {
+          fs.copyFileSync(STORE_PATH, corruptCopy);
+        }
+      }
+    } catch {
+      // ignore backup copy error
+    }
+    const recovered = recoverStoreFromShadowOrBackups();
+    if (recovered) {
+      console.warn(`[DLP] Auto-recovered corrupted store from ${recovered.recoveredFrom}!`);
+      recovered.data.lastMigrationStatus = `Auto-recovered from ${recovered.recoveredFrom}`;
+      try {
+        saveStore(recovered.data, { allowEmpty: true, allowCatalogDrop: true });
+      } catch {
+        // ignore recovery write error
+      }
+      return recovered.data;
+    }
+    return structuredClone(DEFAULT_STORE);
+  }
+}
+
+export function saveStore(
+  data: AppStoreData,
+  options?: { allowEmpty?: boolean; allowCatalogDrop?: boolean; skipAutoBackupHook?: boolean }
+): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const normalized: AppStoreData = {
+    ...data,
+    version: CURRENT_STORE_SCHEMA_VERSION,
+    promoPlaylistSources: Array.isArray(data.promoPlaylistSources) ? data.promoPlaylistSources : [],
+  };
+
+  // Zero-Data-Loss guard: refuse accidental domain-level wipes or massive unexplained catalog drops
+  if (fs.existsSync(STORE_PATH)) {
+    const existing = tryReadValidStoreFromFile(STORE_PATH);
+    if (existing) {
+      const hadRecords =
+        existing.users.length > 0 ||
+        existing.content.length > 0 ||
+        existing.episodes.length > 0 ||
+        existing.promos.length > 0 ||
+        existing.channels.length > 0;
+      const incomingBlank =
+        normalized.users.length === 0 &&
+        normalized.content.length === 0 &&
+        normalized.episodes.length === 0 &&
+        normalized.promos.length === 0 &&
+        normalized.channels.length === 0;
+      if (!options?.allowEmpty && hadRecords && incomingBlank) {
+        throw new Error(
+          'DLP Guard blocked an unexpected empty overwrite of the populated live store.'
+        );
+      }
+
+      if (!options?.allowCatalogDrop) {
+        const droppedContentToZero = existing.content.length > 0 && normalized.content.length === 0;
+        const droppedEpisodesToZero = existing.episodes.length > 0 && normalized.episodes.length === 0;
+        const droppedPromosToZero = existing.promos.length > 0 && normalized.promos.length === 0;
+        const droppedChannelsToZero = existing.channels.length > 0 && normalized.channels.length === 0;
+        const droppedPromoSourcesToZero =
+          (existing.promoPlaylistSources?.length || 0) > 0 &&
+          (normalized.promoPlaylistSources?.length || 0) === 0;
+        const droppedAdminCred =
+          Boolean(existing.adminCredential?.passwordHash) &&
+          !normalized.adminCredential?.passwordHash;
+        const massiveContentDrop =
+          existing.content.length >= 5 &&
+          normalized.content.length < Math.ceil(existing.content.length * 0.2);
+
+        if (
+          droppedContentToZero ||
+          droppedEpisodesToZero ||
+          droppedPromosToZero ||
+          droppedChannelsToZero ||
+          droppedPromoSourcesToZero ||
+          droppedAdminCred ||
+          massiveContentDrop
+        ) {
+          throw new Error(
+            'DLP Guard blocked an unexpected catalog/settings wipe without explicit delete or restore confirmation.'
+          );
+        }
+      }
+
+      // Snapshot valid live store to shadow copy BEFORE replacing STORE_PATH
+      try {
+        const shadowTmp = path.resolve(
+          DATA_DIR,
+          `dastaan-store.shadow.${process.pid}.${Date.now()}.tmp`
+        );
+        fs.copyFileSync(STORE_PATH, shadowTmp);
+        fs.renameSync(shadowTmp, SHADOW_STORE_PATH);
+      } catch {
+        // non-fatal shadow copy update
+      }
+    }
+  }
+
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = path.resolve(
+    DATA_DIR,
+    `dastaan-store.${process.pid}.${Date.now()}.${nonce}.tmp`
+  );
+  const useCompact = normalized.episodes.length > 500 || normalized.content.length > 150;
+  const serialized = useCompact
+    ? JSON.stringify(normalized)
+    : JSON.stringify(normalized, null, 2);
+
+  // Verify JSON parses cleanly before writing
+  JSON.parse(serialized);
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
+  const writtenStat = fs.statSync(tmpPath);
+  if (!writtenStat.isFile() || writtenStat.size === 0) {
+    throw new Error('DLP verification failed: temporary store write produced empty file.');
+  }
+  JSON.parse(fs.readFileSync(tmpPath, 'utf8'));
+  fs.renameSync(tmpPath, STORE_PATH);
+
+  // Read-back verification on live store file
+  const verifiedBack = tryReadValidStoreFromFile(STORE_PATH);
+  if (!verifiedBack) {
+    throw new Error('DLP read-back verification failed after atomic store save.');
+  }
+
+  if (!options?.skipAutoBackupHook && afterStoreSaveHook) {
+    try {
+      afterStoreSaveHook(verifiedBack);
+    } catch {
+      // non-fatal post-save hook error
+    }
+  }
+
+  if (catalogChangeHook) {
+    try {
+      catalogChangeHook(verifiedBack);
+    } catch {
+      // non-fatal live broadcast hook error
+    }
+  }
+}
+
+let afterStoreSaveHook: ((store: AppStoreData) => void) | null = null;
+export function registerAfterStoreSaveHook(fn: (store: AppStoreData) => void): void {
+  afterStoreSaveHook = fn;
+}
+
+let catalogChangeHook: ((store: AppStoreData) => void) | null = null;
+export function registerCatalogChangeHook(fn: (store: AppStoreData) => void): void {
+  catalogChangeHook = fn;
+}
+
+export function loadAutoSyncJobs<T>(): T[] {
+  try {
+    if (!fs.existsSync(AUTO_SYNC_JOBS_PATH)) return [];
+    const raw = fs.readFileSync(AUTO_SYNC_JOBS_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveAutoSyncJobs<T>(jobs: T[]): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const nonce = crypto.randomBytes(4).toString('hex');
+    const tmpPath = path.resolve(
+      DATA_DIR,
+      `autosync-jobs.${process.pid}.${Date.now()}.${nonce}.tmp`
+    );
+    fs.writeFileSync(tmpPath, JSON.stringify(jobs), 'utf8');
+    fs.renameSync(tmpPath, AUTO_SYNC_JOBS_PATH);
+  } catch {
+    // non-fatal checkpoint write failure
+  }
+}
+

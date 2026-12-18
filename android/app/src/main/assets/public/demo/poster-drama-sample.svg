@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 900" fill="none">
+  <defs>
+    <linearGradient id="bg1" x1="0" y1="0" x2="600" y2="900" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1911"/>
+      <stop offset="55%" stop-color="#060807"/>
+      <stop offset="100%" stop-color="#0F291A"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="900" fill="url(#bg1)"/>
+  <circle cx="300" cy="340" r="140" stroke="#22C55E" stroke-opacity="0.35" stroke-width="2"/>
+  <polygon points="270,290 355,340 270,390" fill="#22C55E" fill-opacity="0.85"/>
+  <text x="300" y="560" text-anchor="middle" fill="#E2E8F0" font-family="Arial,sans-serif" font-size="24" font-weight="700">DASTAAN M+</text>
+  <text x="300" y="600" text-anchor="middle" fill="#94A3B8" font-family="Arial,sans-serif" font-size="16">DEMONSTRATION DRAMA</text>
+</svg>

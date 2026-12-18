@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "adminCredential": null,
+  "users": [
+    {
+      "uid": "z2ULiBEmNygSazodbB6FSQKCjrw1",
+      "email": "livinglegend9800@gmail.com",
+      "displayName": "livinglegend9800",
+      "passwordHash": "",
+      "emailVerified": true,
+      "authProvider": "firebase_google",
+      "preferences": {
+        "language": "en",
+        "preferredQuality": "auto",
+        "preferredAudio": "Urdu",
+        "preferredSubtitle": "English",
+        "autoPlayNext": true,
+        "notifyNewEpisodes": true,
+        "notifyNewReleases": true,
+        "notifyPromos": true
+      },
+      "watchlist": [],
+      "history": [],
+      "createdAt": "2026-12-03T19:35:33.802Z",
+      "updatedAt": "2026-12-03T19:35:33.802Z"
+    },
+    {
+      "uid": "UPnYKMKWQugTD5kcTT8Y1dhaKQC2",
+      "email": "aicartoons2650@gmail.com",
+      "displayName": "aicartoons2650",
+      "passwordHash": "",
+      "emailVerified": true,
+      "authProvider": "firebase_google",
+      "preferences": {
+        "language": "en",
+        "preferredQuality": "auto",
+        "preferredAudio": "Urdu",
+        "preferredSubtitle": "English",
+        "autoPlayNext": true,
+        "notifyNewEpisodes": true,
+        "notifyNewReleases": true,
+        "notifyPromos": true
+      },
+      "watchlist": [],
+      "history": [],
+      "createdAt": "2026-12-03T19:39:26.489Z",
+      "updatedAt": "2026-12-03T19:39:26.489Z"
+    }
+  ],
+  "otps": [],
+  "content": [],
+  "episodes": [],
+  "promos": [],
+  "channels": [],
+  "bannerDramaIds": [],
+  "appSettings": {
+    "apkDownloadUrl": "",
+    "apkVersion": "1.0.0",
+    "apkReleaseNotes": ""
+  },
+  "notifications": [],
+  "auditLogs": [],
+  "uploadJobs": [],
+  "analytics": {
+    "guestSessions": 1,
+    "totalPlays": 0,
+    "recentPlayEvents": []
+  }
+}

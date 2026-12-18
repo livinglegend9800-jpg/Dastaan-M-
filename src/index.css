@@ -1,0 +1,321 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --bg-navy: #071426;
+    --bg-midnight: #0a1930;
+    --bg-surface: #101f38;
+    --bg-elevated: #152b4f;
+    --accent-cyan: #19bdf2;
+    --accent-royal: #3978ff;
+    --text-ice: #dcebfa;
+    --text-silver-blue: #8295ad;
+    --border-hairline: rgba(25, 189, 242, 0.24);
+  }
+
+  html {
+    background-color: #071426;
+    color: #dcebfa;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    scroll-behavior: smooth;
+    color-scheme: dark;
+    overflow-x: hidden;
+  }
+
+  body {
+    background-color: #071426;
+    background-image:
+      radial-gradient(ellipse 90% 52% at 50% -14%, rgba(25, 189, 242, 0.19), transparent 68%),
+      radial-gradient(ellipse 60% 42% at 92% 6%, rgba(57, 120, 255, 0.16), transparent 64%),
+      radial-gradient(ellipse 55% 38% at 8% 92%, rgba(25, 189, 242, 0.08), transparent 62%);
+    background-attachment: fixed;
+    min-height: 100vh;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  [dir='rtl'] body {
+    font-family: 'Noto Sans Arabic', 'Plus Jakarta Sans', sans-serif;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Outfit', 'Plus Jakarta Sans', sans-serif;
+  }
+
+  [dir='rtl'] h1,
+  [dir='rtl'] h2,
+  [dir='rtl'] h3,
+  [dir='rtl'] .font-display {
+    font-family: 'Noto Sans Arabic', 'Outfit', sans-serif;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (max-width: 768px) {
+    input,
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+  }
+}
+
+@layer utilities {
+  /* Multi-layer Blue Liquid Glass Card Surface */
+  .dm-card,
+  .dm-liquid-glass {
+    background: linear-gradient(
+      155deg,
+      rgba(20, 40, 74, 0.72) 0%,
+      rgba(10, 25, 48, 0.84) 52%,
+      rgba(7, 20, 38, 0.94) 100%
+    );
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    border: 1px solid rgba(25, 189, 242, 0.2);
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.22),
+      inset 0 0 28px rgba(25, 189, 242, 0.04),
+      0 14px 36px -14px rgba(3, 10, 24, 0.9);
+  }
+
+  .dm-card-hover {
+    transition:
+      transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 240ms ease,
+      box-shadow 260ms ease;
+    will-change: transform;
+  }
+
+  .dm-card-hover:hover {
+    transform: translateY(-3px);
+    border-color: rgba(25, 189, 242, 0.72);
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.32),
+      inset 0 0 30px rgba(25, 189, 242, 0.09),
+      0 0 30px rgba(25, 189, 242, 0.26),
+      0 16px 32px -14px rgba(57, 120, 255, 0.32);
+  }
+
+  /* Floating Liquid Glass Dock for Navs & Segmented Controls */
+  .dm-glass-dock {
+    background: linear-gradient(
+      170deg,
+      rgba(16, 35, 66, 0.72) 0%,
+      rgba(10, 25, 48, 0.82) 100%
+    );
+    backdrop-filter: blur(24px) saturate(175%);
+    -webkit-backdrop-filter: blur(24px) saturate(175%);
+    border: 1px solid rgba(25, 189, 242, 0.26);
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.2),
+      inset 0 -1px 0 rgba(57, 120, 255, 0.14),
+      0 10px 32px -10px rgba(3, 10, 24, 0.88);
+  }
+
+  /* GPU-Composited Fluid Sliding Active Capsule */
+  .dm-fluid-capsule {
+    background: linear-gradient(
+      135deg,
+      rgba(25, 189, 242, 0.28) 0%,
+      rgba(57, 120, 255, 0.24) 100%
+    );
+    border: 1px solid rgba(25, 189, 242, 0.56);
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.45),
+      0 0 22px rgba(25, 189, 242, 0.28);
+    transition:
+      transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
+    will-change: transform, width;
+  }
+
+  /* Liquid Pill / Cyan-Royal Action CTA */
+  .dm-pill-cta {
+    background: linear-gradient(135deg, #19bdf2 0%, #3978ff 100%);
+    color: #071426;
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.58),
+      0 4px 20px rgba(25, 189, 242, 0.34);
+    transition:
+      filter 180ms ease,
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms ease;
+  }
+
+  .dm-pill-cta:hover {
+    filter: brightness(1.09);
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.72),
+      0 0 28px rgba(25, 189, 242, 0.56);
+  }
+
+  .dm-pill-cta:active {
+    transform: scale(0.97);
+  }
+
+  /* Translucent Liquid Glass Header & Bottom Navigation Bars */
+  .dm-glass-bar {
+    background: linear-gradient(
+      180deg,
+      rgba(16, 31, 56, 0.76) 0%,
+      rgba(7, 20, 38, 0.86) 100%
+    );
+    backdrop-filter: blur(24px) saturate(165%);
+    -webkit-backdrop-filter: blur(24px) saturate(165%);
+    border-color: rgba(25, 189, 242, 0.24);
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.14),
+      0 10px 30px -12px rgba(3, 10, 24, 0.85);
+  }
+
+  .dm-nav-indicator {
+    transition:
+      transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
+    background: linear-gradient(90deg, #19bdf2 0%, #3978ff 100%);
+    box-shadow: 0 0 14px rgba(25, 189, 242, 0.88);
+    will-change: transform, width;
+  }
+
+  .dm-row-btn {
+    background: linear-gradient(
+      145deg,
+      rgba(18, 36, 66, 0.82) 0%,
+      rgba(10, 25, 48, 0.9) 100%
+    );
+    backdrop-filter: blur(14px) saturate(145%);
+    -webkit-backdrop-filter: blur(14px) saturate(145%);
+    border: 1px solid rgba(130, 149, 173, 0.26);
+    box-shadow: inset 0 1px 0 rgba(220, 235, 250, 0.12);
+    transition:
+      border-color 180ms ease,
+      box-shadow 180ms ease,
+      transform 180ms ease;
+  }
+
+  .dm-row-btn:hover {
+    border-color: rgba(25, 189, 242, 0.78);
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.22),
+      0 0 22px rgba(25, 189, 242, 0.24);
+  }
+
+  .dm-input {
+    background: linear-gradient(
+      180deg,
+      rgba(10, 25, 48, 0.85) 0%,
+      rgba(7, 20, 38, 0.92) 100%
+    );
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(130, 149, 173, 0.28);
+    color: #dcebfa;
+    text-align: start;
+    box-shadow: inset 0 1px 0 rgba(220, 235, 250, 0.06);
+    transition: border-color 180ms ease, box-shadow 180ms ease;
+  }
+
+  .dm-input:focus {
+    outline: none;
+    border-color: #19bdf2;
+    box-shadow:
+      inset 0 1px 0 rgba(220, 235, 250, 0.14),
+      0 0 0 3px rgba(25, 189, 242, 0.24);
+  }
+}
+
+/* Native TV D-Pad Focus Ring (activated cleanly only on remote key navigation) */
+html.tv-nav-active *:focus-visible,
+html.tv-nav-active [data-tv-focusable="true"]:focus {
+  outline: 2.5px solid #19bdf2 !important;
+  outline-offset: 2px;
+  box-shadow:
+    0 0 0 5px rgba(25, 189, 242, 0.24),
+    0 0 24px rgba(57, 120, 255, 0.45) !important;
+  border-color: #19bdf2 !important;
+}
+
+/* Custom sleek dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #071426;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(130, 149, 173, 0.32);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(25, 189, 242, 0.72);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@keyframes dmFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes dmLogoGlow {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 34px rgba(25, 189, 242, 0.28);
+  }
+  50% {
+    transform: scale(1.03);
+    box-shadow: 0 0 54px rgba(57, 120, 255, 0.48);
+  }
+}
+
+@keyframes dmLoadingBar {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.animate-dm-fade-up {
+  animation: dmFadeUp 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-dm-logo-glow {
+  animation: dmLogoGlow 2s ease-in-out infinite;
+}
+
+.animate-dm-loading-bar {
+  animation: dmLoadingBar 1.35s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
