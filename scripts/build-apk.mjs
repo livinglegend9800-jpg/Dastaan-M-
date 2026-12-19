@@ -89,6 +89,10 @@ function verifyInstallableApkBinary(apkFilePath) {
 }
 
 function main() {
+  if (skipIfNoSdk && process.env.SKIP_POSTBUILD_APK === '1') {
+    console.log('[apk-build] SKIP_POSTBUILD_APK=1 set; deferring APK build to explicit CI step.');
+    process.exit(0);
+  }
   const javaHome = findJavaHome();
   const androidSdk = findAndroidSdk();
 

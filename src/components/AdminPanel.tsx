@@ -57,7 +57,20 @@ import {
   seedDefaultPromoChannelsNow,
   updatePromoCategoryNow,
 } from '../api';
-import { isFirebaseConfigured, signInWithGoogleFirebase } from '../firebase';
+import {
+  bumpFirestoreCatalogLiveMeta,
+  deleteChannelFromFirestore,
+  deleteContentFromFirestore,
+  deleteEpisodeFromFirestore,
+  deletePromoFromFirestore,
+  fetchAllUsersForOwnerFromFirestore,
+  isFirebaseConfigured,
+  publishChannelToFirestore,
+  publishContentToFirestore,
+  publishEpisodeToFirestore,
+  publishPromoToFirestore,
+  signInWithGoogleFirebase,
+} from '../firebase';
 import { TRANSLATIONS } from '../i18n';
 import type {
   ApkSettings,
@@ -662,7 +675,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [smartLinkResult, setSmartLinkResult] = useState<Record<string, unknown> | null>(null);
   const [bulkJsonText, setBulkJsonText] = useState('');
   const [bulkTransferCf, setBulkTransferCf] = useState(false);
-  const [bulkApproveNow, setBulkApproveNow] = useState(false);
+  const [bulkApproveNow, setBulkApproveNow] = useState(true);
+  const [analyticsUserSearch, setAnalyticsUserSearch] = useState('');
+  const [analyticsUserPage, setAnalyticsUserPage] = useState(1);
+  const [loadingFsUsers, setLoadingFsUsers] = useState(false);
+  const [firestoreUsersCache, setFirestoreUsersCache] = useState<AdminUserSummary[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkImportStats, setBulkImportStats] = useState<{
     importedContentCount: number;
@@ -742,11 +759,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
   }, []);
 
+  const loadFirestoreUsersForAnalytics = useCallback(async () => {
+    if (!adminEmail || !isFirebaseConfigured) return [];
+    setLoadingFsUsers(true);
+    try {
+      const rows = await fetchAllUsersForOwnerFromFirestore();
+      setFirestoreUsersCache(rows);
+      return rows;
+    } catch {
+      return [];
+    } finally {
+      setLoadingFsUsers(false);
+    }
+  }, [adminEmail]);
+
   const loadAdminCatalog = useCallback(async () => {
     if (!adminEmail) return;
     setLoadingCatalog(true);
     try {
-      const resp = await apiFetch('/api/admin/catalog', { token: effectiveToken });
+      const [resp, fsUsers] = await Promise.all([
+        apiFetch('/api/admin/catalog', { token: effectiveToken }),
+        isFirebaseConfigured ? fetchAllUsersForOwnerFromFirestore().catch(() => []) : Promise.resolve([]),
+      ]);
+      if (Array.isArray(fsUsers) && fsUsers.length > 0) {
+        setFirestoreUsersCache(fsUsers);
+      }
       if (resp.ok) {
         const json = (await resp.json()) as AdminCatalogState;
         setData(json);
@@ -1736,7 +1773,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setErrorMsg(parsed.error || 'Failed to update Home Screen banners.');
         return;
       }
-      showNotice(`Home Screen banners updated (${nextBannerIds.length} active).`);
+      bumpFirestoreCatalogLiveMeta('banners_updated', { bannerDramaIds: nextBannerIds }).catch(() => {});
+      showNotice(`Home Screen banners published live (${nextBannerIds.length} active).`);
       await loadAdminCatalog();
       onCatalogUpdated();
     } catch {
@@ -1758,10 +1796,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           ...(nextStatus === 'finished' ? { broadcastSchedule: '' } : {}),
         }),
       });
-      const parsed = await safeParseJson<{ error?: string }>(resp);
+      const parsed = await safeParseJson<{ error?: string; item?: MediaContent }>(resp);
       if (!parsed.ok) {
         setErrorMsg(parsed.error || 'Failed to update drama status.');
         return;
+      }
+      if (parsed.data?.item) {
+        publishContentToFirestore(parsed.data.item).catch(() => {});
       }
       if (nextStatus === 'finished') {
         setOnAirScheduleEdits((prev) => ({ ...prev, [item.id]: '' }));
@@ -1787,10 +1828,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         token: effectiveToken,
         body: JSON.stringify({ broadcastSchedule: schedule }),
       });
-      const parsed = await safeParseJson<{ error?: string }>(resp);
+      const parsed = await safeParseJson<{ error?: string; item?: MediaContent }>(resp);
       if (!parsed.ok) {
         setErrorMsg(parsed.error || 'Failed to save broadcast schedule.');
         return;
+      }
+      if (parsed.data?.item) {
+        publishContentToFirestore(parsed.data.item).catch(() => {});
       }
       showNotice(
         schedule
@@ -2124,17 +2168,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       token: effectiveToken,
       body: JSON.stringify(payload),
     });
-    const parsed = await safeParseJson<{ error?: string }>(resp);
+    const parsed = await safeParseJson<{ error?: string; item?: MediaContent }>(resp);
     if (!parsed.ok) {
       setErrorMsg(parsed.error || 'Failed to save content.');
       return;
     }
+    if (parsed.data?.item) {
+      publishContentToFirestore(parsed.data.item).catch(() => {});
+    }
     showNotice(
       editingContentId
-        ? 'Updated content metadata.'
+        ? 'Changes saved and published live to all users!'
         : publishNowOnSubmit
           ? 'Published live to all users immediately!'
-          : 'Submitted to Pending Verification. Approve it in the Verification Queue to publish.'
+          : 'Saved as draft (unpublished).'
     );
     resetContentForm();
     await loadAdminCatalog();
@@ -2568,12 +2615,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     { id: 'admin_content', label: 'Dramas & Movies', icon: <Film className="h-4 w-4" /> },
     { id: 'admin_episodes', label: 'Episodes & Channels', icon: <Layers className="h-4 w-4" /> },
     { id: 'admin_upload_import', label: 'Upload & Import', icon: <CloudUpload className="h-4 w-4" /> },
-    {
-      id: 'admin_verification',
-      label: 'Verification Queue',
-      icon: <CheckCircle2 className="h-4 w-4" />,
-      badge: pendingCounts.total,
-    },
     { id: 'admin_analytics', label: 'Analytics', icon: <BarChart3 className="h-4 w-4" /> },
   ];
 
@@ -2797,15 +2838,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </p>
               </div>
               <div className="dm-card rounded-2xl p-4 space-y-1">
-                <p className="text-xs text-slate-400">Pending Verification</p>
+                <p className="text-xs text-slate-400">Published Episodes</p>
                 <p className="text-2xl font-display font-bold tabular-nums text-[#38BDF8]">
-                  {pendingCounts.total}
+                  {data.episodes.filter((e) => e.isPublished).length}
                 </p>
               </div>
               <div className="dm-card rounded-2xl p-4 space-y-1">
                 <p className="text-xs text-slate-400">Registered Users</p>
                 <p className="text-2xl font-display font-bold tabular-nums text-white">
-                  {data.analytics.registeredUsersCount}
+                  {Math.max(
+                    data.analytics.registeredUsersCount,
+                    new Set([
+                      ...(data.analytics.usersList || []).map((u) => u.uid),
+                      ...firestoreUsersCache.map((u) => u.uid),
+                    ]).size
+                  )}
                 </p>
               </div>
               <div className="dm-card rounded-2xl p-4 space-y-1">
@@ -2816,7 +2863,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
-            {/* Sleek Stacked Emerald-Bordered Action Rows (Matching Reference Admin Panel) */}
+            {/* Sleek Stacked Action Rows */}
             <div className="space-y-2.5">
               {[
                 {
@@ -2838,15 +2885,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   icon: <CloudUpload className="h-4 w-4 text-[#0EA5E9]" />,
                 },
                 {
-                  id: 'admin_verification' as AppScreen,
-                  title: 'Review Verification Queue',
-                  sub: `${pendingCounts.total} pending approvals`,
-                  icon: <CheckCircle2 className="h-4 w-4 text-[#0EA5E9]" />,
-                },
-                {
                   id: 'admin_analytics' as AppScreen,
                   title: 'Manage Users & Analytics',
-                  sub: `${data.analytics.registeredUsersCount} accounts · ${data.analytics.totalPlays} plays`,
+                  sub: `${Math.max(
+                    data.analytics.registeredUsersCount,
+                    new Set([
+                      ...(data.analytics.usersList || []).map((u) => u.uid),
+                      ...firestoreUsersCache.map((u) => u.uid),
+                    ]).size
+                  )} accounts · ${data.analytics.totalPlays} plays`,
                   icon: <Users className="h-4 w-4 text-[#0EA5E9]" />,
                 },
               ].map((card) => (
@@ -4017,8 +4064,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-display font-semibold text-base text-white">
                   {editingContentId
-                    ? 'Edit Verified Metadata'
-                    : 'Submit New Drama or Movie (Enters Pending Verification)'}
+                    ? 'Edit Content Details'
+                    : 'Add & Publish New Drama or Movie'}
                 </h2>
                 {editingContentId && (
                   <button
@@ -4589,10 +4636,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <Plus className="h-4 w-4" />
                 <span>
                   {editingContentId
-                    ? 'Save Changes'
+                    ? 'Save & Publish Live'
                     : publishNowOnSubmit
                       ? 'Publish Content Live'
-                      : 'Submit to Pending Verification'}
+                      : 'Save Draft'}
                 </span>
               </button>
             </form>
@@ -4925,11 +4972,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await apiFetch(`/api/admin/content/${item.id}`, {
+                                  const resp = await apiFetch(`/api/admin/content/${item.id}`, {
                                     method: 'PUT',
                                     token: effectiveToken,
                                     body: JSON.stringify({ isPublished: !item.isPublished }),
                                   });
+                                  const parsed = await safeParseJson<{ item?: MediaContent }>(resp);
+                                  if (parsed.ok && parsed.data?.item) {
+                                    publishContentToFirestore(parsed.data.item).catch(() => {});
+                                  }
                                   await loadAdminCatalog();
                                   onCatalogUpdated();
                                 }}
@@ -5071,10 +5122,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    await apiFetch(`/api/admin/content/${item.id}`, {
+                                    const resp = await apiFetch(`/api/admin/content/${item.id}`, {
                                       method: 'DELETE',
                                       token: effectiveToken,
                                     });
+                                    if (resp.ok) {
+                                      deleteContentFromFirestore(item.id).catch(() => {});
+                                    }
                                     setConfirmDeleteKey(null);
                                     showNotice(`Deleted "${item.title}".`);
                                     await loadAdminCatalog();
@@ -5462,17 +5516,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     },
                   }),
                 });
-                const parsed = await safeParseJson<{ error?: string }>(resp);
+                const parsed = await safeParseJson<{ error?: string; item?: Episode }>(resp);
                 if (!parsed.ok) {
                   setErrorMsg(parsed.error || 'Failed to save episode.');
                   return;
                 }
+                if (parsed.data?.item) {
+                  publishEpisodeToFirestore(parsed.data.item).catch(() => {});
+                }
                 showNotice(
                   editingEpisodeId
-                    ? 'Updated episode metadata.'
+                    ? 'Episode updated and published live!'
                     : epPublishNow
                       ? 'Episode published live to all users immediately!'
-                      : 'Episode submitted to Pending Verification.'
+                      : 'Episode saved as draft.'
                 );
                 setEditingEpisodeId(null);
                 setEpTitle('');
@@ -5733,10 +5790,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 className="dm-pill-cta min-h-[40px] px-5 rounded-full font-semibold text-xs cursor-pointer"
               >
                 {editingEpisodeId
-                  ? 'Save Episode Changes'
+                  ? 'Save & Publish Episode'
                   : epPublishNow
                     ? 'Publish Episode Live'
-                    : 'Add Episode (Pending Verification)'}
+                    : 'Save Episode Draft'}
               </button>
             </form>
 
@@ -5796,11 +5853,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiFetch(`/api/admin/episodes/${ep.id}`, {
+                              const resp = await apiFetch(`/api/admin/episodes/${ep.id}`, {
                                 method: 'PUT',
                                 token: effectiveToken,
                                 body: JSON.stringify({ isPublished: !ep.isPublished }),
                               });
+                              const parsed = await safeParseJson<{ item?: Episode }>(resp);
+                              if (parsed.ok && parsed.data?.item) {
+                                publishEpisodeToFirestore(parsed.data.item).catch(() => {});
+                              }
                               await loadAdminCatalog();
                               onCatalogUpdated();
                             }}
@@ -5898,10 +5959,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <button
                               type="button"
                               onClick={async () => {
-                                await apiFetch(`/api/admin/episodes/${ep.id}`, {
+                                const resp = await apiFetch(`/api/admin/episodes/${ep.id}`, {
                                   method: 'DELETE',
                                   token: effectiveToken,
                                 });
+                                if (resp.ok) {
+                                  deleteEpisodeFromFirestore(ep.id).catch(() => {});
+                                }
                                 setConfirmDeleteKey(null);
                                 showNotice(`Deleted episode "${ep.title}".`);
                                 await loadAdminCatalog();
@@ -6305,12 +6369,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   }),
                 });
                 if (resp.ok) {
+                  const j = await safeParseJson<{ item?: UpcomingPromo }>(resp);
+                  if (j.ok && j.data?.item) {
+                    publishPromoToFirestore(j.data.item).catch(() => {});
+                  }
                   showNotice(
                     editingPromoId
-                      ? 'Promo updated.'
+                      ? 'Promo updated and published live!'
                       : promoPublishNow
                         ? 'Upcoming promo published live to all users!'
-                        : 'Upcoming promo added to Pending Verification.'
+                        : 'Upcoming promo saved as draft.'
                   );
                   setEditingPromoId(null);
                   setPromoCategory('upcoming_episode');
@@ -6448,10 +6516,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 className="dm-pill-cta min-h-[40px] px-5 rounded-full font-semibold text-xs cursor-pointer"
               >
                 {editingPromoId
-                  ? 'Save Promo Changes'
+                  ? 'Save & Publish Promo'
                   : promoPublishNow
                     ? 'Publish Promo Live'
-                    : 'Add Promo (Pending)'}
+                    : 'Save Promo Draft'}
               </button>
             </form>
 
@@ -6568,10 +6636,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                     <button
                                       type="button"
                                       onClick={async () => {
-                                        await apiFetch(`/api/admin/promos/${p.id}`, {
+                                        const resp = await apiFetch(`/api/admin/promos/${p.id}`, {
                                           method: 'DELETE',
                                           token: effectiveToken,
                                         });
+                                        if (resp.ok) {
+                                          deletePromoFromFirestore(p.id).catch(() => {});
+                                        }
                                         setConfirmDeleteKey(null);
                                         await loadAdminCatalog();
                                         onCatalogUpdated();
@@ -6643,10 +6714,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   }),
                 });
                 if (resp.ok) {
+                  const j = await safeParseJson<{ item?: LiveChannel }>(resp);
+                  if (j.ok && j.data?.item) {
+                    publishChannelToFirestore(j.data.item).catch(() => {});
+                  }
                   showNotice(
                     editingChannelId
-                      ? 'Live channel updated.'
-                      : 'Live channel submitted to Pending Verification.'
+                      ? 'Live channel updated and published live!'
+                      : 'Live channel published live to all users!'
                   );
                   setEditingChannelId(null);
                   setChName('');
@@ -6812,11 +6887,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/admin/channels/${ch.id}`, {
+                            const resp = await apiFetch(`/api/admin/channels/${ch.id}`, {
                               method: 'PUT',
                               token: effectiveToken,
                               body: JSON.stringify({ isPublished: !ch.isPublished }),
                             });
+                            const parsed = await safeParseJson<{ item?: LiveChannel }>(resp);
+                            if (parsed.ok && parsed.data?.item) {
+                              publishChannelToFirestore(parsed.data.item).catch(() => {});
+                            }
                             await loadAdminCatalog();
                             onCatalogUpdated();
                           }}
@@ -6852,10 +6931,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiFetch(`/api/admin/channels/${ch.id}`, {
+                              const resp = await apiFetch(`/api/admin/channels/${ch.id}`, {
                                 method: 'DELETE',
                                 token: effectiveToken,
                               });
+                              if (resp.ok) {
+                                deleteChannelFromFirestore(ch.id).catch(() => {});
+                              }
                               setConfirmDeleteKey(null);
                               await loadAdminCatalog();
                               onCatalogUpdated();
@@ -9479,303 +9561,276 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         )}
 
-        {/* 5. VERIFICATION & APPROVAL QUEUE */}
-        {data && screen === 'admin_verification' && (
-          <div className="space-y-6 animate-dm-fade-up">
-            <div>
-              <h1 className="font-display text-2xl font-bold text-white">
-                Anti-Fake Verification & Approval Queue
-              </h1>
-            </div>
+        {/* 5. ANALYTICS (Merged Server + Firestore Users Directory & Audit Log) */}
+        {data && (screen === 'admin_analytics' || screen === 'admin_verification') && (() => {
+          const userMap = new Map<string, AdminUserSummary>();
+          for (const u of data.analytics.usersList || []) {
+            userMap.set(u.uid, u);
+          }
+          for (const fu of firestoreUsersCache) {
+            const existing = userMap.get(fu.uid);
+            if (!existing) {
+              userMap.set(fu.uid, fu);
+            } else {
+              userMap.set(fu.uid, {
+                ...fu,
+                ...existing,
+                email: existing.email || fu.email,
+                displayName:
+                  existing.displayName && !existing.displayName.includes('@')
+                    ? existing.displayName
+                    : fu.displayName,
+                emailVerified: existing.emailVerified || fu.emailVerified,
+              });
+            }
+          }
+          const allMergedUsers = Array.from(userMap.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+          const totalUsersCount = Math.max(data.analytics.registeredUsersCount, allMergedUsers.length);
+          const totalVerifiedCount = Math.max(
+            data.analytics.verifiedUsersCount,
+            allMergedUsers.filter((u) => u.emailVerified).length
+          );
+          const q = analyticsUserSearch.trim().toLowerCase();
+          const filteredUsers = q
+            ? allMergedUsers.filter(
+                (u) =>
+                  (u.displayName || '').toLowerCase().includes(q) ||
+                  (u.email || '').toLowerCase().includes(q) ||
+                  (u.uid || '').toLowerCase().includes(q)
+              )
+            : allMergedUsers;
+          const pageSize = 20;
+          const totalPages = Math.max(1, Math.ceil(filteredUsers.length / pageSize));
+          const safePage = Math.min(Math.max(1, analyticsUserPage), totalPages);
+          const pageUsers = filteredUsers.slice((safePage - 1) * pageSize, safePage * pageSize);
 
-            {pendingCounts.total === 0 ? (
-              <div className="dm-card rounded-2xl p-8 text-center text-sm text-slate-400">
-                No items currently awaiting verification. All new submissions enter here before becoming publicly visible.
+          return (
+            <div className="space-y-6 animate-dm-fade-up">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h1 className="font-display text-2xl font-bold text-white">
+                  Platform Analytics & Users Directory
+                </h1>
+                <button
+                  type="button"
+                  disabled={loadingCatalog || loadingFsUsers}
+                  onClick={() => {
+                    loadAdminCatalog();
+                    loadFirestoreUsersForAnalytics();
+                  }}
+                  className="dm-row-btn min-h-[38px] px-4 rounded-full text-xs font-semibold text-[#19BDF2] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingCatalog || loadingFsUsers ? 'animate-spin' : ''}`} />
+                  <span>Refresh Data</span>
+                </button>
               </div>
-            ) : (
-              <div className="space-y-3">
-                {data.content
-                  .filter((c) => c.verificationStatus === 'pending_verification')
-                  .map((c) => (
-                    <PendingRow
-                      key={c.id}
-                      badge={c.type.toUpperCase()}
-                      title={c.title}
-                      source={c.sourceReference}
-                      onPreview={() =>
-                        openLivePreview({
-                          title: c.title,
-                          badge: `PENDING ${c.type.toUpperCase()}`,
-                          description: c.description,
-                          sourceReference: c.sourceReference,
-                          playerTarget: {
-                            contentId: c.id,
-                            title: c.title,
-                            subtitle: c.channelOrStudio,
-                            source: c.source ||
-                              c.teaserSource || {
-                                kind: 'none',
-                                url: '',
-                                availableQualities: [],
-                                subtitles: [],
-                                audioTracks: [],
-                              },
-                          },
-                        })
-                      }
-                      onApprove={() => handleVerifyDecision('content', c.id, 'approved')}
-                      onReject={(reason) => handleVerifyDecision('content', c.id, 'rejected', reason)}
-                    />
-                  ))}
-                {data.episodes
-                  .filter((e) => e.verificationStatus === 'pending_verification')
-                  .map((ep) => (
-                    <PendingRow
-                      key={ep.id}
-                      badge={`EPISODE S${ep.seasonNumber}E${ep.episodeNumber}`}
-                      title={ep.title}
-                      source={ep.sourceReference}
-                      onPreview={() =>
-                        openLivePreview({
-                          title: ep.title,
-                          badge: `PENDING EPISODE S${ep.seasonNumber}E${ep.episodeNumber}`,
-                          sourceReference: ep.sourceReference,
-                          playerTarget: {
-                            contentId: ep.contentId,
-                            episodeId: ep.id,
-                            title: ep.title,
-                            source: ep.source,
-                          },
-                        })
-                      }
-                      onApprove={() => handleVerifyDecision('episode', ep.id, 'approved')}
-                      onReject={(reason) => handleVerifyDecision('episode', ep.id, 'rejected', reason)}
-                    />
-                  ))}
-                {data.promos
-                  .filter((p) => p.verificationStatus === 'pending_verification')
-                  .map((p) => (
-                    <PendingRow
-                      key={p.id}
-                      badge="PROMO"
-                      title={`${p.dramaTitle} — ${p.title}`}
-                      source={p.sourceReference}
-                      onPreview={() =>
-                        openLivePreview({
-                          title: `${p.dramaTitle} — ${p.title}`,
-                          badge: 'PENDING PROMO',
-                          sourceReference: p.sourceReference,
-                          playerTarget: {
-                            contentId: p.contentId,
-                            title: p.title,
-                            subtitle: p.dramaTitle,
-                            source: p.teaserSource || {
-                              kind: 'none',
-                              url: '',
-                              availableQualities: [],
-                              subtitles: [],
-                              audioTracks: [],
-                            },
-                          },
-                        })
-                      }
-                      onApprove={() => handleVerifyDecision('promo', p.id, 'approved')}
-                      onReject={(reason) => handleVerifyDecision('promo', p.id, 'rejected', reason)}
-                    />
-                  ))}
-                {data.channels
-                  .filter((ch) => ch.verificationStatus === 'pending_verification')
-                  .map((ch) => (
-                    <PendingRow
-                      key={ch.id}
-                      badge="LIVE CHANNEL"
-                      title={ch.name}
-                      source={ch.sourceReference}
-                      onPreview={() =>
-                        openLivePreview({
-                          title: ch.name,
-                          badge: `PENDING LIVE CHANNEL · ${ch.category}`,
-                          sourceReference: ch.sourceReference,
-                          playerTarget: {
-                            contentId: ch.id,
-                            title: ch.name,
-                            isLive: true,
-                            source: ch.streamSource,
-                          },
-                        })
-                      }
-                      onApprove={() => handleVerifyDecision('channel', ch.id, 'approved')}
-                      onReject={(reason) => handleVerifyDecision('channel', ch.id, 'rejected', reason)}
-                    />
-                  ))}
-              </div>
-            )}
 
-            {/* Change Audit Log */}
-            <section className="dm-card rounded-2xl p-5 space-y-3">
-              <h2 className="font-display font-semibold text-base text-white flex items-center gap-2">
-                <Activity className="h-4 w-4 text-[#0EA5E9]" />
-                <span>Verification & Content Change Audit Log</span>
-              </h2>
-              <div className="space-y-2 max-h-80 overflow-y-auto">
-                {data.auditLogs.length === 0 ? (
-                  <p className="text-xs text-slate-400">No audit entries recorded yet.</p>
-                ) : (
-                  data.auditLogs.slice(0, 30).map((log) => (
-                    <div
-                      key={log.id}
-                      className="text-xs border-b border-slate-400/10 pb-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
-                    >
-                      <div>
-                        <span className="text-[#38BDF8] font-medium">{log.action}</span>{' '}
-                        <span className="text-white font-semibold">{log.targetTitle}</span> —{' '}
-                        <span className="text-slate-400">{log.summary}</span>
-                      </div>
-                      <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-                        {new Date(log.timestamp).toLocaleString()}
-                      </span>
-                    </div>
-                  ))
-                )}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div className="dm-card rounded-2xl p-4">
+                  <p className="text-xs text-slate-400">Registered Users</p>
+                  <p className="text-2xl font-display font-bold tabular-nums text-white mt-1">
+                    {totalUsersCount}
+                  </p>
+                </div>
+                <div className="dm-card rounded-2xl p-4">
+                  <p className="text-xs text-slate-400">Verified Accounts</p>
+                  <p className="text-2xl font-display font-bold tabular-nums text-[#38BDF8] mt-1">
+                    {totalVerifiedCount}
+                  </p>
+                </div>
+                <div className="dm-card rounded-2xl p-4">
+                  <p className="text-xs text-slate-400">Guest Sessions</p>
+                  <p className="text-2xl font-display font-bold tabular-nums text-white mt-1">
+                    {data.analytics.guestSessions}
+                  </p>
+                </div>
+                <div className="dm-card rounded-2xl p-4">
+                  <p className="text-xs text-slate-400">Total Plays</p>
+                  <p className="text-2xl font-display font-bold tabular-nums text-white mt-1">
+                    {data.analytics.totalPlays}
+                  </p>
+                </div>
               </div>
-            </section>
-          </div>
-        )}
 
-        {/* 6. ANALYTICS */}
-        {data && screen === 'admin_analytics' && (
-          <div className="space-y-6 animate-dm-fade-up">
-            <div>
-              <h1 className="font-display text-2xl font-bold text-white">
-                Platform Analytics & Users Directory
-              </h1>
-            </div>
-
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-              <div className="dm-card rounded-2xl p-4">
-                <p className="text-xs text-slate-400">Registered Users</p>
-                <p className="text-2xl font-display font-bold tabular-nums text-white mt-1">
-                  {data.analytics.registeredUsersCount}
-                </p>
-              </div>
-              <div className="dm-card rounded-2xl p-4">
-                <p className="text-xs text-slate-400">Verified Accounts</p>
-                <p className="text-2xl font-display font-bold tabular-nums text-[#38BDF8] mt-1">
-                  {data.analytics.verifiedUsersCount}
-                </p>
-              </div>
-              <div className="dm-card rounded-2xl p-4">
-                <p className="text-xs text-slate-400">Guest Sessions</p>
-                <p className="text-2xl font-display font-bold tabular-nums text-white mt-1">
-                  {data.analytics.guestSessions}
-                </p>
-              </div>
-              <div className="dm-card rounded-2xl p-4">
-                <p className="text-xs text-slate-400">Total Plays</p>
-                <p className="text-2xl font-display font-bold tabular-nums text-white mt-1">
-                  {data.analytics.totalPlays}
-                </p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <section className="dm-card rounded-2xl p-5 space-y-3">
-                <h2 className="font-display font-semibold text-base text-white">
-                  Most Watched Content
-                </h2>
-                {data.analytics.topContent.length === 0 ? (
-                  <p className="text-xs text-slate-400">No playback data yet.</p>
-                ) : (
-                  <div className="space-y-2">
-                    {data.analytics.topContent.map((c) => (
-                      <div
-                        key={c.id}
-                        className="flex items-center justify-between text-xs border-b border-slate-400/10 pb-2"
-                      >
-                        <span className="text-slate-200 truncate">{c.title}</span>
-                        <span className="font-mono tabular-nums text-[#38BDF8]">
-                          {c.viewCount} plays
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <section className="dm-card rounded-2xl p-5 space-y-3">
-                <h2 className="font-display font-semibold text-base text-white">
-                  Recent Playback Activity
-                </h2>
-                {data.analytics.recentPlayEvents.length === 0 ? (
-                  <p className="text-xs text-slate-400">No playback events recorded yet.</p>
-                ) : (
-                  <div className="space-y-2 max-h-64 overflow-y-auto">
-                    {data.analytics.recentPlayEvents.slice(0, 15).map((ev, idx) => (
-                      <div
-                        key={`${ev.contentId}_${idx}`}
-                        className="flex items-center justify-between gap-2 text-xs border-b border-slate-400/10 pb-2"
-                      >
-                        <span className="text-slate-200 truncate">
-                          {ev.title} ({ev.isGuest ? 'Guest' : 'Member'})
-                        </span>
-                        <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
-                          {new Date(ev.timestamp).toLocaleTimeString()}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-            </div>
-
-            {/* Registered Users Directory */}
-            <section className="dm-card rounded-2xl p-5 space-y-3">
-              <h2 className="font-display font-semibold text-base text-white flex items-center gap-2">
-                <Users className="h-4 w-4 text-[#0EA5E9]" />
-                <span>
-                  Registered Users ({data.analytics.usersList?.length ?? data.analytics.registeredUsersCount})
-                </span>
-              </h2>
-              {!data.analytics.usersList || data.analytics.usersList.length === 0 ? (
-                <p className="text-xs text-slate-400">No registered accounts persisted yet.</p>
-              ) : (
-                <div className="space-y-2 max-h-72 overflow-y-auto">
-                  {data.analytics.usersList.map((u) => (
-                    <div
-                      key={u.uid}
-                      className="p-3 rounded-xl bg-[#060D1A]/50 border border-slate-400/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-white">{u.displayName}</span>
-                          {u.isOwner && (
-                            <span className="px-1.5 py-0.5 rounded bg-[#0EA5E9]/20 border border-[#0EA5E9]/40 text-[10px] font-semibold text-[#38BDF8]">
-                              Owner
-                            </span>
-                          )}
-                          <span
-                            className={
-                              u.emailVerified
-                                ? 'text-sky-300 text-[11px]'
-                                : 'text-[#C0C7C4] text-[11px]'
-                            }
-                          >
-                            {u.emailVerified ? 'Verified' : 'Unverified'}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                <section className="dm-card rounded-2xl p-5 space-y-3">
+                  <h2 className="font-display font-semibold text-base text-white">
+                    Most Watched Content
+                  </h2>
+                  {data.analytics.topContent.length === 0 ? (
+                    <p className="text-xs text-slate-400">No playback data yet.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {data.analytics.topContent.map((c) => (
+                        <div
+                          key={c.id}
+                          className="flex items-center justify-between text-xs border-b border-slate-400/10 pb-2"
+                        >
+                          <span className="text-slate-200 truncate">{c.title}</span>
+                          <span className="font-mono tabular-nums text-[#38BDF8]">
+                            {c.viewCount} plays
                           </span>
                         </div>
-                        <p className="text-slate-400 truncate">{u.email}</p>
-                      </div>
-                      <span className="text-[11px] text-slate-500 font-mono shrink-0">
-                        {u.authProvider === 'firebase_google' ? 'Google Auth' : 'Email OTP'} ·{' '}
-                        {new Date(u.createdAt).toLocaleDateString()}
-                      </span>
+                      ))}
                     </div>
-                  ))}
+                  )}
+                </section>
+
+                <section className="dm-card rounded-2xl p-5 space-y-3">
+                  <h2 className="font-display font-semibold text-base text-white">
+                    Recent Playback Activity
+                  </h2>
+                  {data.analytics.recentPlayEvents.length === 0 ? (
+                    <p className="text-xs text-slate-400">No playback events recorded yet.</p>
+                  ) : (
+                    <div className="space-y-2 max-h-64 overflow-y-auto">
+                      {data.analytics.recentPlayEvents.slice(0, 15).map((ev, idx) => (
+                        <div
+                          key={`${ev.contentId}_${idx}`}
+                          className="flex items-center justify-between gap-2 text-xs border-b border-slate-400/10 pb-2"
+                        >
+                          <span className="text-slate-200 truncate">
+                            {ev.title} ({ev.isGuest ? 'Guest' : 'Member'})
+                          </span>
+                          <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                            {new Date(ev.timestamp).toLocaleTimeString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+
+              {/* Registered Users Directory (Merged Backend + Firestore) */}
+              <section className="dm-card rounded-2xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <h2 className="font-display font-semibold text-base text-white flex items-center gap-2">
+                    <Users className="h-4 w-4 text-[#0EA5E9]" />
+                    <span>
+                      Registered Users ({filteredUsers.length}
+                      {q ? ` of ${allMergedUsers.length}` : ''})
+                    </span>
+                  </h2>
+                  <div className="relative w-full sm:w-64">
+                    <Search className="h-3.5 w-3.5 text-[#8295AD] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={analyticsUserSearch}
+                      onChange={(e) => {
+                        setAnalyticsUserSearch(e.target.value);
+                        setAnalyticsUserPage(1);
+                      }}
+                      placeholder="Search name, email, or ID..."
+                      className="w-full h-9 pl-9 pr-3 rounded-full bg-[#071426]/80 border border-[#DCEBFA]/15 text-xs text-[#DCEBFA] placeholder-[#8295AD]/70 focus:outline-none focus:border-[#19BDF2]"
+                    />
+                  </div>
                 </div>
-              )}
-            </section>
-          </div>
-        )}
+
+                {loadingFsUsers && allMergedUsers.length === 0 ? (
+                  <div className="flex items-center gap-2 text-xs text-slate-400 py-4">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#19BDF2]" />
+                    <span>Loading user directory...</span>
+                  </div>
+                ) : pageUsers.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-2">
+                    {q ? 'No accounts match your search.' : 'No registered accounts persisted yet.'}
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                    {pageUsers.map((u) => (
+                      <div
+                        key={u.uid}
+                        className="p-3 rounded-xl bg-[#060D1A]/55 border border-slate-400/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-white">{u.displayName || 'Member'}</span>
+                            {u.isOwner && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#0EA5E9]/20 border border-[#0EA5E9]/40 text-[10px] font-semibold text-[#38BDF8]">
+                                Owner
+                              </span>
+                            )}
+                            <span
+                              className={
+                                u.emailVerified
+                                  ? 'text-sky-300 text-[11px]'
+                                  : 'text-[#C0C7C4] text-[11px]'
+                              }
+                            >
+                              {u.emailVerified ? 'Verified' : 'Unverified'}
+                            </span>
+                          </div>
+                          {u.email && <p className="text-slate-400 truncate">{u.email}</p>}
+                        </div>
+                        <span className="text-[11px] text-slate-500 font-mono shrink-0">
+                          {u.authProvider === 'firebase_google' ? 'Google Auth' : 'Email OTP'} ·{' '}
+                          {new Date(u.createdAt).toLocaleDateString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {totalPages > 1 && (
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-400/10 text-xs text-slate-300">
+                    <span>
+                      Page {safePage} of {totalPages}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setAnalyticsUserPage((p) => Math.max(1, p - 1))}
+                        className="px-3 py-1.5 rounded-full border border-slate-400/20 hover:border-[#19BDF2] disabled:opacity-40 cursor-pointer"
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setAnalyticsUserPage((p) => Math.min(totalPages, p + 1))}
+                        className="px-3 py-1.5 rounded-full border border-slate-400/20 hover:border-[#19BDF2] disabled:opacity-40 cursor-pointer"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* Change Audit Log (preserved from Owner Panel) */}
+              <section className="dm-card rounded-2xl p-5 space-y-3">
+                <h2 className="font-display font-semibold text-base text-white flex items-center gap-2">
+                  <Activity className="h-4 w-4 text-[#0EA5E9]" />
+                  <span>Content Change Audit Log</span>
+                </h2>
+                <div className="space-y-2 max-h-80 overflow-y-auto">
+                  {data.auditLogs.length === 0 ? (
+                    <p className="text-xs text-slate-400">No audit entries recorded yet.</p>
+                  ) : (
+                    data.auditLogs.slice(0, 30).map((log) => (
+                      <div
+                        key={log.id}
+                        className="text-xs border-b border-slate-400/10 pb-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                      >
+                        <div>
+                          <span className="text-[#38BDF8] font-medium">{log.action}</span>{' '}
+                          <span className="text-white font-semibold">{log.targetTitle}</span> —{' '}
+                          <span className="text-slate-400">{log.summary}</span>
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                          {new Date(log.timestamp).toLocaleString()}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
+          );
+        })()}
       </main>
 
       {/* Cloudflare Asset Library Picker Modal */}

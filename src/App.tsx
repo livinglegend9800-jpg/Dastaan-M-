@@ -33,15 +33,19 @@ import {
   SearchScreen,
   WatchHistoryScreen,
 } from './components/SearchAndLists';
+import { UsernameSetupModal } from './components/UsernameSetupModal';
 import { type PlayerTarget, VideoPlayerScreen } from './components/VideoPlayerModal';
 import {
   auth as firebaseAuth,
   fetchFirebaseHistory,
+  fetchFirebaseUserProfile,
   fetchFirebaseWatchlist,
+  fetchPublishedCatalogOverlayFromFirestore,
   isFirebaseConfigured,
   removeFirebaseHistoryItem,
   removeFirebaseWatchlistItem,
   signOutFirebase,
+  subscribeToCatalogChangesFromFirestore,
   syncFirebaseUserProfile,
   syncOwnerAdminRecord,
   testFirestoreConnection,
@@ -174,6 +178,18 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  const [showUsernameModal, setShowUsernameModal] = useState<'none' | 'required' | 'edit'>('none');
+
+  const needsGoogleCustomUsername = (u: {
+    authProvider?: string;
+    displayName?: string;
+    customUsernameSet?: boolean;
+  }) => {
+    if (u.authProvider !== 'firebase_google') return false;
+    if (u.customUsernameSet === true) return false;
+    const dn = (u.displayName || '').trim();
+    return !dn || dn.includes('@') || dn.length > 10 || dn === 'Member';
+  };
 
   const t = TRANSLATIONS[user.preferences.language] || TRANSLATIONS.en;
 
@@ -263,9 +279,40 @@ export default function App() {
     },
   });
 
+  const mergeWithUpdatedAt = <T extends { id: string; updatedAt?: string }>(
+    base: T[],
+    overlay: T[],
+    deletedIds: string[]
+  ): T[] => {
+    const deletedSet = new Set(deletedIds || []);
+    const map = new Map<string, T>();
+    for (const item of base) {
+      if (item?.id && !deletedSet.has(item.id)) {
+        map.set(item.id, item);
+      }
+    }
+    for (const ov of overlay) {
+      if (!ov?.id || deletedSet.has(ov.id)) continue;
+      const existing = map.get(ov.id);
+      if (!existing) {
+        map.set(ov.id, ov);
+      } else {
+        const baseTs = existing.updatedAt ? Date.parse(existing.updatedAt) : 0;
+        const ovTs = ov.updatedAt ? Date.parse(ov.updatedAt) : 0;
+        if (!Number.isFinite(baseTs) || (Number.isFinite(ovTs) && ovTs >= baseTs)) {
+          map.set(ov.id, { ...existing, ...ov });
+        }
+      }
+    }
+    return Array.from(map.values());
+  };
+
   const loadCatalog = useCallback(async () => {
     try {
-      const resp = await apiFetch('/api/catalog', { cache: 'no-store' });
+      const [resp, overlay] = await Promise.all([
+        apiFetch('/api/catalog', { cache: 'no-store' }),
+        isFirebaseConfigured ? fetchPublishedCatalogOverlayFromFirestore().catch(() => null) : Promise.resolve(null),
+      ]);
       if (resp.ok) {
         const parsed = await safeParseJson<{
           catalogVersion?: number;
@@ -284,27 +331,61 @@ export default function App() {
               data.catalogVersion
             );
           }
-          setContent(dedupeById<MediaContent>(data.content));
+          if (overlay && typeof overlay.version === 'number') {
+            lastCatalogVersionRef.current = Math.max(
+              lastCatalogVersionRef.current,
+              overlay.version
+            );
+          }
+          const baseContent = dedupeById<MediaContent>(data.content);
+          const baseEpisodes = dedupeById<Episode>(data.episodes);
+          const basePromos = dedupeById<UpcomingPromo>(data.promos);
+          const baseChannels = dedupeById<LiveChannel>(data.channels);
+
+          const mergedContent = overlay
+            ? mergeWithUpdatedAt(baseContent, overlay.content || [], overlay.deleted?.content || [])
+            : baseContent;
+          const mergedEpisodes = overlay
+            ? mergeWithUpdatedAt(baseEpisodes, overlay.episodes || [], overlay.deleted?.episodes || [])
+            : baseEpisodes;
+          const mergedPromos = overlay
+            ? mergeWithUpdatedAt(basePromos, overlay.promos || [], overlay.deleted?.promos || [])
+            : basePromos;
+          const mergedChannels = overlay
+            ? mergeWithUpdatedAt(baseChannels, overlay.channels || [], overlay.deleted?.channels || [])
+            : baseChannels;
+
+          const rawBanners =
+            overlay?.bannerDramaIds && overlay.bannerDramaIds.length > 0
+              ? overlay.bannerDramaIds
+              : data.bannerDramaIds;
+
+          setContent(dedupeById<MediaContent>(mergedContent));
           setBannerDramaIds(
-            Array.isArray(data.bannerDramaIds)
+            Array.isArray(rawBanners)
               ? Array.from(
-                  new Set(data.bannerDramaIds.filter((id: unknown): id is string => typeof id === 'string'))
+                  new Set(rawBanners.filter((id: unknown): id is string => typeof id === 'string'))
                 )
               : []
           );
-          setEpisodes(dedupeById<Episode>(data.episodes));
-          setPromos(dedupeById<UpcomingPromo>(data.promos));
-          setChannels(dedupeById<LiveChannel>(data.channels));
+          setEpisodes(dedupeById<Episode>(mergedEpisodes));
+          setPromos(dedupeById<UpcomingPromo>(mergedPromos));
+          setChannels(dedupeById<LiveChannel>(mergedChannels));
           setNotifications(dedupeById<NotificationItem>(data.notifications));
-          try {
-            const compactCache = {
-              ...data,
-              episodes: Array.isArray(data.episodes) ? data.episodes.slice(0, 150) : [],
-            };
-            localStorage.setItem(CACHED_CATALOG_KEY, JSON.stringify(compactCache));
-          } catch {
-            // ignore
-          }
+          setTimeout(() => {
+            try {
+              const compactCache = {
+                ...data,
+                content: mergedContent,
+                episodes: mergedEpisodes.slice(0, 150),
+                promos: mergedPromos,
+                channels: mergedChannels,
+              };
+              localStorage.setItem(CACHED_CATALOG_KEY, JSON.stringify(compactCache));
+            } catch {
+              // ignore storage quota errors
+            }
+          }, 0);
           return;
         }
       }
@@ -464,6 +545,14 @@ export default function App() {
       }
     }, 45000);
 
+    const unsubFirestore = isFirebaseConfigured
+      ? subscribeToCatalogChangesFromFirestore((version) => {
+          if (version > 0 && version !== lastCatalogVersionRef.current) {
+            scheduleCatalogRefresh(180);
+          }
+        })
+      : () => {};
+
     window.addEventListener('focus', onVisibilityOrFocus);
     window.addEventListener('online', onNetworkOnline);
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
@@ -474,6 +563,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       clearInterval(fallbackTimer);
       if (es) es.close();
+      unsubFirestore();
       window.removeEventListener('focus', onVisibilityOrFocus);
       window.removeEventListener('online', onNetworkOnline);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
@@ -593,12 +683,13 @@ export default function App() {
       if (fbUser && fbUser.emailVerified) {
         try {
           const idToken = await fbUser.getIdToken();
-          const [exchanged, fbWatch, fbHist] = await Promise.all([
+          const [exchanged, fbWatch, fbHist, fbProfile] = await Promise.all([
             exchangeGoogleSessionToken(idToken)
               .then((r) => (r.ok && r.data ? r.data : null))
               .catch(() => null),
             fetchFirebaseWatchlist(fbUser.uid).catch(() => []),
             fetchFirebaseHistory(fbUser.uid).catch(() => []),
+            fetchFirebaseUserProfile(fbUser.uid).catch(() => null),
           ]);
           setAuthToken(exchanged?.token || idToken);
 
@@ -612,15 +703,34 @@ export default function App() {
               }
             : null;
 
+          const safeFbName =
+            fbProfile?.displayName && !fbProfile.displayName.includes('@')
+              ? fbProfile.displayName
+              : '';
+          const preferredCustomFlag = Boolean(
+            fbProfile?.customUsernameSet || backendUser?.customUsernameSet
+          );
+
           setUser((prev) => {
             const prefs = backendUser?.preferences || prev.preferences || DEFAULT_PREFS;
+            const candidateName =
+              (preferredCustomFlag && (safeFbName || backendUser?.displayName)) ||
+              (backendUser?.displayName && !backendUser.displayName.includes('@')
+                ? backendUser.displayName
+                : safeFbName || 'Member');
             const resolved: UserSession = backendUser
-              ? { ...backendUser, preferences: prefs }
+              ? {
+                  ...backendUser,
+                  displayName: candidateName,
+                  customUsernameSet: preferredCustomFlag,
+                  preferences: prefs,
+                }
               : {
                   mode: 'registered',
                   uid: fbUser.uid,
                   email: fbUser.email || undefined,
-                  displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Member',
+                  displayName: candidateName,
+                  customUsernameSet: preferredCustomFlag,
                   emailVerified: true,
                   authProvider: 'firebase_google',
                   preferences: prefs,
@@ -631,11 +741,18 @@ export default function App() {
                 resolved.displayName,
                 fbUser.email,
                 true,
-                prefs
+                prefs,
+                preferredCustomFlag
               ).catch(() => {});
               if (resolved.isOwner) {
                 syncOwnerAdminRecord(fbUser.uid, fbUser.email).catch(() => {});
               }
+            }
+            if (
+              !isAdminRouteActive() &&
+              (exchanged?.needsUsernameSetup || needsGoogleCustomUsername(resolved))
+            ) {
+              setShowUsernameModal((curr) => (curr === 'none' ? 'required' : curr));
             }
             return resolved;
           });
@@ -1068,7 +1185,6 @@ export default function App() {
     { id: 'movies', label: t.nav.movies, icon: <Film className="h-[19px] w-[19px]" /> },
     { id: 'live_channels', label: t.nav.liveChannels, icon: <Radio className="h-[19px] w-[19px]" /> },
     { id: 'search', label: t.nav.search, icon: <Search className="h-[19px] w-[19px]" /> },
-    { id: 'my_list', label: t.nav.myList, icon: <Bookmark className="h-[19px] w-[19px]" /> },
     { id: 'profile', label: 'Profile', icon: <User className="h-[19px] w-[19px]" /> },
   ];
 
@@ -1078,7 +1194,7 @@ export default function App() {
     <ErrorBoundary>
       <div className="min-h-screen text-[#DCEBFA] flex flex-col">
         {/* Top Bar: Translucent Liquid Glass Header + Floating Glass Nav Dock */}
-        <header className="sticky top-0 z-30 dm-glass-bar border-b">
+        <header className="sticky top-0 z-30 dm-glass-bar">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-6">
             <button
               type="button"
@@ -1148,10 +1264,12 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => navigate('my_list')}
-                className="hidden sm:inline-flex min-h-[44px] px-3.5 rounded-full border border-[#DCEBFA]/15 bg-[#101F38]/85 hover:border-[#19BDF2]/75 text-xs font-medium text-[#DCEBFA] items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                aria-label={t.nav.myList}
+                title={t.nav.myList}
+                className="inline-flex min-h-[44px] min-w-[44px] sm:px-3.5 rounded-full border border-[#DCEBFA]/15 bg-[#101F38]/85 hover:border-[#19BDF2]/75 text-xs font-medium text-[#DCEBFA] items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
               >
                 <Bookmark className="h-3.5 w-3.5 text-[#19BDF2]" />
-                <span>{t.nav.myList}</span>
+                <span className="hidden sm:inline">{t.nav.myList}</span>
               </button>
 
               <button
@@ -1438,13 +1556,23 @@ export default function App() {
               pendingVerificationEmail={pendingVerificationEmail}
               onSetPendingVerificationEmail={setPendingVerificationEmail}
               onNavigate={navigate}
-              onAuthenticated={({ user: authedUser, token, watchlist: wl, history: hist }) => {
+              onAuthenticated={({
+                user: authedUser,
+                token,
+                watchlist: wl,
+                history: hist,
+                needsUsernameSetup,
+              }) => {
                 setUser(authedUser);
                 setAuthToken(token || null);
                 if (wl) setWatchlist(wl);
                 if (hist) setHistory(hist);
                 navigate('home');
-                showToast(`Welcome, ${authedUser.displayName}`);
+                if (needsUsernameSetup || needsGoogleCustomUsername(authedUser)) {
+                  setShowUsernameModal('required');
+                } else {
+                  showToast(`Welcome, ${authedUser.displayName}`);
+                }
               }}
               onContinueAsGuest={() => {
                 setUser(createGuestSession());
@@ -1461,6 +1589,11 @@ export default function App() {
               integrations={integrations}
               refreshingCatalog={refreshingCatalog}
               onUpdatePreferences={handleUpdatePreferences}
+              onEditUsername={
+                user.mode === 'registered' && user.authProvider === 'firebase_google'
+                  ? () => setShowUsernameModal('edit')
+                  : undefined
+              }
               onNavigate={navigate}
               onLogout={async () => {
                 await apiFetch('/api/auth/logout', { method: 'POST', token: authToken }).catch(
@@ -1468,6 +1601,7 @@ export default function App() {
                 );
                 await signOutFirebase().catch(() => {});
                 setAuthToken(null);
+                setShowUsernameModal('none');
                 setUser(createGuestSession());
                 navigate('home');
                 showToast('Signed out');
@@ -1479,6 +1613,7 @@ export default function App() {
                 });
                 if (resp.ok) {
                   setAuthToken(null);
+                  setShowUsernameModal('none');
                   setUser(createGuestSession());
                   setWatchlist([]);
                   setHistory([]);
@@ -1537,7 +1672,7 @@ export default function App() {
           aria-label="Mobile Navigation"
           className="lg:hidden fixed bottom-2.5 inset-x-2.5 z-30 pb-safe pointer-events-none"
         >
-          <div className="pointer-events-auto relative grid grid-cols-7 items-center h-[60px] px-1 rounded-[26px] dm-glass-dock shadow-[0_12px_36px_rgba(3,10,24,0.88)]">
+          <div className="pointer-events-auto relative grid grid-cols-6 items-center h-[60px] px-1 rounded-[26px] dm-glass-dock shadow-[0_12px_36px_rgba(3,10,24,0.88)]">
             {activeMobileTabIdx >= 0 && (
               <div
                 aria-hidden="true"
@@ -1552,9 +1687,7 @@ export default function App() {
                     }%)`,
                   }}
                 >
-                  <div className="mx-0.5 h-full rounded-[20px] dm-fluid-capsule flex items-start justify-center pt-0.5">
-                    <span className="w-6 h-0.5 rounded-full bg-[#19BDF2] shadow-[0_0_8px_rgba(25,189,242,0.95)]" />
-                  </div>
+                  <div className="mx-0.5 h-full rounded-[20px] dm-fluid-capsule" />
                 </div>
               </div>
             )}
@@ -1591,6 +1724,25 @@ export default function App() {
           <div className="fixed bottom-20 lg:bottom-6 right-4 z-50 rounded-full bg-[#0A1930]/95 backdrop-blur-xl border border-[#19BDF2]/60 px-4 py-2 text-xs font-semibold text-[#DCEBFA] shadow-[0_0_28px_rgba(25,189,242,0.32)]">
             {toastMsg}
           </div>
+        )}
+
+        {/* Custom Username Modal for Google Sign-In */}
+        {showUsernameModal !== 'none' && user.mode === 'registered' && user.uid && (
+          <UsernameSetupModal
+            user={user}
+            authToken={authToken}
+            allowClose={showUsernameModal === 'edit'}
+            onClose={() => setShowUsernameModal('none')}
+            onSaved={(newName) => {
+              setUser((prev) => ({
+                ...prev,
+                displayName: newName,
+                customUsernameSet: true,
+              }));
+              setShowUsernameModal('none');
+              showToast(`Welcome, ${newName}`);
+            }}
+          />
         )}
       </div>
     </ErrorBoundary>

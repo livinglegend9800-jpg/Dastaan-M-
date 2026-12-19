@@ -23,6 +23,7 @@ export interface StoredUser {
   passwordHash: string;
   emailVerified: boolean;
   authProvider?: 'custom' | 'firebase_google';
+  customUsernameSet?: boolean;
   preferences: UserPreferences;
   watchlist: WatchlistItem[];
   history: WatchHistoryItem[];

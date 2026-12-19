@@ -826,10 +826,11 @@ function ensureStoredUserForAuth(store: AppStoreData, authUser: AuthedUserInfo):
     user = {
       uid: authUser.uid,
       email: cleanEmail,
-      displayName: cleanEmail ? cleanEmail.split('@')[0] : 'Member',
+      displayName: authUser.authProvider === 'firebase_google' ? 'Member' : (cleanEmail ? cleanEmail.split('@')[0] : 'Member'),
       passwordHash: '',
       emailVerified: authUser.emailVerified,
       authProvider: authUser.authProvider,
+      customUsernameSet: authUser.authProvider === 'firebase_google' ? false : true,
       preferences: defaultUserPreferences(),
       watchlist: [],
       history: [],
@@ -1468,6 +1469,14 @@ async function startServer() {
       channels,
       bannerDramaIds,
       notifications,
+    });
+  });
+
+  app.get('/api/catalog/version', (_req, res) => {
+    const store = loadStore();
+    res.json({
+      catalogVersion: liveCatalogVersion,
+      signature: computeCatalogSignature(store),
     });
   });
 
@@ -2209,14 +2218,32 @@ async function startServer() {
     const stored = await withStoreLock(() => {
       const store = loadStore();
       const user = ensureStoredUserForAuth(store, authInfo);
+      let dirty = false;
       if (user.authProvider !== 'firebase_google' || !user.emailVerified) {
         user.authProvider = 'firebase_google';
         user.emailVerified = true;
+        dirty = true;
+      }
+      // Never expose full Gmail address as public displayName
+      if (user.displayName && user.displayName.includes('@')) {
+        user.displayName = 'Member';
+        user.customUsernameSet = false;
+        dirty = true;
+      }
+      if (dirty) {
         user.updatedAt = new Date().toISOString();
         saveStore(store);
       }
       return user;
     });
+
+    const needsUsernameSetup =
+      !stored.customUsernameSet ||
+      !stored.displayName ||
+      stored.displayName.includes('@') ||
+      stored.displayName.trim().length > 10 ||
+      stored.displayName === 'Member' ||
+      stored.displayName === cleanEmail.split('@')[0];
 
     const isOwner = isAuthorizedOwnerEmail(cleanEmail, true);
     const userToken = signSessionToken({
@@ -2241,6 +2268,7 @@ async function startServer() {
       token: userToken,
       ...(adminToken ? { adminToken } : {}),
       isOwner,
+      needsUsernameSetup,
       user: {
         mode: 'registered',
         uid: stored.uid,
@@ -2250,6 +2278,7 @@ async function startServer() {
         isOwner,
         role: isOwner ? 'owner' : 'user',
         authProvider: 'firebase_google',
+        customUsernameSet: !needsUsernameSetup,
         preferences: stored.preferences,
       },
       watchlist: stored.watchlist,
@@ -2282,11 +2311,63 @@ async function startServer() {
         isOwner,
         role: isOwner ? 'owner' : 'user',
         authProvider: authUser.authProvider,
+        customUsernameSet:
+          authUser.authProvider === 'firebase_google'
+            ? Boolean(
+                stored.customUsernameSet &&
+                  stored.displayName &&
+                  !stored.displayName.includes('@') &&
+                  stored.displayName.length <= 10
+              )
+            : true,
         preferences: stored.preferences,
       },
       watchlist: stored.watchlist,
       history: stored.history,
     });
+  });
+
+  app.post('/api/user/username', requireUser, async (req: AuthedRequest, res) => {
+    const raw = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    if (!raw) {
+      return res.status(400).json({ error: 'Please enter a username.' });
+    }
+    if (raw.length > 10) {
+      return res.status(400).json({ error: 'Username must be 10 characters or fewer.' });
+    }
+    if (raw.includes('@')) {
+      return res.status(400).json({ error: 'Please choose a nickname, not an email address.' });
+    }
+    if (!/^[A-Za-z0-9._\- ]+$/.test(raw)) {
+      return res.status(400).json({
+        error: 'Use only letters, numbers, spaces, dots, hyphens, or underscores.',
+      });
+    }
+
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const user = ensureStoredUserForAuth(store, req.userSession!);
+      const normalized = raw.toLowerCase();
+      const duplicate = store.users.find(
+        (u) => u.uid !== user.uid && (u.displayName || '').trim().toLowerCase() === normalized
+      );
+      if (duplicate) {
+        return { error: 'That username is already taken. Try another one.' } as const;
+      }
+      user.displayName = raw;
+      user.customUsernameSet = true;
+      user.updatedAt = new Date().toISOString();
+      saveStore(store);
+      return {
+        displayName: user.displayName,
+        customUsernameSet: true,
+      } as const;
+    });
+
+    if ('error' in result) {
+      return res.status(409).json({ error: result.error });
+    }
+    return res.json({ ok: true, displayName: result.displayName, customUsernameSet: true });
   });
 
   app.put('/api/user/preferences', requireUser, (req: AuthedRequest, res) => {
@@ -2780,17 +2861,19 @@ async function startServer() {
 
     const registeredUsersCount = store.users.length;
     const verifiedUsersCount = store.users.filter((u) => u.emailVerified).length;
-    const usersList = store.users.map((u) => ({
-      uid: u.uid,
-      displayName: u.displayName,
-      email: u.email,
-      emailVerified: u.emailVerified,
-      isOwner: isAuthorizedOwnerEmail(u.email, u.emailVerified),
-      authProvider: u.authProvider || 'custom',
-      watchlistCount: u.watchlist.length,
-      historyCount: u.history.length,
-      createdAt: u.createdAt,
-    }));
+    const usersList = [...store.users]
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+      .map((u) => ({
+        uid: u.uid,
+        displayName: u.displayName,
+        email: u.email,
+        emailVerified: u.emailVerified,
+        isOwner: isAuthorizedOwnerEmail(u.email, u.emailVerified),
+        authProvider: u.authProvider || 'custom',
+        watchlistCount: u.watchlist.length,
+        historyCount: u.history.length,
+        createdAt: u.createdAt,
+      }));
     const topContent = [...annotatedContent]
       .sort((a, b) => b.viewCount - a.viewCount)
       .slice(0, 10);
@@ -2857,7 +2940,8 @@ async function startServer() {
     );
     const allowSchedule = nextStatus === 'on_air';
 
-    const publishImmediately = Boolean(b.publishImmediately);
+    // YouTube-style Upload & Go: auto-publish live by default unless explicitly drafted
+    const publishImmediately = b.publishImmediately !== false;
     const parsedSource = b.source && typeof b.source === 'object' ? (b.source as MediaSourceConfig) : undefined;
     if (
       publishImmediately &&
@@ -3100,10 +3184,10 @@ async function startServer() {
       isTrending: typeof b.isTrending === 'boolean' ? b.isTrending : existing.isTrending,
       isRecommended:
         typeof b.isRecommended === 'boolean' ? b.isRecommended : existing.isRecommended,
+      verificationStatus:
+        b.isPublished === true ? 'approved' : existing.verificationStatus,
       isPublished:
-        existing.verificationStatus === 'approved' && typeof b.isPublished === 'boolean'
-          ? b.isPublished
-          : existing.isPublished,
+        typeof b.isPublished === 'boolean' ? b.isPublished : existing.isPublished,
       updatedAt: new Date().toISOString(),
     };
 
@@ -3378,7 +3462,7 @@ async function startServer() {
       subtitles: [],
       audioTracks: [],
     };
-    const publishImmediately = Boolean(b.publishImmediately);
+    const publishImmediately = b.publishImmediately !== false;
     if (publishImmediately && isPlayableStatus(nextEpStatus) && !hasPlayableVideoSource(epSource)) {
       return res.status(400).json({
         error:
@@ -3473,10 +3557,10 @@ async function startServer() {
       ),
       thumbnailUrl:
         b.thumbnailUrl !== undefined ? sanitizeMediaUrl(b.thumbnailUrl) : existing.thumbnailUrl,
+      verificationStatus:
+        b.isPublished === true ? 'approved' : existing.verificationStatus,
       isPublished:
-        existing.verificationStatus === 'approved' && typeof b.isPublished === 'boolean'
-          ? b.isPublished
-          : existing.isPublished,
+        typeof b.isPublished === 'boolean' ? b.isPublished : existing.isPublished,
       updatedAt: new Date().toISOString(),
     };
     if (
@@ -3551,7 +3635,7 @@ async function startServer() {
     ) {
       return res.status(400).json({ error: 'Promo title and sourceReference are required.' });
     }
-    const publishImmediately = Boolean(b.publishImmediately);
+    const publishImmediately = b.publishImmediately !== false;
     const result = await withStoreLock(() => {
       const store = loadStore();
       const drama =
@@ -4251,6 +4335,7 @@ async function startServer() {
       return res.status(400).json({ error: 'Channel name and sourceReference are required.' });
     }
     const store = loadStore();
+    const publishImmediately = b.publishImmediately !== false;
     const ch: LiveChannel = {
       id: `ch_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
       name: b.name.trim().slice(0, 120),
@@ -4264,8 +4349,8 @@ async function startServer() {
         subtitles: [],
         audioTracks: [],
       },
-      verificationStatus: 'pending_verification',
-      isPublished: false,
+      verificationStatus: publishImmediately ? 'approved' : 'pending_verification',
+      isPublished: publishImmediately,
       sourceReference: b.sourceReference.trim().slice(0, 1000),
       updatedAt: new Date().toISOString(),
     };
@@ -4273,11 +4358,13 @@ async function startServer() {
     addAuditLog(
       store,
       req.adminSession!.email,
-      'create_channel',
+      publishImmediately ? 'create_channel_published' : 'create_channel',
       'channel',
       ch.id,
       ch.name,
-      `Submitted live channel to Pending Verification.`
+      publishImmediately
+        ? `Published live channel immediately.`
+        : `Submitted live channel to Pending Verification.`
     );
     saveStore(store);
     res.status(201).json({ item: ch });
@@ -4303,10 +4390,10 @@ async function startServer() {
         typeof b.sourceReference === 'string' && b.sourceReference.trim()
           ? b.sourceReference.trim().slice(0, 1000)
           : existing.sourceReference,
+      verificationStatus:
+        b.isPublished === true ? 'approved' : existing.verificationStatus,
       isPublished:
-        existing.verificationStatus === 'approved' && typeof b.isPublished === 'boolean'
-          ? b.isPublished
-          : existing.isPublished,
+        typeof b.isPublished === 'boolean' ? b.isPublished : existing.isPublished,
       updatedAt: new Date().toISOString(),
     };
     store.channels[idx] = updated;

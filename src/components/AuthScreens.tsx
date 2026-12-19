@@ -17,6 +17,7 @@ interface AuthScreensProps {
     token?: string;
     watchlist?: WatchlistItem[];
     history?: WatchHistoryItem[];
+    needsUsernameSetup?: boolean;
   }) => void;
   onContinueAsGuest: () => void;
 }
@@ -120,6 +121,7 @@ export const AuthScreens: React.FC<AuthScreensProps> = ({
           token: exchanged.data.token || idToken,
           watchlist: exchanged.data.watchlist,
           history: exchanged.data.history,
+          needsUsernameSetup: Boolean(exchanged.data.needsUsernameSetup),
         });
       } else {
         setError(exchanged.error || 'Google sign-in completed, but session sync failed.');

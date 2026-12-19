@@ -61,15 +61,26 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'language', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'displayName', 'language', 'preferredQuality', 'preferredAudio', 'preferredSubtitle', 'autoPlayNext', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'customUsernameSet', 'language', 'preferredQuality', 'preferredAudio', 'preferredSubtitle', 'autoPlayNext', 'updatedAt']) &&
         data.uid == userId &&
         isValidId(data.uid) &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        (!('customUsernameSet' in data) || data.customUsernameSet is bool) &&
         data.language in ['en', 'ur', 'roman_ur'] &&
         (!('preferredQuality' in data) || data.preferredQuality in ['auto', '360p', '480p', '720p', '1080p', '1440p', '2160p']) &&
         (!('preferredAudio' in data) || (data.preferredAudio is string && data.preferredAudio.size() <= 40)) &&
         (!('preferredSubtitle' in data) || (data.preferredSubtitle is string && data.preferredSubtitle.size() <= 40)) &&
         (!('autoPlayNext' in data) || data.autoPlayNext is bool) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameReservation(data, slug) {
+      return data.keys().hasAll(['slug', 'uid', 'displayName', 'updatedAt']) &&
+        data.keys().hasOnly(['slug', 'uid', 'displayName', 'updatedAt']) &&
+        slug is string && slug.size() >= 1 && slug.size() <= 40 &&
+        data.slug == slug &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 10 &&
         data.updatedAt is timestamp;
     }
 
@@ -116,7 +127,7 @@ service cloud.firestore {
 
     function isValidMediaContent(data, contentId) {
       return data.keys().hasAll(['id', 'type', 'title', 'titleConfirmed', 'releaseStatus', 'releaseDateConfirmed', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'type', 'title', 'titleConfirmed', 'description', 'channelOrStudio', 'posterUrl', 'backdropUrl', 'releaseStatus', 'statusLockedByAdmin', 'releaseDate', 'releaseDateConfirmed', 'broadcastSchedule', 'verificationStatus', 'isPublished', 'sourceReference', 'isDemonstration', 'genres', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'type', 'title', 'titleConfirmed', 'description', 'channelOrStudio', 'posterUrl', 'backdropUrl', 'releaseStatus', 'statusLockedByAdmin', 'releaseDate', 'releaseDateConfirmed', 'broadcastSchedule', 'verificationStatus', 'isPublished', 'sourceReference', 'isDemonstration', 'genres', 'payloadJson', 'updatedAt']) &&
         data.id == contentId &&
         isValidId(data.id) &&
         data.type in ['drama', 'movie', 'ost'] &&
@@ -136,12 +147,13 @@ service cloud.firestore {
         data.sourceReference is string && data.sourceReference.size() >= 1 && data.sourceReference.size() <= 1000 &&
         (!('isDemonstration' in data) || data.isDemonstration is bool) &&
         (!('genres' in data) || isValidBoundedStringArray(data.genres, 15, 40)) &&
+        (!('payloadJson' in data) || (data.payloadJson is string && data.payloadJson.size() <= 60000)) &&
         data.updatedAt is timestamp;
     }
 
     function isValidEpisodeItem(data, contentId, episodeId) {
       return data.keys().hasAll(['id', 'contentId', 'seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'contentId', 'seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'contentId', 'seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'payloadJson', 'updatedAt']) &&
         data.id == episodeId &&
         isValidId(data.id) &&
         data.contentId == contentId &&
@@ -152,12 +164,44 @@ service cloud.firestore {
         data.verificationStatus in ['pending_verification', 'approved', 'rejected'] &&
         data.isPublished is bool &&
         data.sourceReference is string && data.sourceReference.size() >= 1 && data.sourceReference.size() <= 1000 &&
+        (!('payloadJson' in data) || (data.payloadJson is string && data.payloadJson.size() <= 20000)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLiveEpisodeItem(data, episodeId) {
+      return data.keys().hasAll(['id', 'contentId', 'seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'contentId', 'seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'payloadJson', 'updatedAt']) &&
+        data.id == episodeId &&
+        isValidId(data.id) &&
+        isValidId(data.contentId) &&
+        data.seasonNumber is number && data.seasonNumber >= 1 && data.seasonNumber <= 100 &&
+        data.episodeNumber is number && data.episodeNumber >= 1 && data.episodeNumber <= 2000 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.verificationStatus in ['pending_verification', 'approved', 'rejected'] &&
+        data.isPublished is bool &&
+        data.sourceReference is string && data.sourceReference.size() >= 1 && data.sourceReference.size() <= 1000 &&
+        (!('payloadJson' in data) || (data.payloadJson is string && data.payloadJson.size() <= 20000)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPromoItem(data, promoId) {
+      return data.keys().hasAll(['id', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'contentId', 'title', 'dramaTitle', 'verificationStatus', 'isPublished', 'sourceReference', 'payloadJson', 'updatedAt']) &&
+        data.id == promoId &&
+        isValidId(data.id) &&
+        (!('contentId' in data) || (data.contentId is string && data.contentId.size() <= 128)) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        (!('dramaTitle' in data) || (data.dramaTitle is string && data.dramaTitle.size() <= 200)) &&
+        data.verificationStatus in ['pending_verification', 'approved', 'rejected'] &&
+        data.isPublished is bool &&
+        data.sourceReference is string && data.sourceReference.size() >= 1 && data.sourceReference.size() <= 1000 &&
+        (!('payloadJson' in data) || (data.payloadJson is string && data.payloadJson.size() <= 20000)) &&
         data.updatedAt is timestamp;
     }
 
     function isValidLiveChannel(data, channelId) {
       return data.keys().hasAll(['id', 'name', 'isLive', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'logoUrl', 'streamUrl', 'isLive', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'logoUrl', 'streamUrl', 'isLive', 'verificationStatus', 'isPublished', 'sourceReference', 'payloadJson', 'updatedAt']) &&
         data.id == channelId &&
         isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
@@ -167,6 +211,19 @@ service cloud.firestore {
         data.verificationStatus in ['pending_verification', 'approved', 'rejected'] &&
         data.isPublished is bool &&
         data.sourceReference is string && data.sourceReference.size() >= 1 && data.sourceReference.size() <= 1000 &&
+        (!('payloadJson' in data) || (data.payloadJson is string && data.payloadJson.size() <= 20000)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogMeta(data, metaId) {
+      return data.keys().hasAll(['id', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'version', 'reason', 'bannerDramaIds', 'deletedIdsJson', 'updatedAt']) &&
+        data.id == metaId &&
+        isValidId(data.id) &&
+        (!('version' in data) || data.version is int) &&
+        (!('reason' in data) || (data.reason is string && data.reason.size() <= 120)) &&
+        (!('bannerDramaIds' in data) || isValidBoundedStringArray(data.bannerDramaIds, 30, 128)) &&
+        (!('deletedIdsJson' in data) || (data.deletedIdsJson is string && data.deletedIdsJson.size() <= 32768)) &&
         data.updatedAt is timestamp;
     }
 
@@ -232,7 +289,7 @@ service cloud.firestore {
       allow update: if isValidId(userId) && isValidUserProfile(incoming(), userId) &&
         incoming().uid == existing().uid && incoming().updatedAt == request.time && (
           isAdmin() ||
-          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'preferredQuality', 'preferredAudio', 'preferredSubtitle', 'autoPlayNext', 'updatedAt']))
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'customUsernameSet', 'language', 'preferredQuality', 'preferredAudio', 'preferredSubtitle', 'autoPlayNext', 'updatedAt']))
         );
       allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
 
@@ -270,6 +327,17 @@ service cloud.firestore {
       }
     }
 
+    match /usernames/{slug} {
+      allow get: if isSignedIn() && slug.size() >= 1 && slug.size() <= 40;
+      allow create: if isEmailVerified() && isValidUsernameReservation(incoming(), slug) &&
+        incoming().uid == request.auth.uid && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified() && isValidUsernameReservation(incoming(), slug) &&
+        existing().uid == request.auth.uid && incoming().uid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
+    }
+
     match /content/{contentId} {
       allow get: if isValidId(contentId) && (
         isAdmin() ||
@@ -281,7 +349,7 @@ service cloud.firestore {
       allow create: if isValidId(contentId) && isAdmin() && isValidMediaContent(incoming(), contentId) && incoming().updatedAt == request.time;
       allow update: if isValidId(contentId) && isAdmin() && isValidMediaContent(incoming(), contentId) &&
         incoming().id == existing().id && incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['type', 'title', 'titleConfirmed', 'description', 'channelOrStudio', 'posterUrl', 'backdropUrl', 'releaseStatus', 'statusLockedByAdmin', 'releaseDate', 'releaseDateConfirmed', 'broadcastSchedule', 'verificationStatus', 'isPublished', 'sourceReference', 'isDemonstration', 'genres', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['type', 'title', 'titleConfirmed', 'description', 'channelOrStudio', 'posterUrl', 'backdropUrl', 'releaseStatus', 'statusLockedByAdmin', 'releaseDate', 'releaseDateConfirmed', 'broadcastSchedule', 'verificationStatus', 'isPublished', 'sourceReference', 'isDemonstration', 'genres', 'payloadJson', 'updatedAt']);
       allow delete: if isValidId(contentId) && isAdmin();
 
       match /episodes/{episodeId} {
@@ -306,9 +374,40 @@ service cloud.firestore {
           isValidEpisodeItem(incoming(), contentId, episodeId) &&
           incoming().id == existing().id && incoming().contentId == existing().contentId &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'payloadJson', 'updatedAt']);
         allow delete: if isValidId(contentId) && isValidId(episodeId) && isAdmin();
       }
+    }
+
+    match /live_episodes/{episodeId} {
+      allow get: if isValidId(episodeId) && (
+        isAdmin() ||
+        (existing().verificationStatus == 'approved' && existing().isPublished == true)
+      );
+      allow list: if isAdmin() || (
+        resource.data.verificationStatus == 'approved' && resource.data.isPublished == true
+      );
+      allow create: if isValidId(episodeId) && isAdmin() && isValidLiveEpisodeItem(incoming(), episodeId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(episodeId) && isAdmin() && isValidLiveEpisodeItem(incoming(), episodeId) &&
+        incoming().id == existing().id && incoming().contentId == existing().contentId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['seasonNumber', 'episodeNumber', 'title', 'verificationStatus', 'isPublished', 'sourceReference', 'payloadJson', 'updatedAt']);
+      allow delete: if isValidId(episodeId) && isAdmin();
+    }
+
+    match /promos/{promoId} {
+      allow get: if isValidId(promoId) && (
+        isAdmin() ||
+        (existing().verificationStatus == 'approved' && existing().isPublished == true)
+      );
+      allow list: if isAdmin() || (
+        resource.data.verificationStatus == 'approved' && resource.data.isPublished == true
+      );
+      allow create: if isValidId(promoId) && isAdmin() && isValidPromoItem(incoming(), promoId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(promoId) && isAdmin() && isValidPromoItem(incoming(), promoId) &&
+        incoming().id == existing().id && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['contentId', 'title', 'dramaTitle', 'verificationStatus', 'isPublished', 'sourceReference', 'payloadJson', 'updatedAt']);
+      allow delete: if isValidId(promoId) && isAdmin();
     }
 
     match /channels/{channelId} {
@@ -322,8 +421,17 @@ service cloud.firestore {
       allow create: if isValidId(channelId) && isAdmin() && isValidLiveChannel(incoming(), channelId) && incoming().updatedAt == request.time;
       allow update: if isValidId(channelId) && isAdmin() && isValidLiveChannel(incoming(), channelId) &&
         incoming().id == existing().id && incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'logoUrl', 'streamUrl', 'isLive', 'verificationStatus', 'isPublished', 'sourceReference', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'logoUrl', 'streamUrl', 'isLive', 'verificationStatus', 'isPublished', 'sourceReference', 'payloadJson', 'updatedAt']);
       allow delete: if isValidId(channelId) && isAdmin();
+    }
+
+    match /catalog_meta/{metaId} {
+      allow get: if isValidId(metaId);
+      allow create: if isValidId(metaId) && isAdmin() && isValidCatalogMeta(incoming(), metaId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(metaId) && isAdmin() && isValidCatalogMeta(incoming(), metaId) &&
+        incoming().id == existing().id && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['version', 'reason', 'bannerDramaIds', 'deletedIdsJson', 'updatedAt']);
+      allow delete: if isValidId(metaId) && isAdmin();
     }
 
     match /auditLogs/{logId} {

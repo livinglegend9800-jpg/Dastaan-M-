@@ -6,6 +6,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
@@ -13,21 +16,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: '22'
 
-      - name: Setup Java 17
+      - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
-      
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
       - name: Install dependencies
-        run: npm ci --force
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Configure release keystore if CI secrets exist
         env:
@@ -50,9 +61,12 @@ jobs:
           fi
 
       - name: Build production web app and verified Android APK
+        env:
+          SKIP_POSTBUILD_APK: '1'
         run: |
           npm run build
           node scripts/build-apk.mjs --skip-vite
+          ls -lh downloads/dastaan-m-plus-release.apk downloads/apk-manifest.json
 
       - name: Clean temporary CI signing files
         if: always()
@@ -66,3 +80,16 @@ jobs:
             downloads/dastaan-m-plus-release.apk
             downloads/apk-manifest.json
           if-no-files-found: error
+
+      - name: Publish GitHub Release on tag or manual run
+        if: success() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
+          name: Dastaan M+ Android APK
+          draft: false
+          prerelease: false
+          make_latest: 'true'
+          files: |
+            downloads/dastaan-m-plus-release.apk
+            downloads/apk-manifest.json

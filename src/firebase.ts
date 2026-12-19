@@ -14,14 +14,25 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
+  limit,
+  onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   type Firestore,
 } from 'firebase/firestore';
-import type { UserPreferences, WatchHistoryItem, WatchlistItem } from './types';
+import type {
+  Episode,
+  LiveChannel,
+  MediaContent,
+  UpcomingPromo,
+  UserPreferences,
+  WatchHistoryItem,
+  WatchlistItem,
+} from './types';
 
 interface FirebaseAppletConfig {
   apiKey?: string;
@@ -148,21 +159,155 @@ export async function getFreshFirebaseIdToken(forceRefresh = false): Promise<str
   }
 }
 
+export function toUsernameSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_')
+    .replace(/[^a-z0-9_.\-]/g, '')
+    .slice(0, 40);
+}
+
+export function isValidCustomUsername(raw: string): { ok: boolean; error?: string; cleaned: string } {
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    return { ok: false, error: 'Please enter a username.', cleaned };
+  }
+  if (cleaned.length > 10) {
+    return { ok: false, error: 'Username must be 10 characters or fewer.', cleaned };
+  }
+  if (cleaned.includes('@')) {
+    return { ok: false, error: 'Please choose a nickname, not an email address.', cleaned };
+  }
+  if (!/^[A-Za-z0-9._\- ]+$/.test(cleaned)) {
+    return {
+      ok: false,
+      error: 'Use only letters, numbers, spaces, dots, hyphens, or underscores.',
+      cleaned,
+    };
+  }
+  return { ok: true, cleaned };
+}
+
+export async function fetchFirebaseUserProfile(uid: string): Promise<{
+  displayName?: string;
+  customUsernameSet?: boolean;
+} | null> {
+  if (!db) return null;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      displayName: typeof data.displayName === 'string' ? data.displayName : undefined,
+      customUsernameSet: Boolean(data.customUsernameSet),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function reserveAndSyncUsernameInFirestore(
+  uid: string,
+  username: string,
+  previousDisplayName?: string,
+  preferences?: UserPreferences
+): Promise<{ ok: boolean; error?: string }> {
+  if (!db) return { ok: true };
+  const check = isValidCustomUsername(username);
+  if (!check.ok) return { ok: false, error: check.error };
+  const newSlug = toUsernameSlug(check.cleaned);
+  if (!newSlug) return { ok: false, error: 'Invalid username characters.' };
+  const oldSlug = previousDisplayName ? toUsernameSlug(previousDisplayName) : '';
+  const firestore = db;
+
+  try {
+    await runTransaction(firestore, async (tx) => {
+      const targetRef = doc(firestore, 'usernames', newSlug);
+      const targetSnap = await tx.get(targetRef);
+      if (targetSnap.exists() && targetSnap.data()?.uid !== uid) {
+        throw new Error('USERNAME_TAKEN');
+      }
+      if (oldSlug && oldSlug !== newSlug) {
+        const oldRef = doc(firestore, 'usernames', oldSlug);
+        const oldSnap = await tx.get(oldRef);
+        if (oldSnap.exists() && oldSnap.data()?.uid === uid) {
+          tx.delete(oldRef);
+        }
+      }
+      tx.set(targetRef, {
+        slug: newSlug,
+        uid,
+        displayName: check.cleaned,
+        updatedAt: serverTimestamp(),
+      });
+      const userRef = doc(firestore, 'users', uid);
+      const userSnap = await tx.get(userRef);
+      if (userSnap.exists()) {
+        tx.update(userRef, {
+          displayName: check.cleaned,
+          customUsernameSet: true,
+          ...(preferences
+            ? {
+                language: preferences.language,
+                preferredQuality: preferences.preferredQuality,
+                preferredAudio: preferences.preferredAudio,
+                preferredSubtitle: preferences.preferredSubtitle,
+                autoPlayNext: preferences.autoPlayNext,
+              }
+            : {}),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(userRef, {
+          uid,
+          displayName: check.cleaned,
+          customUsernameSet: true,
+          language: preferences?.language || 'en',
+          preferredQuality: preferences?.preferredQuality || 'auto',
+          preferredAudio: preferences?.preferredAudio || 'Urdu',
+          preferredSubtitle: preferences?.preferredSubtitle || 'English',
+          autoPlayNext: preferences?.autoPlayNext ?? true,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
+      return { ok: false, error: 'That username is already taken. Try another one.' };
+    }
+    return { ok: true };
+  }
+}
+
 export async function syncFirebaseUserProfile(
   uid: string,
   displayName: string,
   email: string,
   emailVerified: boolean,
-  preferences: UserPreferences
+  preferences: UserPreferences,
+  customUsernameSet?: boolean
 ) {
   if (!db) return;
   const userPath = `users/${uid}`;
   try {
+    const userRef = doc(db, 'users', uid);
+    const existingSnap = await getDoc(userRef).catch(() => null);
+    const existingData = existingSnap?.exists() ? existingSnap.data() : null;
+    const preserveCustom = Boolean(existingData?.customUsernameSet && customUsernameSet === undefined);
+    const finalName = preserveCustom
+      ? String(existingData?.displayName || displayName).slice(0, 80)
+      : (displayName.slice(0, 80) || 'Member');
+    const finalCustomFlag =
+      customUsernameSet !== undefined ? customUsernameSet : Boolean(existingData?.customUsernameSet);
+
     await setDoc(
-      doc(db, 'users', uid),
+      userRef,
       {
         uid,
-        displayName: displayName.slice(0, 80) || 'Member',
+        displayName: finalName,
+        customUsernameSet: finalCustomFlag,
         language: preferences.language,
         preferredQuality: preferences.preferredQuality,
         preferredAudio: preferences.preferredAudio,
@@ -199,6 +344,63 @@ export async function syncFirebaseUserProfile(
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, privatePath);
+  }
+}
+
+export async function fetchAllUsersForOwnerFromFirestore(): Promise<
+  {
+    uid: string;
+    displayName: string;
+    email: string;
+    emailVerified: boolean;
+    isOwner: boolean;
+    authProvider: 'custom' | 'firebase_google';
+    watchlistCount: number;
+    historyCount: number;
+    createdAt: string;
+  }[]
+> {
+  if (!db || !auth?.currentUser) return [];
+  const firestore = db;
+  try {
+    const snap = await getDocs(query(collection(firestore, 'users'), limit(500)));
+    const rows = await Promise.all(
+      snap.docs.map(async (d) => {
+        const data = d.data();
+        const uid = String(data.uid || d.id);
+        let email = '';
+        let emailVerified = true;
+        let createdAt =
+          data.updatedAt?.toDate?.()?.toISOString?.() || new Date().toISOString();
+        try {
+          const pSnap = await getDoc(doc(firestore, 'users', uid, 'private', 'info'));
+          if (pSnap.exists()) {
+            const p = pSnap.data();
+            email = typeof p.email === 'string' ? p.email : '';
+            emailVerified = Boolean(p.emailVerified);
+            if (p.createdAt?.toDate) {
+              createdAt = p.createdAt.toDate().toISOString();
+            }
+          }
+        } catch {
+          // Non-fatal if private doc doesn't exist
+        }
+        return {
+          uid,
+          displayName: typeof data.displayName === 'string' ? data.displayName : 'Member',
+          email,
+          emailVerified,
+          isOwner: email.trim().toLowerCase() === 'livinglegend9800@gmail.com',
+          authProvider: 'firebase_google' as const,
+          watchlistCount: 0,
+          historyCount: 0,
+          createdAt,
+        };
+      })
+    );
+    return rows;
+  } catch {
+    return [];
   }
 }
 
@@ -321,5 +523,453 @@ export async function removeFirebaseHistoryItem(uid: string, historyId: string) 
     await deleteDoc(doc(db, 'users', uid, 'history', historyId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// --- Live Cross-Environment Content Publishing Overlay (Preview <-> Production) ---
+const VALID_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+function sanitizeDocId(id: string): string | null {
+  return VALID_DOC_ID_RE.test(id) ? id : null;
+}
+
+interface DeletedIdsBucket {
+  content: string[];
+  episodes: string[];
+  promos: string[];
+  channels: string[];
+}
+
+function parseDeletedBucket(raw?: string): DeletedIdsBucket {
+  try {
+    const parsed = raw ? (JSON.parse(raw) as Partial<DeletedIdsBucket>) : {};
+    return {
+      content: Array.isArray(parsed.content) ? parsed.content.slice(-100) : [],
+      episodes: Array.isArray(parsed.episodes) ? parsed.episodes.slice(-100) : [],
+      promos: Array.isArray(parsed.promos) ? parsed.promos.slice(-100) : [],
+      channels: Array.isArray(parsed.channels) ? parsed.channels.slice(-100) : [],
+    };
+  } catch {
+    return { content: [], episodes: [], promos: [], channels: [] };
+  }
+}
+
+export async function bumpFirestoreCatalogLiveMeta(
+  reason: string,
+  options?: {
+    bannerDramaIds?: string[];
+    deleteId?: { bucket: keyof DeletedIdsBucket; id: string };
+    unDeleteId?: { bucket: keyof DeletedIdsBucket; id: string };
+  }
+): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  try {
+    const ref = doc(db, 'catalog_meta', 'live');
+    const snap = await getDoc(ref).catch(() => null);
+    const existing = snap?.exists() ? snap.data() : null;
+    const prevVersion = typeof existing?.version === 'number' ? existing.version : 0;
+    const deleted = parseDeletedBucket(
+      typeof existing?.deletedIdsJson === 'string' ? existing.deletedIdsJson : undefined
+    );
+    if (options?.deleteId) {
+      const list = deleted[options.deleteId.bucket].filter((x) => x !== options.deleteId!.id);
+      list.push(options.deleteId.id);
+      deleted[options.deleteId.bucket] = list.slice(-100);
+    }
+    if (options?.unDeleteId) {
+      deleted[options.unDeleteId.bucket] = deleted[options.unDeleteId.bucket].filter(
+        (x) => x !== options.unDeleteId!.id
+      );
+    }
+    const nextBanners = options?.bannerDramaIds
+      ? options.bannerDramaIds.filter((id) => Boolean(sanitizeDocId(id))).slice(0, 30)
+      : Array.isArray(existing?.bannerDramaIds)
+        ? existing.bannerDramaIds.slice(0, 30)
+        : undefined;
+
+    await setDoc(ref, {
+      id: 'live',
+      version: Math.max(prevVersion + 1, Math.floor(Date.now() / 1000)),
+      reason: reason.slice(0, 120),
+      ...(nextBanners ? { bannerDramaIds: nextBanners } : {}),
+      deletedIdsJson: JSON.stringify(deleted).slice(0, 32768),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function publishContentToFirestore(item: MediaContent): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  const id = sanitizeDocId(item.id);
+  if (!id) return false;
+  try {
+    const serialized = JSON.stringify(item);
+    const payloadJson = serialized.length <= 60000 ? serialized : undefined;
+    const safeGenres = Array.isArray(item.genres)
+      ? item.genres.filter((g): g is string => typeof g === 'string').map((g) => g.slice(0, 40)).slice(0, 15)
+      : [];
+    await setDoc(doc(db, 'content', id), {
+      id,
+      type: item.type,
+      title: (item.title || 'Untitled').slice(0, 200),
+      titleConfirmed: Boolean(item.titleConfirmed),
+      description: (item.description || '').slice(0, 3000),
+      channelOrStudio: (item.channelOrStudio || '').slice(0, 120),
+      posterUrl: (item.posterUrl || '').slice(0, 1000),
+      backdropUrl: (item.backdropUrl || '').slice(0, 1000),
+      releaseStatus: item.releaseStatus,
+      statusLockedByAdmin: Boolean(item.statusLockedByAdmin),
+      ...(item.releaseDate ? { releaseDate: item.releaseDate.slice(0, 40) } : {}),
+      releaseDateConfirmed: Boolean(item.releaseDateConfirmed),
+      ...(item.broadcastSchedule ? { broadcastSchedule: item.broadcastSchedule.slice(0, 120) } : {}),
+      verificationStatus: item.verificationStatus === 'rejected' ? 'rejected' : 'approved',
+      isPublished: Boolean(item.isPublished),
+      sourceReference: (item.sourceReference || 'owner_panel').slice(0, 1000),
+      genres: safeGenres,
+      ...(payloadJson ? { payloadJson } : {}),
+      updatedAt: serverTimestamp(),
+    });
+    await bumpFirestoreCatalogLiveMeta('content_published', {
+      unDeleteId: { bucket: 'content', id },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteContentFromFirestore(contentId: string): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  const id = sanitizeDocId(contentId);
+  if (!id) return false;
+  try {
+    await deleteDoc(doc(db, 'content', id)).catch(() => {});
+    await bumpFirestoreCatalogLiveMeta('content_deleted', {
+      deleteId: { bucket: 'content', id },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function publishEpisodeToFirestore(ep: Episode): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  const id = sanitizeDocId(ep.id);
+  const contentId = sanitizeDocId(ep.contentId);
+  if (!id || !contentId) return false;
+  try {
+    const serialized = JSON.stringify(ep);
+    const payloadJson = serialized.length <= 20000 ? serialized : undefined;
+    await setDoc(doc(db, 'live_episodes', id), {
+      id,
+      contentId,
+      seasonNumber: Math.min(100, Math.max(1, Number(ep.seasonNumber || 1))),
+      episodeNumber: Math.min(2000, Math.max(1, Number(ep.episodeNumber || 1))),
+      title: (ep.title || 'Episode').slice(0, 200),
+      verificationStatus: ep.verificationStatus === 'rejected' ? 'rejected' : 'approved',
+      isPublished: Boolean(ep.isPublished),
+      sourceReference: (ep.sourceReference || 'owner_panel').slice(0, 1000),
+      ...(payloadJson ? { payloadJson } : {}),
+      updatedAt: serverTimestamp(),
+    });
+    await bumpFirestoreCatalogLiveMeta('episode_published', {
+      unDeleteId: { bucket: 'episodes', id },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteEpisodeFromFirestore(episodeId: string): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  const id = sanitizeDocId(episodeId);
+  if (!id) return false;
+  try {
+    await deleteDoc(doc(db, 'live_episodes', id)).catch(() => {});
+    await bumpFirestoreCatalogLiveMeta('episode_deleted', {
+      deleteId: { bucket: 'episodes', id },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function publishPromoToFirestore(promo: UpcomingPromo): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  const id = sanitizeDocId(promo.id);
+  if (!id) return false;
+  try {
+    const serialized = JSON.stringify(promo);
+    const payloadJson = serialized.length <= 20000 ? serialized : undefined;
+    await setDoc(doc(db, 'promos', id), {
+      id,
+      contentId: (promo.contentId || '').slice(0, 128),
+      title: (promo.title || 'Promo').slice(0, 200),
+      dramaTitle: (promo.dramaTitle || promo.title || '').slice(0, 200),
+      verificationStatus: promo.verificationStatus === 'rejected' ? 'rejected' : 'approved',
+      isPublished: Boolean(promo.isPublished),
+      sourceReference: (promo.sourceReference || 'owner_panel').slice(0, 1000),
+      ...(payloadJson ? { payloadJson } : {}),
+      updatedAt: serverTimestamp(),
+    });
+    await bumpFirestoreCatalogLiveMeta('promo_published', {
+      unDeleteId: { bucket: 'promos', id },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deletePromoFromFirestore(promoId: string): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  const id = sanitizeDocId(promoId);
+  if (!id) return false;
+  try {
+    await deleteDoc(doc(db, 'promos', id)).catch(() => {});
+    await bumpFirestoreCatalogLiveMeta('promo_deleted', {
+      deleteId: { bucket: 'promos', id },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function publishChannelToFirestore(channel: LiveChannel): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  const id = sanitizeDocId(channel.id);
+  if (!id) return false;
+  try {
+    const serialized = JSON.stringify(channel);
+    const payloadJson = serialized.length <= 20000 ? serialized : undefined;
+    await setDoc(doc(db, 'channels', id), {
+      id,
+      name: (channel.name || 'Channel').slice(0, 120),
+      logoUrl: (channel.logoUrl || '').slice(0, 1000),
+      streamUrl: (channel.streamSource?.url || '').slice(0, 1000),
+      isLive: Boolean(channel.isLive),
+      verificationStatus: channel.verificationStatus === 'rejected' ? 'rejected' : 'approved',
+      isPublished: Boolean(channel.isPublished),
+      sourceReference: (channel.sourceReference || 'owner_panel').slice(0, 1000),
+      ...(payloadJson ? { payloadJson } : {}),
+      updatedAt: serverTimestamp(),
+    });
+    await bumpFirestoreCatalogLiveMeta('channel_published', {
+      unDeleteId: { bucket: 'channels', id },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteChannelFromFirestore(channelId: string): Promise<boolean> {
+  if (!db || !auth?.currentUser) return false;
+  const id = sanitizeDocId(channelId);
+  if (!id) return false;
+  try {
+    await deleteDoc(doc(db, 'channels', id)).catch(() => {});
+    await bumpFirestoreCatalogLiveMeta('channel_deleted', {
+      deleteId: { bucket: 'channels', id },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface FirestoreCatalogOverlay {
+  content: MediaContent[];
+  episodes: Episode[];
+  promos: UpcomingPromo[];
+  channels: LiveChannel[];
+  bannerDramaIds?: string[];
+  deleted: DeletedIdsBucket;
+  version: number;
+}
+
+export async function fetchPublishedCatalogOverlayFromFirestore(): Promise<FirestoreCatalogOverlay | null> {
+  if (!db) return null;
+  const firestore = db;
+  try {
+    const [metaSnap, contentSnap, epSnap, promoSnap, chSnap] = await Promise.all([
+      getDoc(doc(firestore, 'catalog_meta', 'live')).catch(() => null),
+      getDocs(
+        query(
+          collection(firestore, 'content'),
+          where('isPublished', '==', true),
+          where('verificationStatus', '==', 'approved'),
+          limit(250)
+        )
+      ).catch(() => null),
+      getDocs(
+        query(
+          collection(firestore, 'live_episodes'),
+          where('isPublished', '==', true),
+          where('verificationStatus', '==', 'approved'),
+          limit(300)
+        )
+      ).catch(() => null),
+      getDocs(
+        query(
+          collection(firestore, 'promos'),
+          where('isPublished', '==', true),
+          where('verificationStatus', '==', 'approved'),
+          limit(150)
+        )
+      ).catch(() => null),
+      getDocs(
+        query(
+          collection(firestore, 'channels'),
+          where('isPublished', '==', true),
+          where('verificationStatus', '==', 'approved'),
+          limit(100)
+        )
+      ).catch(() => null),
+    ]);
+
+    const content: MediaContent[] = [];
+    if (contentSnap) {
+      for (const d of contentSnap.docs) {
+        const data = d.data();
+        if (typeof data.payloadJson === 'string') {
+          try {
+            const parsed = JSON.parse(data.payloadJson) as MediaContent;
+            if (parsed?.id) {
+              content.push(parsed);
+              continue;
+            }
+          } catch {
+            // fallback to scalar doc fields
+          }
+        }
+        const ts = data.updatedAt?.toDate?.()?.toISOString?.() || new Date().toISOString();
+        content.push({
+          id: data.id || d.id,
+          type: data.type || 'drama',
+          title: data.title || 'Untitled',
+          titleConfirmed: Boolean(data.titleConfirmed ?? true),
+          description: data.description || '',
+          channelOrStudio: data.channelOrStudio || '',
+          genres: Array.isArray(data.genres) ? data.genres : [],
+          cast: [],
+          posterUrl: data.posterUrl || '',
+          backdropUrl: data.backdropUrl || '',
+          releaseStatus: data.releaseStatus || 'finished',
+          releaseDate: data.releaseDate,
+          releaseDateConfirmed: Boolean(data.releaseDateConfirmed),
+          broadcastSchedule: data.broadcastSchedule,
+          audioLanguages: [],
+          subtitleLanguages: [],
+          verificationStatus: 'approved',
+          isPublished: true,
+          sourceReference: data.sourceReference || 'firestore_live',
+          viewCount: 0,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+      }
+    }
+
+    const episodes: Episode[] = [];
+    if (epSnap) {
+      for (const d of epSnap.docs) {
+        const data = d.data();
+        if (typeof data.payloadJson === 'string') {
+          try {
+            const parsed = JSON.parse(data.payloadJson) as Episode;
+            if (parsed?.id && parsed?.contentId) {
+              episodes.push(parsed);
+              continue;
+            }
+          } catch {
+            // skip malformed payloadJson
+          }
+        }
+      }
+    }
+
+    const promos: UpcomingPromo[] = [];
+    if (promoSnap) {
+      for (const d of promoSnap.docs) {
+        const data = d.data();
+        if (typeof data.payloadJson === 'string') {
+          try {
+            const parsed = JSON.parse(data.payloadJson) as UpcomingPromo;
+            if (parsed?.id) {
+              promos.push(parsed);
+              continue;
+            }
+          } catch {
+            // skip malformed payloadJson
+          }
+        }
+      }
+    }
+
+    const channels: LiveChannel[] = [];
+    if (chSnap) {
+      for (const d of chSnap.docs) {
+        const data = d.data();
+        if (typeof data.payloadJson === 'string') {
+          try {
+            const parsed = JSON.parse(data.payloadJson) as LiveChannel;
+            if (parsed?.id) {
+              channels.push(parsed);
+              continue;
+            }
+          } catch {
+            // skip malformed payloadJson
+          }
+        }
+      }
+    }
+
+    const metaData = metaSnap?.exists() ? metaSnap.data() : null;
+    const bannerDramaIds =
+      metaData && Array.isArray(metaData.bannerDramaIds)
+        ? metaData.bannerDramaIds.filter((id: unknown): id is string => typeof id === 'string')
+        : undefined;
+    const deleted = parseDeletedBucket(
+      metaData && typeof metaData.deletedIdsJson === 'string' ? metaData.deletedIdsJson : undefined
+    );
+    const version = metaData && typeof metaData.version === 'number' ? metaData.version : 0;
+
+    return { content, episodes, promos, channels, bannerDramaIds, deleted, version };
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeToCatalogChangesFromFirestore(
+  onUpdate: (version: number) => void
+): () => void {
+  if (!db) return () => {};
+  try {
+    let first = true;
+    return onSnapshot(
+      doc(db, 'catalog_meta', 'live'),
+      (snap) => {
+        if (!snap.exists()) return;
+        const ver = typeof snap.data()?.version === 'number' ? snap.data()!.version : 0;
+        if (first) {
+          first = false;
+          if (ver > 0) onUpdate(ver);
+          return;
+        }
+        onUpdate(ver);
+      },
+      () => {
+        // Non-blocking: SSE and manual refresh continue working seamlessly
+      }
+    );
+  } catch {
+    return () => {};
   }
 }

@@ -305,21 +305,33 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 loading="eager"
                 decoding="async"
                 referrerPolicy="no-referrer"
-                className="absolute inset-0 h-full w-full object-contain sm:object-cover object-[50%_20%]"
+                className="absolute inset-0 h-full w-full object-cover object-[50%_20%] transition-transform duration-700"
               />
             ) : (
-              <img
-                src={heroBgSrc}
-                alt={activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
-                loading="eager"
-                decoding="async"
-                referrerPolicy="no-referrer"
-                className="absolute inset-0 h-full w-full object-contain object-center sm:object-right sm:pr-6 opacity-95"
-              />
+              <>
+                <img
+                  src={heroBgSrc}
+                  alt=""
+                  aria-hidden="true"
+                  loading="eager"
+                  decoding="async"
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-0 h-full w-full object-cover object-center scale-110 blur-2xl opacity-45 pointer-events-none"
+                />
+                <img
+                  src={heroBgSrc}
+                  alt={activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
+                  loading="eager"
+                  decoding="async"
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-0 h-full w-full object-contain object-center opacity-95"
+                />
+              </>
             );
           })()}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#071426] via-[#071426]/75 to-[#071426]/28" />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#071426] via-[#071426]/65 to-transparent" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#071426] via-[#071426]/70 to-[#071426]/20" />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#071426]/95 via-[#071426]/55 to-transparent" />
+          <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(25,189,242,0.16),transparent_55%)] pointer-events-none" />
 
           <div className="absolute top-4 right-4 z-20 flex items-center gap-2">
             {onRefreshCatalog && (
@@ -475,22 +487,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 </div>
               )}
             </div>
-
-            {activeHero.posterUrl && (
-              <button
-                type="button"
-                onClick={() => onDetails(activeHero)}
-                aria-label={`View ${activeHero.title}`}
-                className="hidden md:block w-40 lg:w-48 aspect-[2/3] rounded-2xl overflow-hidden border border-[#0EA5E9]/40 bg-[#0A1930] shadow-[0_14px_40px_rgba(0,0,0,0.85)] shrink-0 cursor-pointer hover:border-[#38BDF8] transition-colors"
-              >
-                <img
-                  src={activeHero.posterUrl}
-                  alt={activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-contain"
-                />
-              </button>
-            )}
           </div>
         </section>
       ) : content.length > 0 ? (

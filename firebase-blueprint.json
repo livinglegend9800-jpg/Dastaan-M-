@@ -19,6 +19,7 @@
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "customUsernameSet": { "type": "boolean" },
         "language": { "type": "string", "enum": ["en", "ur", "roman_ur"] },
         "preferredQuality": { "type": "string", "enum": ["auto", "360p", "480p", "720p", "1080p", "1440p", "2160p"] },
         "preferredAudio": { "type": "string", "maxLength": 40 },
@@ -27,6 +28,18 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "language", "updatedAt"]
+    },
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Case-insensitive reservation for public Google usernames (max 10 chars, no PII).",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 10 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "uid", "displayName", "updatedAt"]
     },
     "UserPrivateInfo": {
       "title": "UserPrivateInfo",
@@ -75,7 +88,7 @@
     },
     "MediaContent": {
       "title": "MediaContent",
-      "description": "Verified drama or movie metadata controlled by Anti-Fake Verification rules.",
+      "description": "Published drama, movie, or OST metadata synced live to production users.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -96,6 +109,7 @@
         "sourceReference": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "isDemonstration": { "type": "boolean" },
         "genres": { "type": "array" },
+        "payloadJson": { "type": "string", "maxLength": 60000 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "type", "title", "titleConfirmed", "releaseStatus", "releaseDateConfirmed", "verificationStatus", "isPublished", "sourceReference", "updatedAt"]
@@ -113,9 +127,27 @@
         "verificationStatus": { "type": "string", "enum": ["pending_verification", "approved", "rejected"] },
         "isPublished": { "type": "boolean" },
         "sourceReference": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "payloadJson": { "type": "string", "maxLength": 20000 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "contentId", "seasonNumber", "episodeNumber", "title", "verificationStatus", "isPublished", "sourceReference", "updatedAt"]
+    },
+    "PromoItem": {
+      "title": "PromoItem",
+      "description": "Published upcoming drama or episode promo synced live to production users.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "dramaTitle": { "type": "string", "maxLength": 200 },
+        "verificationStatus": { "type": "string", "enum": ["pending_verification", "approved", "rejected"] },
+        "isPublished": { "type": "boolean" },
+        "sourceReference": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "payloadJson": { "type": "string", "maxLength": 20000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "verificationStatus", "isPublished", "sourceReference", "updatedAt"]
     },
     "LiveChannel": {
       "title": "LiveChannel",
@@ -130,9 +162,24 @@
         "verificationStatus": { "type": "string", "enum": ["pending_verification", "approved", "rejected"] },
         "isPublished": { "type": "boolean" },
         "sourceReference": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "payloadJson": { "type": "string", "maxLength": 20000 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "name", "isLive", "verificationStatus", "isPublished", "sourceReference", "updatedAt"]
+    },
+    "CatalogMeta": {
+      "title": "CatalogMeta",
+      "description": "Lightweight live catalog revision marker and banner ordering synced across all clients.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "version": { "type": "integer" },
+        "reason": { "type": "string", "maxLength": 120 },
+        "bannerDramaIds": { "type": "array" },
+        "deletedIdsJson": { "type": "string", "maxLength": 32768 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "updatedAt"]
     },
     "AuditLogEntry": {
       "title": "AuditLogEntry",
@@ -189,6 +236,10 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "User preferences profile isolated from PII."
     },
+    "/usernames/{slug}": {
+      "schema": { "$ref": "#/entities/UsernameReservation" },
+      "description": "Public username uniqueness reservations."
+    },
     "/users/{userId}/private/info": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
       "description": "User private PII and notification preferences."
@@ -203,15 +254,27 @@
     },
     "/content/{contentId}": {
       "schema": { "$ref": "#/entities/MediaContent" },
-      "description": "Dramas and movies catalog."
+      "description": "Dramas, movies, and OST catalog published live across environments."
     },
     "/content/{contentId}/episodes/{episodeId}": {
       "schema": { "$ref": "#/entities/EpisodeItem" },
       "description": "Episodes belonging to a drama."
     },
+    "/live_episodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/EpisodeItem" },
+      "description": "Live published episode overlay for instant cross-environment delivery."
+    },
+    "/promos/{promoId}": {
+      "schema": { "$ref": "#/entities/PromoItem" },
+      "description": "Published upcoming drama and episode promos synced live across environments."
+    },
     "/channels/{channelId}": {
       "schema": { "$ref": "#/entities/LiveChannel" },
-      "description": "Live TV channels."
+      "description": "Live TV channels synced live across environments."
+    },
+    "/catalog_meta/{metaId}": {
+      "schema": { "$ref": "#/entities/CatalogMeta" },
+      "description": "Live catalog revision pointer and banner order synced across clients."
     },
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLogEntry" },

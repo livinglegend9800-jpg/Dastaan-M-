@@ -252,6 +252,7 @@ export async function exchangeGoogleSessionToken(idToken: string) {
     token?: string;
     adminToken?: string;
     isOwner?: boolean;
+    needsUsernameSetup?: boolean;
     user: UserSession;
     watchlist: WatchlistItem[];
     history: WatchHistoryItem[];
@@ -416,4 +417,16 @@ export async function retryFailedAutoSyncTasks(jobId: string, token?: string | n
     `/api/admin/auto-sync/complete/${encodeURIComponent(jobId)}/retry-failed`,
     { method: 'POST', token }
   );
+}
+
+export async function saveCustomUsernameNow(username: string, token?: string | null) {
+  return apiJson<{
+    ok: boolean;
+    displayName: string;
+    customUsernameSet: boolean;
+  }>('/api/user/username', {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ username }),
+  });
 }

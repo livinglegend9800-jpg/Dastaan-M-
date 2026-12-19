@@ -224,6 +224,7 @@ export interface UserSession {
   isOwner?: boolean;
   role?: 'owner' | 'user';
   authProvider?: 'custom' | 'firebase_google';
+  customUsernameSet?: boolean;
   preferences: UserPreferences;
 }
 

@@ -47,6 +47,7 @@ interface ProfileSettingsScreenProps {
   onLogout: () => void;
   onDeleteAccount: () => Promise<void>;
   onRefreshCatalog: () => void;
+  onEditUsername?: () => void;
 }
 
 export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
@@ -60,6 +61,7 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
   onLogout,
   onDeleteAccount,
   onRefreshCatalog,
+  onEditUsername,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
@@ -163,14 +165,26 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
               </button>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={onLogout}
-              className="min-h-[44px] px-6 rounded-full dm-row-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <LogOut className="h-4 w-4 text-[#38BDF8]" />
-              <span>{t.actions.logout}</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              {user.authProvider === 'firebase_google' && onEditUsername && (
+                <button
+                  type="button"
+                  onClick={onEditUsername}
+                  className="min-h-[44px] px-5 rounded-full dm-pill-cta text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <User className="h-3.5 w-3.5" />
+                  <span>{user.customUsernameSet ? 'Change Username' : 'Set Username'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onLogout}
+                className="min-h-[44px] px-6 rounded-full dm-row-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <LogOut className="h-4 w-4 text-[#38BDF8]" />
+                <span>{t.actions.logout}</span>
+              </button>
+            </div>
           )}
         </div>
       </section>

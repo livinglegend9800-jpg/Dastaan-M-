@@ -14,7 +14,7 @@ interface ContentCardProps {
   progressPercent?: number;
 }
 
-export const ContentCard: React.FC<ContentCardProps> = ({
+const ContentCardInner: React.FC<ContentCardProps> = ({
   item,
   t,
   isSaved,
@@ -116,7 +116,7 @@ export const ContentCard: React.FC<ContentCardProps> = ({
 
         {/* Normalized Status Tag Top-Left */}
         <span
-          className={`absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded border backdrop-blur-md text-[10px] font-bold tracking-wider uppercase ${statusMeta.cls}`}
+          className={`absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-bold tracking-wider uppercase ${statusMeta.cls}`}
         >
           <span>{statusMeta.label}</span>
         </span>
@@ -130,10 +130,10 @@ export const ContentCard: React.FC<ContentCardProps> = ({
           }}
           aria-label={isSaved ? t.actions.inMyList : t.actions.saveForLater}
           title={isSaved ? t.actions.inMyList : t.actions.saveForLater}
-          className={`absolute top-2.5 right-2.5 min-h-[34px] min-w-[34px] rounded-full border backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer ${
+          className={`absolute top-2.5 right-2.5 min-h-[34px] min-w-[34px] rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
             isSaved
-              ? 'border-[#19BDF2] bg-[#19BDF2]/25 text-[#19BDF2] shadow-[0_0_14px_rgba(25,189,242,0.35)]'
-              : 'border-[#DCEBFA]/20 bg-[#071426]/70 text-[#8295AD] hover:border-[#19BDF2]/75 hover:text-[#DCEBFA]'
+              ? 'border-[#19BDF2] bg-[#0A1930]/90 text-[#19BDF2] shadow-[0_0_14px_rgba(25,189,242,0.35)]'
+              : 'border-[#DCEBFA]/20 bg-[#071426]/85 text-[#8295AD] hover:border-[#19BDF2]/75 hover:text-[#DCEBFA]'
           }`}
         >
           {isSaved ? <Check className="h-3.5 w-3.5" /> : <Bookmark className="h-3.5 w-3.5" />}
@@ -168,7 +168,7 @@ export const ContentCard: React.FC<ContentCardProps> = ({
       </div>
 
       {/* Compact Glass Action Strip */}
-      <div className="px-2.5 py-2 bg-[#0A1930]/88 backdrop-blur-md border-t border-[#DCEBFA]/12 flex items-center gap-1.5">
+      <div className="px-2.5 py-2 bg-[#0A1930]/95 border-t border-[#DCEBFA]/12 flex items-center gap-1.5">
         <button
           type="button"
           onClick={() => onPlay(item)}
@@ -191,3 +191,5 @@ export const ContentCard: React.FC<ContentCardProps> = ({
     </article>
   );
 };
+
+export const ContentCard = React.memo(ContentCardInner);

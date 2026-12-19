@@ -54,6 +54,19 @@
     font-variant-numeric: tabular-nums;
   }
 
+  button,
+  a,
+  [role='button'] {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  @media (max-width: 1024px) {
+    body {
+      background-attachment: scroll;
+    }
+  }
+
   @media (max-width: 768px) {
     input,
     select,
@@ -100,20 +113,19 @@
       0 16px 32px -14px rgba(57, 120, 255, 0.32);
   }
 
-  /* Floating Liquid Glass Dock for Navs & Segmented Controls */
+  /* Floating Liquid Glass Dock for Navs & Segmented Controls (no bottom hairline) */
   .dm-glass-dock {
     background: linear-gradient(
       170deg,
-      rgba(16, 35, 66, 0.72) 0%,
-      rgba(10, 25, 48, 0.82) 100%
+      rgba(16, 35, 66, 0.78) 0%,
+      rgba(10, 25, 48, 0.88) 100%
     );
-    backdrop-filter: blur(24px) saturate(175%);
-    -webkit-backdrop-filter: blur(24px) saturate(175%);
-    border: 1px solid rgba(25, 189, 242, 0.26);
+    backdrop-filter: blur(22px) saturate(175%);
+    -webkit-backdrop-filter: blur(22px) saturate(175%);
+    border: 1px solid rgba(25, 189, 242, 0.24);
     box-shadow:
-      inset 0 1px 0 rgba(220, 235, 250, 0.2),
-      inset 0 -1px 0 rgba(57, 120, 255, 0.14),
-      0 10px 32px -10px rgba(3, 10, 24, 0.88);
+      inset 0 1px 0 rgba(220, 235, 250, 0.16),
+      0 12px 32px -12px rgba(3, 10, 24, 0.9);
   }
 
   /* GPU-Composited Fluid Sliding Active Capsule */
@@ -158,19 +170,33 @@
     transform: scale(0.97);
   }
 
-  /* Translucent Liquid Glass Header & Bottom Navigation Bars */
+  /* Translucent Liquid Glass Header & Navigation Bar (clean seamless edge) */
   .dm-glass-bar {
     background: linear-gradient(
       180deg,
-      rgba(16, 31, 56, 0.76) 0%,
-      rgba(7, 20, 38, 0.86) 100%
+      rgba(10, 25, 48, 0.82) 0%,
+      rgba(7, 20, 38, 0.9) 100%
     );
-    backdrop-filter: blur(24px) saturate(165%);
-    -webkit-backdrop-filter: blur(24px) saturate(165%);
-    border-color: rgba(25, 189, 242, 0.24);
-    box-shadow:
-      inset 0 1px 0 rgba(220, 235, 250, 0.14),
-      0 10px 30px -12px rgba(3, 10, 24, 0.85);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    box-shadow: 0 10px 28px -16px rgba(3, 10, 24, 0.92);
+  }
+
+  .dm-section-lazy {
+    content-visibility: auto;
+    contain-intrinsic-size: 1px 360px;
+  }
+
+  @media (max-width: 768px) {
+    .dm-card,
+    .dm-liquid-glass {
+      backdrop-filter: blur(8px) saturate(135%);
+      -webkit-backdrop-filter: blur(8px) saturate(135%);
+    }
+    .dm-row-btn {
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
   }
 
   .dm-nav-indicator {
