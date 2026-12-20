@@ -189,18 +189,36 @@ export function isValidCustomUsername(raw: string): { ok: boolean; error?: strin
   return { ok: true, cleaned };
 }
 
+const USERNAME_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+
 export async function fetchFirebaseUserProfile(uid: string): Promise<{
   displayName?: string;
   customUsernameSet?: boolean;
+  lastUsernameChangedAt?: string;
 } | null> {
   if (!db) return null;
   try {
     const snap = await getDoc(doc(db, 'users', uid));
     if (!snap.exists()) return null;
     const data = snap.data();
+    const rawLast = data.lastUsernameChangedAt;
+    const lastIso =
+      typeof rawLast?.toDate === 'function'
+        ? rawLast.toDate().toISOString()
+        : typeof rawLast === 'string'
+          ? rawLast
+          : undefined;
+    const dn = typeof data.displayName === 'string' ? data.displayName.trim() : '';
+    const hasValidExistingName = Boolean(
+      dn && !dn.includes('@') && dn.length >= 1 && dn.length <= 10 && dn !== 'Member'
+    );
+    const completed = Boolean(
+      data.customUsernameSet === true || (hasValidExistingName && Boolean(lastIso))
+    );
     return {
       displayName: typeof data.displayName === 'string' ? data.displayName : undefined,
-      customUsernameSet: Boolean(data.customUsernameSet),
+      customUsernameSet: completed,
+      lastUsernameChangedAt: lastIso,
     };
   } catch {
     return null;
@@ -212,7 +230,12 @@ export async function reserveAndSyncUsernameInFirestore(
   username: string,
   previousDisplayName?: string,
   preferences?: UserPreferences
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{
+  ok: boolean;
+  error?: string;
+  nextUsernameChangeAt?: string;
+  lastUsernameChangedAt?: string;
+}> {
   if (!db) return { ok: true };
   const check = isValidCustomUsername(username);
   if (!check.ok) return { ok: false, error: check.error };
@@ -222,7 +245,39 @@ export async function reserveAndSyncUsernameInFirestore(
   const firestore = db;
 
   try {
+    let cooldownNextIso: string | undefined;
     await runTransaction(firestore, async (tx) => {
+      const userRef = doc(firestore, 'users', uid);
+      const userSnap = await tx.get(userRef);
+      const userData = userSnap.exists() ? userSnap.data() : null;
+      const existingName =
+        typeof userData?.displayName === 'string' ? userData.displayName.trim() : '';
+      const rawLast = userData?.lastUsernameChangedAt;
+      const lastMs =
+        typeof rawLast?.toDate === 'function'
+          ? rawLast.toDate().getTime()
+          : typeof rawLast === 'string'
+            ? Date.parse(rawLast)
+            : NaN;
+      const existingCompleted = Boolean(
+        userData?.customUsernameSet === true ||
+          (existingName &&
+            !existingName.includes('@') &&
+            existingName.length <= 10 &&
+            existingName !== 'Member' &&
+            Number.isFinite(lastMs))
+      );
+      const isNameUnchanged = existingName === check.cleaned;
+      const isChangingExisting = existingCompleted && !isNameUnchanged;
+
+      // 7-day cooldown applies strictly to OPTIONAL changes AFTER initial setup is completed.
+      if (isChangingExisting) {
+        if (Number.isFinite(lastMs) && Date.now() < lastMs + USERNAME_COOLDOWN_MS) {
+          cooldownNextIso = new Date(lastMs + USERNAME_COOLDOWN_MS).toISOString();
+          throw new Error(`USERNAME_COOLDOWN:${cooldownNextIso}`);
+        }
+      }
+
       const targetRef = doc(firestore, 'usernames', newSlug);
       const targetSnap = await tx.get(targetRef);
       if (targetSnap.exists() && targetSnap.data()?.uid !== uid) {
@@ -241,12 +296,16 @@ export async function reserveAndSyncUsernameInFirestore(
         displayName: check.cleaned,
         updatedAt: serverTimestamp(),
       });
-      const userRef = doc(firestore, 'users', uid);
-      const userSnap = await tx.get(userRef);
+      // Match firestore.rules canUpdateUserDisplayName(): when displayName is unchanged, preserve existing lastUsernameChangedAt
+      const preserveExistingTimestamp =
+        userSnap.exists() && isNameUnchanged && userData?.lastUsernameChangedAt !== undefined;
       if (userSnap.exists()) {
         tx.update(userRef, {
           displayName: check.cleaned,
           customUsernameSet: true,
+          lastUsernameChangedAt: preserveExistingTimestamp
+            ? userData.lastUsernameChangedAt
+            : serverTimestamp(),
           ...(preferences
             ? {
                 language: preferences.language,
@@ -263,6 +322,7 @@ export async function reserveAndSyncUsernameInFirestore(
           uid,
           displayName: check.cleaned,
           customUsernameSet: true,
+          lastUsernameChangedAt: serverTimestamp(),
           language: preferences?.language || 'en',
           preferredQuality: preferences?.preferredQuality || 'auto',
           preferredAudio: preferences?.preferredAudio || 'Urdu',
@@ -272,12 +332,31 @@ export async function reserveAndSyncUsernameInFirestore(
         });
       }
     });
-    return { ok: true };
+    void cooldownNextIso;
+    return { ok: true, lastUsernameChangedAt: new Date().toISOString() };
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('USERNAME_COOLDOWN:')) {
+      const nextIso =
+        error.message.slice('USERNAME_COOLDOWN:'.length) ||
+        new Date(Date.now() + USERNAME_COOLDOWN_MS).toISOString();
+      const nextLabel = new Date(nextIso).toLocaleString();
+      return {
+        ok: false,
+        error: `You can change your username once every 7 days. Next eligible change: ${nextLabel}.`,
+        nextUsernameChangeAt: nextIso,
+      };
+    }
     if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
       return { ok: false, error: 'That username is already taken. Try another one.' };
     }
-    return { ok: true };
+    // Check permission error due to server-side cooldown rule
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'permission-denied') {
+      return {
+        ok: false,
+        error: 'Username change blocked: you can only change your username once every 7 days.',
+      };
+    }
+    return { ok: false, error: 'Unable to save username to cloud right now. Please try again.' };
   }
 }
 
@@ -295,12 +374,11 @@ export async function syncFirebaseUserProfile(
     const userRef = doc(db, 'users', uid);
     const existingSnap = await getDoc(userRef).catch(() => null);
     const existingData = existingSnap?.exists() ? existingSnap.data() : null;
-    const preserveCustom = Boolean(existingData?.customUsernameSet && customUsernameSet === undefined);
+    const preserveCustom = Boolean(existingData?.customUsernameSet === true);
     const finalName = preserveCustom
       ? String(existingData?.displayName || displayName).slice(0, 80)
       : (displayName.slice(0, 80) || 'Member');
-    const finalCustomFlag =
-      customUsernameSet !== undefined ? customUsernameSet : Boolean(existingData?.customUsernameSet);
+    const finalCustomFlag = preserveCustom ? true : Boolean(customUsernameSet);
 
     await setDoc(
       userRef,
@@ -308,6 +386,9 @@ export async function syncFirebaseUserProfile(
         uid,
         displayName: finalName,
         customUsernameSet: finalCustomFlag,
+        ...(existingData?.lastUsernameChangedAt
+          ? { lastUsernameChangedAt: existingData.lastUsernameChangedAt }
+          : {}),
         language: preferences.language,
         preferredQuality: preferences.preferredQuality,
         preferredAudio: preferences.preferredAudio,
@@ -605,7 +686,19 @@ export async function publishContentToFirestore(item: MediaContent): Promise<boo
   const id = sanitizeDocId(item.id);
   if (!id) return false;
   try {
-    const serialized = JSON.stringify(item);
+    let serialized = JSON.stringify(item);
+    if (serialized.length > 58000) {
+      const compacted: MediaContent = {
+        ...item,
+        description: (item.description || '').slice(0, 3000),
+        cast: (item.cast || []).slice(0, 20).map((m) => ({
+          name: (m.name || '').slice(0, 60),
+          role: m.role ? m.role.slice(0, 60) : undefined,
+          imageUrl: m.imageUrl && m.imageUrl.length <= 500 ? m.imageUrl : undefined,
+        })),
+      };
+      serialized = JSON.stringify(compacted);
+    }
     const payloadJson = serialized.length <= 60000 ? serialized : undefined;
     const safeGenres = Array.isArray(item.genres)
       ? item.genres.filter((g): g is string => typeof g === 'string').map((g) => g.slice(0, 40)).slice(0, 15)
@@ -785,6 +878,7 @@ export async function deleteChannelFromFirestore(channelId: string): Promise<boo
 }
 
 export interface FirestoreCatalogOverlay {
+  unchanged?: boolean;
   content: MediaContent[];
   episodes: Episode[];
   promos: UpcomingPromo[];
@@ -794,12 +888,33 @@ export interface FirestoreCatalogOverlay {
   version: number;
 }
 
-export async function fetchPublishedCatalogOverlayFromFirestore(): Promise<FirestoreCatalogOverlay | null> {
+export async function fetchPublishedCatalogOverlayFromFirestore(
+  knownVersion = 0
+): Promise<FirestoreCatalogOverlay | null> {
   if (!db) return null;
   const firestore = db;
   try {
-    const [metaSnap, contentSnap, epSnap, promoSnap, chSnap] = await Promise.all([
-      getDoc(doc(firestore, 'catalog_meta', 'live')).catch(() => null),
+    // Check single metadata doc FIRST so unchanged refreshes cost only 1 read instead of scanning collections
+    const metaSnap = await getDoc(doc(firestore, 'catalog_meta', 'live')).catch(() => null);
+    const metaData = metaSnap?.exists() ? metaSnap.data() : null;
+    const version = metaData && typeof metaData.version === 'number' ? metaData.version : 0;
+    if (knownVersion > 0 && version > 0 && version === knownVersion) {
+      return {
+        unchanged: true,
+        content: [],
+        episodes: [],
+        promos: [],
+        channels: [],
+        deleted: parseDeletedBucket(
+          metaData && typeof metaData.deletedIdsJson === 'string'
+            ? metaData.deletedIdsJson
+            : undefined
+        ),
+        version,
+      };
+    }
+
+    const [contentSnap, epSnap, promoSnap, chSnap] = await Promise.all([
       getDocs(
         query(
           collection(firestore, 'content'),
@@ -931,7 +1046,6 @@ export async function fetchPublishedCatalogOverlayFromFirestore(): Promise<Fires
       }
     }
 
-    const metaData = metaSnap?.exists() ? metaSnap.data() : null;
     const bannerDramaIds =
       metaData && Array.isArray(metaData.bannerDramaIds)
         ? metaData.bannerDramaIds.filter((id: unknown): id is string => typeof id === 'string')
@@ -939,7 +1053,6 @@ export async function fetchPublishedCatalogOverlayFromFirestore(): Promise<Fires
     const deleted = parseDeletedBucket(
       metaData && typeof metaData.deletedIdsJson === 'string' ? metaData.deletedIdsJson : undefined
     );
-    const version = metaData && typeof metaData.version === 'number' ? metaData.version : 0;
 
     return { content, episodes, promos, channels, bannerDramaIds, deleted, version };
   } catch {

@@ -2,6 +2,13 @@ export type Language = 'en' | 'ur' | 'roman_ur';
 
 export type VerificationStatus = 'pending_verification' | 'approved' | 'rejected';
 
+export type PublicationStatus =
+  | 'draft'
+  | 'saved'
+  | 'pending_publication'
+  | 'published'
+  | 'unpublished';
+
 export type ReleaseStatus =
   | 'on_air'
   | 'finished'
@@ -93,6 +100,10 @@ export interface MediaContent {
   linkedDramaTitle?: string;
   lastSyncedAt?: string;
   verificationStatus: VerificationStatus;
+  publicationStatus?: PublicationStatus;
+  savedAt?: string;
+  publishedAt?: string;
+  unpublishedAt?: string;
   isPublished: boolean;
   scheduledPublishAt?: string;
   expiresAt?: string;
@@ -102,6 +113,9 @@ export interface MediaContent {
   isTrending?: boolean;
   isRecommended?: boolean;
   viewCount: number;
+  recentViews7d?: number;
+  recentViewsPrev7d?: number;
+  trendingScore?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -128,9 +142,15 @@ export interface Episode {
   linkedDramaId?: string;
   linkedDramaTitle?: string;
   verificationStatus: VerificationStatus;
+  publicationStatus?: PublicationStatus;
+  savedAt?: string;
+  publishedAt?: string;
+  unpublishedAt?: string;
   isPublished: boolean;
   sourceReference: string;
   viewCount: number;
+  recentViews7d?: number;
+  trendingScore?: number;
   updatedAt: string;
 }
 
@@ -154,6 +174,9 @@ export interface UpcomingPromo {
   classificationUncertain?: boolean;
   classificationReason?: string;
   verificationStatus: VerificationStatus;
+  publicationStatus?: PublicationStatus;
+  savedAt?: string;
+  unpublishedAt?: string;
   isPublished: boolean;
   sourceReference: string;
   updatedAt: string;
@@ -181,6 +204,10 @@ export interface LiveChannel {
   isLive: boolean;
   streamSource: MediaSourceConfig;
   verificationStatus: VerificationStatus;
+  publicationStatus?: PublicationStatus;
+  savedAt?: string;
+  publishedAt?: string;
+  unpublishedAt?: string;
   isPublished: boolean;
   sourceReference: string;
   updatedAt: string;
@@ -213,6 +240,57 @@ export interface UserPreferences {
   notifyNewEpisodes: boolean;
   notifyNewReleases: boolean;
   notifyPromos: boolean;
+  notifyInactivity?: boolean;
+}
+
+export interface UserRatingItem {
+  contentId: string;
+  rating: number; // 1–5
+  updatedAt: string;
+}
+
+export interface UserNotificationRecord {
+  id: string;
+  dedupeKey: string;
+  category: 'new_episode' | 'inactivity_reminder';
+  title: string;
+  message: string;
+  contentId?: string;
+  episodeId?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface SmartCollection {
+  id: string;
+  title: string;
+  description: string;
+  kind: 'curated' | 'automatic';
+  ruleKey?: string;
+  contentIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type UrlHealthStatus =
+  | 'working'
+  | 'unavailable'
+  | 'broken'
+  | 'needs_review'
+  | 'not_checked';
+
+export interface UrlHealthRecord {
+  id: string;
+  targetType: 'episode' | 'promo_playlist';
+  targetId: string;
+  title: string;
+  url: string;
+  status: UrlHealthStatus;
+  httpStatus?: number;
+  reason?: string;
+  checkedAt: string;
 }
 
 export interface UserSession {
@@ -225,7 +303,33 @@ export interface UserSession {
   role?: 'owner' | 'user';
   authProvider?: 'custom' | 'firebase_google';
   customUsernameSet?: boolean;
+  lastUsernameChangedAt?: string;
+  nextUsernameChangeAt?: string;
+  canChangeUsername?: boolean;
   preferences: UserPreferences;
+}
+
+export interface CatalogRankings {
+  topViewedEpisodes: Episode[];
+  mostViewedDramas: { id: string; viewCount: number }[];
+  mostViewedMovies: { id: string; viewCount: number }[];
+  trendingDramas: {
+    id: string;
+    score: number;
+    recentViews7d: number;
+    recentViewsPrev7d: number;
+    viewCount: number;
+  }[];
+  trendingMovies: {
+    id: string;
+    score: number;
+    recentViews7d: number;
+    recentViewsPrev7d: number;
+    viewCount: number;
+  }[];
+  hasRealViewData: boolean;
+  hasRealEpisodeViews: boolean;
+  updatedAt: string;
 }
 
 export interface AuditLogEntry {
@@ -272,6 +376,7 @@ export type AppScreen =
   | 'continue_watching'
   | 'coming_soon'
   | 'upcoming_promos'
+  | 'calendar'
   | 'login'
   | 'register'
   | 'verify_email'
@@ -283,7 +388,8 @@ export type AppScreen =
   | 'admin_episodes'
   | 'admin_upload_import'
   | 'admin_verification'
-  | 'admin_analytics';
+  | 'admin_analytics'
+  | 'admin_health';
 
 export type UploadJobMode =
   | 'single_episode'
@@ -354,6 +460,15 @@ export interface BackupPointSummary {
     channels: number;
     banners: number;
     mediaAssets: number;
+    publishedContent?: number;
+    savedDraftContent?: number;
+    unpublishedContent?: number;
+    publishedEpisodes?: number;
+    savedDraftEpisodes?: number;
+    unpublishedEpisodes?: number;
+    publishedPromos?: number;
+    savedDraftPromos?: number;
+    unpublishedPromos?: number;
   };
   verifiedReadable: boolean;
   isProtectedLatest?: boolean;
@@ -440,6 +555,8 @@ export interface BackupDashboardStatus {
   liveCounts?: BackupPointSummary['counts'];
   cloudStatus: CloudBackupProvidersStatus;
   latestIntegrityReport?: IntegrityCheckReport | null;
+  incompleteBackupsDetected?: number;
+  capacityNotes?: string[];
 }
 
 export interface MetadataRecoveryCandidate {

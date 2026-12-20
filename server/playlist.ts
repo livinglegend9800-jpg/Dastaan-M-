@@ -213,15 +213,15 @@ export function classifyYouTubePlaylistTitle(title: string): {
     return { category: 'exclude', reason: 'Cooking / Recipe / Kitchen non-drama playlist' };
   }
 
-  // Strictly exclude channel branding/ideology/news/talk/game/morning shows & awards
+  // Strictly exclude channel branding/ideology/news/talk/game/morning/religious transmission shows & awards
   if (
-    /\b(?:ideology|philosophy|anthems?|news\b|bulletins?|headlines?|breaking\s+news|talk\s+shows?|morning\s+shows?|game\s+shows?|comedy\s+shows?|hasna\s+mana\s+hai|jeeto\s+pakistan|sahulat\s+bazaar|good\s+morning|ramzan\s+transmission|sehri|iftar\s+transmission|awards?|channel\s+id|station\s+id|promo\s+schedule|documentaries|documentary)\b/i.test(
+    /\b(?:ideology|philosophy|anthems?|news\b|bulletins?|headlines?|breaking\s+news|talk\s+shows?|morning\s+shows?|game\s+shows?|comedy\s+shows?|hasna\s+mana\s+hai|jeeto\s+pakistan|sahulat\s+bazaar|good\s+morning|ramzan\s+transmission|ramazan\s+transmission|ramadan\s+transmission|sehri|iftar\s+(?:transmission|special)|muharram|majlis|noha\b|naat\b|hamd\b|qawwali|tilawat|qirat|bayan\b|awards?|channel\s+id|station\s+id|promo\s+schedule|documentaries|documentary)\b/i.test(
       clean
     )
   ) {
     return {
       category: 'exclude',
-      reason: 'News / Talk / Game / Morning show or Channel Branding non-drama playlist',
+      reason: 'News / Talk / Game / Religious / Morning show or Channel Branding non-drama playlist',
     };
   }
 
@@ -377,10 +377,25 @@ export function isShortOrNonEpisodeVideo(meta: {
       return true;
     }
   } else {
-    const hasExplicitEpNumber = /\b(?:episode|ep\.?|qist)\s*[-:#]?\s*\d+\b/i.test(title);
+    // STRICT: Always exclude promos, teasers, recaps, highlights, summaries, best moments, BTS, and interviews
+    // even if the title includes an episode number (e.g. "Drama Episode 45 Promo" or "Ep 12 Highlights")!
+    const hardNonEpisodeMarker =
+      /\b(?:upcoming\s+episode|next\s+episode|episode\s+promo|ep\.?\s*promo|promo\b|teaser\b|trailer\b|first\s+look|ost\b|title\s+song|soundtrack|behind\s+the\s+scenes|bts\b|making\s+of|interview|best\s+scenes?|best\s+moments?|top\s+moments?|memorable\s+scenes?|funny\s+scenes?|emotional\s+scenes?|deleted\s+scenes?|highlights?|recaps?|episode\s+summary|summary\b|short\s+clip|shorts?\b|dialogue\s+promo|special\s+clip|sneak\s+peek)\b/i.test(
+        title
+      );
+    if (hardNonEpisodeMarker) {
+      return true;
+    }
+
+    // Duration signal: genuine Pakistani drama episodes are ~25–50 minutes (allow generous 180s+ floor for hard reject,
+    // and let classifyEpisodeConfidence flag 3–18 min ambiguous videos for review rather than blind auto-insertion).
+    if (typeof meta.durationSeconds === 'number' && meta.durationSeconds > 0 && meta.durationSeconds < 180) {
+      return true;
+    }
+
+    // Also exclude religious/transmission single videos masquerading as episodes
     if (
-      !hasExplicitEpNumber &&
-      /\b(?:teaser|promo|trailer|ost\b|title\s+song|soundtrack|behind\s+the\s+scenes|bts\b|making\s+of|interview|best\s+scenes?|best\s+moments?|funny\s+scenes?|emotional\s+scenes?|highlight|recap|short\s+clip|shorts?\b)\b/i.test(
+      /\b(?:ramzan\s+transmission|ramazan\s+transmission|ramadan\s+transmission|naat\b|hamd\b|tilawat|qirat|majlis|noha\b)\b/i.test(
         title
       )
     ) {
@@ -389,6 +404,22 @@ export function isShortOrNonEpisodeVideo(meta: {
   }
 
   return false;
+}
+
+export function classifyEpisodeConfidence(meta: {
+  title?: string;
+  durationSeconds?: number;
+  playlistMode?: PlaylistContentCategory;
+}): 'episode' | 'review_required' | 'exclude' {
+  if (isShortOrNonEpisodeVideo(meta)) return 'exclude';
+  const mode = meta.playlistMode || 'drama';
+  if (mode === 'drama' && typeof meta.durationSeconds === 'number' && meta.durationSeconds > 0) {
+    // Pakistani drama episodes are typically ~25-50 min; 3-18 min items are likely extended recaps/clips/mini-summaries
+    if (meta.durationSeconds < 1080) {
+      return 'review_required';
+    }
+  }
+  return 'episode';
 }
 
 export function normalizeUnicodeFancyText(input: string): string {

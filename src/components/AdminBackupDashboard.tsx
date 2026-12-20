@@ -81,6 +81,17 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
   );
   const [deletingBusy, setDeletingBusy] = useState(false);
 
+  // Recovery scan & non-destructive merge restore
+  const [scanningRecovery, setScanningRecovery] = useState(false);
+  const [recoveryScanSummary, setRecoveryScanSummary] = useState<{
+    honestSummary: string;
+    totalNonDemoRecoverableContent: number;
+    totalNonDemoRecoverableEpisodes: number;
+    totalDemoPlaceholderEpisodes: number;
+    missingLocalMediaRefs: string[];
+  } | null>(null);
+  const [mergingMissing, setMergingMissing] = useState(false);
+
   const loadStatus = useCallback(async () => {
     setLoading(true);
     const res = await fetchBackupDashboardStatus(effectiveToken);
@@ -132,6 +143,71 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
       setErrorMsg(res.error || 'Failed to restore data from permanent backup.');
     }
     setRestoringPrimary(false);
+  };
+
+  const handleScanRecovery = async () => {
+    setScanningRecovery(true);
+    setErrorMsg(null);
+    try {
+      const resp = await apiFetch('/api/admin/recovery/scan', {
+        headers: effectiveToken ? { Authorization: `Bearer ${effectiveToken}` } : undefined,
+      });
+      const parsed = await safeParseJson<{
+        ok?: boolean;
+        error?: string;
+        report?: {
+          honestSummary: string;
+          totalNonDemoRecoverableContent: number;
+          totalNonDemoRecoverableEpisodes: number;
+          totalDemoPlaceholderEpisodes: number;
+          missingLocalMediaRefs: string[];
+        };
+      }>(resp);
+      if (resp.ok && parsed.ok && parsed.data?.report) {
+        setRecoveryScanSummary(parsed.data.report);
+        showNotice('Forensic recovery scan complete across all local stores and backups.');
+      } else {
+        setErrorMsg(parsed.data?.error || 'Recovery scan failed.');
+      }
+    } finally {
+      setScanningRecovery(false);
+    }
+  };
+
+  const handleSafeMergeRestore = async () => {
+    setMergingMissing(true);
+    setErrorMsg(null);
+    try {
+      const resp = await apiFetch('/api/admin/backups/restore-merge', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(effectiveToken ? { Authorization: `Bearer ${effectiveToken}` } : {}),
+        },
+        body: JSON.stringify({ backupId: 'latest', includeDemoPlaceholders: false }),
+      });
+      const parsed = await safeParseJson<{
+        ok?: boolean;
+        error?: string;
+        recoveredContent?: number;
+        recoveredEpisodes?: number;
+        conflictsPreserved?: number;
+        status?: BackupDashboardStatus;
+      }>(resp);
+      if (resp.ok && parsed.ok && parsed.data) {
+        if (parsed.data.status) setStatus(parsed.data.status);
+        showNotice(
+          `Safe merge complete: recovered ${parsed.data.recoveredContent || 0} title(s) and ${parsed.data.recoveredEpisodes || 0} episode(s); preserved ${parsed.data.conflictsPreserved || 0} existing live record(s).`
+        );
+        if ((parsed.data.recoveredContent || 0) > 0 || (parsed.data.recoveredEpisodes || 0) > 0) {
+          await onRestored();
+        }
+      } else {
+        setErrorMsg(parsed.data?.error || 'Safe merge restore failed.');
+      }
+    } finally {
+      setMergingMissing(false);
+    }
   };
 
   const handleVerifyIntegrity = async () => {
@@ -461,6 +537,97 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
                 ));
               })()}
             </div>
+
+            {/* Publication Status Breakdown inside Backup */}
+            {(() => {
+              const counts = primary?.counts || liveCounts;
+              const pubContent = counts?.publishedContent ?? counts?.content ?? 0;
+              const draftContent = counts?.savedDraftContent ?? 0;
+              const unpubContent = counts?.unpublishedContent ?? 0;
+              const pubEps = counts?.publishedEpisodes ?? counts?.episodes ?? 0;
+              const draftEps = counts?.savedDraftEpisodes ?? 0;
+              const unpubEps = counts?.unpublishedEpisodes ?? 0;
+              return (
+                <div className="pt-2 border-t border-white/10 space-y-2">
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-[#C0C7C4]">
+                    <span>
+                      Titles:{' '}
+                      <strong className="text-emerald-300 tabular-nums">{pubContent} published</strong>
+                      {' · '}
+                      <strong className="text-amber-300 tabular-nums">{draftContent} saved draft</strong>
+                      {' · '}
+                      <strong className="text-slate-300 tabular-nums">{unpubContent} unpublished</strong>
+                    </span>
+                    <span>
+                      Episodes:{' '}
+                      <strong className="text-emerald-300 tabular-nums">{pubEps.toLocaleString()} published</strong>
+                      {' · '}
+                      <strong className="text-amber-300 tabular-nums">{draftEps.toLocaleString()} saved draft</strong>
+                      {' · '}
+                      <strong className="text-slate-300 tabular-nums">{unpubEps.toLocaleString()} unpublished</strong>
+                    </span>
+                  </div>
+                  {(status.incompleteBackupsDetected ?? 0) > 0 && (
+                    <p className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded-xl px-3 py-2 flex items-center gap-2">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                      <span>
+                        {status.incompleteBackupsDetected} incomplete or out-of-sync backup file(s) detected. Incomplete snapshots are never marked verified.
+                      </span>
+                    </p>
+                  )}
+                  <div className="rounded-xl bg-[#0B172E]/70 border border-white/10 px-3 py-2.5 text-[11px] text-[#C0C7C4] space-y-1">
+                    <p className="font-semibold text-white">
+                      Save ≠ Publish ≠ Backup
+                    </p>
+                    {(status.capacityNotes || [
+                      'Saving stores content permanently in the backend database immediately (even as draft). Publishing controls public app visibility. Backup creates a SHA-256 verified recovery snapshot including drafts and unpublished items.',
+                    ]).map((note, idx) => (
+                      <p key={idx} className="leading-relaxed">
+                        {note}
+                      </p>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={scanningRecovery}
+                      onClick={handleScanRecovery}
+                      className="dm-row-btn min-h-[36px] px-3.5 rounded-full text-[11px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {scanningRecovery ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#38BDF8]" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5 text-[#38BDF8]" />
+                      )}
+                      <span>{scanningRecovery ? 'Scanning...' : 'Scan All Recovery Sources'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={mergingMissing}
+                      onClick={handleSafeMergeRestore}
+                      className="dm-row-btn min-h-[36px] px-3.5 rounded-full text-[11px] font-semibold text-emerald-200 border-emerald-500/35 hover:border-emerald-400 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {mergingMissing ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+                      ) : (
+                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-300" />
+                      )}
+                      <span>{mergingMissing ? 'Merging...' : 'Safe Merge Missing Only'}</span>
+                    </button>
+                  </div>
+                  {recoveryScanSummary && (
+                    <div className="rounded-xl bg-[#071426]/90 border border-[#19BDF2]/30 px-3 py-2.5 text-[11px] text-[#DCEBFA] space-y-1">
+                      <p>{recoveryScanSummary.honestSummary}</p>
+                      {recoveryScanSummary.missingLocalMediaRefs.length > 0 && (
+                        <p className="text-amber-200">
+                          Missing local media file(s): {recoveryScanSummary.missingLocalMediaRefs.join(', ')}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Post-Restore Detailed Verification Report */}

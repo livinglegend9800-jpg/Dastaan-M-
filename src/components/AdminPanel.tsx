@@ -10,7 +10,6 @@ import {
   CheckCircle2,
   ChevronRight,
   CloudUpload,
-  Crown,
   Database,
   Download,
   Eye,
@@ -33,6 +32,7 @@ import {
   Search,
   Shield,
   Smartphone,
+  Save,
   Sparkles,
   Star,
   Trash2,
@@ -47,14 +47,21 @@ import {
   apiFetch,
   deletePromoPlaylistSourceNow,
   exchangeGoogleSessionToken,
+  fetchAdminEpisodesPage,
+  publishAllDramaEpisodesNow,
+  publishContentNow,
+  publishEpisodeNow,
   refreshAllPromoPlaylistsNow,
   refreshPromoPlaylistSourceNow,
   resetOwnerPasscodeNow,
   retryFailedAutoSyncTasks,
   reviewStaleOnAirDrama,
   safeParseJson,
+  saveEpisodesBatchNow,
   savePromoPlaylistSourceNow,
   seedDefaultPromoChannelsNow,
+  unpublishContentNow,
+  unpublishEpisodeNow,
   updatePromoCategoryNow,
 } from '../api';
 import {
@@ -91,8 +98,9 @@ import type {
 } from '../types';
 import { getCastImageSrc, getNextImageLoadStage, type ImageLoadStage } from '../utils/imageFallback';
 import { AdminBackupDashboard } from './AdminBackupDashboard';
+import { OwnerHealthPanel } from './OwnerHealthPanel';
 import { AdminMetadataRecoveryModal } from './AdminMetadataRecoveryModal';
-import { BrandLogo } from './BrandLogo';
+import { BrandLogo, OFFICIAL_LOGO_URL } from './BrandLogo';
 import { type PlayerTarget, VideoPlayerScreen } from './VideoPlayerModal';
 
 interface AdminUserSummary {
@@ -106,6 +114,12 @@ interface AdminUserSummary {
 }
 
 interface AdminCatalogState {
+  isSummaryPayload?: boolean;
+  totalEpisodesCount?: number;
+  publishedEpisodesCount?: number;
+  pendingEpisodesCount?: number;
+  episodeCountsByContentId?: Record<string, number>;
+  maxEpisodeByContentId?: Record<string, { season: number; episode: number }>;
   content: MediaContent[];
   bannerDramaIds?: string[];
   staleOnAirCount?: number;
@@ -464,7 +478,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [isFeatured, setIsFeatured] = useState(false);
   const [isTrending, setIsTrending] = useState(false);
   const [isRecommended, setIsRecommended] = useState(false);
-  const [publishNowOnSubmit, setPublishNowOnSubmit] = useState(true);
+  const [publishNowOnSubmit, setPublishNowOnSubmit] = useState(false);
   const [editingContentId, setEditingContentId] = useState<string | null>(null);
   const [contentValidation, setContentValidation] = useState<SourceValidationState | null>(null);
 
@@ -506,8 +520,84 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [epIntroStart, setEpIntroStart] = useState('');
   const [epIntroEnd, setEpIntroEnd] = useState('');
   const [epSourceRef, setEpSourceRef] = useState('');
-  const [epPublishNow, setEpPublishNow] = useState(true);
+  const [epPublishNow, setEpPublishNow] = useState(false);
   const [epValidation, setEpValidation] = useState<SourceValidationState | null>(null);
+  const [epFilterStatus, setEpFilterStatus] = useState<'all' | 'published' | 'draft' | 'saved' | 'pending' | 'unpublished'>('all');
+  const [epFilterQuery, setEpFilterQuery] = useState('');
+  const [epServerPage, setEpServerPage] = useState(1);
+  const [epServerResult, setEpServerResult] = useState<{
+    items: Episode[];
+    total: number;
+    page: number;
+    totalPages: number;
+    queryTimeMs: number;
+  } | null>(null);
+  const [epServerLoading, setEpServerLoading] = useState(false);
+  const [publishBusyId, setPublishBusyId] = useState<string | null>(null);
+
+  const getPublicationBadge = (item: {
+    publicationStatus?: string;
+    isPublished?: boolean;
+    verificationStatus?: string;
+    unpublishedAt?: string;
+  }) => {
+    const st =
+      item.publicationStatus ||
+      (item.isPublished && item.verificationStatus === 'approved'
+        ? 'published'
+        : item.unpublishedAt
+          ? 'unpublished'
+          : item.verificationStatus === 'pending_verification'
+            ? 'pending_publication'
+            : !item.isPublished && item.verificationStatus === 'approved'
+              ? 'unpublished'
+              : 'saved');
+    if (st === 'published') return { label: 'Published', className: 'text-emerald-300' };
+    if (st === 'unpublished') return { label: 'Unpublished', className: 'text-slate-300' };
+    if (st === 'pending_publication')
+      return { label: 'Pending Publication', className: 'text-amber-300' };
+    return { label: 'Saved (Draft)', className: 'text-amber-300' };
+  };
+
+  const loadServerEpisodesPage = useCallback(
+    async (opts?: {
+      page?: number;
+      status?: 'all' | 'published' | 'draft' | 'saved' | 'pending' | 'unpublished';
+      q?: string;
+    }) => {
+      const targetPage = opts?.page ?? epServerPage;
+      const targetStatus = opts?.status ?? epFilterStatus;
+      const targetQ = opts?.q ?? epFilterQuery;
+      setEpServerLoading(true);
+      try {
+        const res = await fetchAdminEpisodesPage(
+          {
+            page: targetPage,
+            limit: 50,
+            status: targetStatus,
+            q: targetQ.trim() || undefined,
+          },
+          effectiveToken
+        );
+        if (!res.ok || !res.data) {
+          throw new Error(res.error || 'Failed to load indexed episodes.');
+        }
+        setEpServerResult({
+          items: res.data.items,
+          total: res.data.total,
+          page: res.data.page,
+          totalPages: res.data.totalPages,
+          queryTimeMs: res.data.queryTimeMs,
+        });
+        setEpServerPage(res.data.page);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to load indexed episodes.');
+      } finally {
+        setEpServerLoading(false);
+      }
+    },
+    [effectiveToken, epFilterQuery, epFilterStatus, epServerPage]
+  );
 
   const [editingPromoId, setEditingPromoId] = useState<string | null>(null);
   const [promoCategory, setPromoCategory] = useState<PromoCategory>('upcoming_episode');
@@ -773,20 +863,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   }, [adminEmail]);
 
-  const loadAdminCatalog = useCallback(async () => {
+  const adminCatalogLoadedForRef = useRef<string | null>(null);
+  const apkStatusLoadedRef = useRef(false);
+  const syncJobsLoadedRef = useRef(false);
+
+  const loadAdminCatalog = useCallback(async (opts?: { forceFull?: boolean }) => {
     if (!adminEmail) return;
     setLoadingCatalog(true);
     try {
-      const [resp, fsUsers] = await Promise.all([
-        apiFetch('/api/admin/catalog', { token: effectiveToken }),
-        isFirebaseConfigured ? fetchAllUsersForOwnerFromFirestore().catch(() => []) : Promise.resolve([]),
-      ]);
-      if (Array.isArray(fsUsers) && fsUsers.length > 0) {
-        setFirestoreUsersCache(fsUsers);
-      }
+      const url = opts?.forceFull ? '/api/admin/catalog' : '/api/admin/catalog?summary=1';
+      const resp = await apiFetch(url, { token: effectiveToken });
       if (resp.ok) {
         const json = (await resp.json()) as AdminCatalogState;
         setData(json);
+        adminCatalogLoadedForRef.current = adminEmail;
         if (json.appSettings) {
           setApkDownloadUrl(json.appSettings.apkDownloadUrl || '');
           setApkVersion(json.appSettings.apkVersion || '1.0.0');
@@ -804,6 +894,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       }
     } finally {
       setLoadingCatalog(false);
+    }
+    // Fetch Firestore user list asynchronously in background so it never blocks Owner Panel rendering
+    if (isFirebaseConfigured) {
+      fetchAllUsersForOwnerFromFirestore()
+        .then((fsUsers) => {
+          if (Array.isArray(fsUsers) && fsUsers.length > 0) {
+            setFirestoreUsersCache(fsUsers);
+          }
+        })
+        .catch(() => {});
     }
   }, [adminEmail, effectiveToken]);
 
@@ -886,24 +986,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       const jobs: CompleteAutoSyncJobUI[] = Array.isArray(json.jobs) ? json.jobs : [];
       if (jobs.length > 0) {
         setCompleteSyncJob((curr) => curr || jobs[0]);
-        if (jobs[0].status === 'running' && !completeSyncBusy) {
+        if (jobs[0].status === 'running') {
           pollCompleteAutoSyncJob(jobs[0].jobId);
         }
       }
     } catch {
       // ignore transient error loading saved jobs
     }
-  }, [adminEmail, completeSyncBusy, effectiveToken, pollCompleteAutoSyncJob]);
+  }, [adminEmail, effectiveToken, pollCompleteAutoSyncJob]);
 
   useEffect(() => {
-    if (adminEmail) {
+    if (!adminEmail) {
+      adminCatalogLoadedForRef.current = null;
+      apkStatusLoadedRef.current = false;
+      syncJobsLoadedRef.current = false;
+      return;
+    }
+    if (adminCatalogLoadedForRef.current !== adminEmail) {
       loadAdminCatalog();
-      if (screen === 'admin_dashboard') {
-        loadApkStatus();
-      }
-      if (screen === 'admin_content' || screen === 'admin_dashboard') {
-        loadCompleteAutoSyncJobs();
-      }
+    }
+    if (screen === 'admin_dashboard' && !apkStatusLoadedRef.current) {
+      apkStatusLoadedRef.current = true;
+      loadApkStatus();
+    }
+    if ((screen === 'admin_content' || screen === 'admin_dashboard') && !syncJobsLoadedRef.current) {
+      syncJobsLoadedRef.current = true;
+      loadCompleteAutoSyncJobs();
     }
   }, [adminEmail, screen, loadAdminCatalog, loadApkStatus, loadCompleteAutoSyncJobs]);
 
@@ -2064,9 +2172,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   const handleAddNextEpisodeForDrama = (drama: MediaContent) => {
+    const serverMax = data?.maxEpisodeByContentId?.[drama.id];
     const eps = (data?.episodes || []).filter((e) => e.contentId === drama.id);
-    const maxEp = eps.reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0);
-    const maxSeason = eps.reduce((m, e) => Math.max(m, e.seasonNumber || 1), 1);
+    const maxEp = serverMax ? serverMax.episode : eps.reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0);
+    const maxSeason = serverMax ? serverMax.season : eps.reduce((m, e) => Math.max(m, e.seasonNumber || 1), 1);
     setSingleEpDramaMode('existing');
     setSingleEpContentId(drama.id);
     setSingleEpSeason(String(maxSeason || 1));
@@ -2158,7 +2267,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       isFeatured,
       isTrending,
       isRecommended,
-      ...(!editingContentId ? { publishImmediately: publishNowOnSubmit } : {}),
+      ...(!editingContentId
+        ? {
+            publishImmediately: publishNowOnSubmit,
+            saveMode: publishNowOnSubmit ? 'publish' : 'draft',
+          }
+        : {}),
     };
 
     const url = editingContentId ? `/api/admin/content/${editingContentId}` : '/api/admin/content';
@@ -2168,9 +2282,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       token: effectiveToken,
       body: JSON.stringify(payload),
     });
-    const parsed = await safeParseJson<{ error?: string; item?: MediaContent }>(resp);
-    if (!parsed.ok) {
-      setErrorMsg(parsed.error || 'Failed to save content.');
+    const parsed = await safeParseJson<{
+      error?: string;
+      item?: MediaContent;
+      persisted?: boolean;
+      persistedAt?: string;
+    }>(resp);
+    if (!parsed.ok || (!editingContentId && parsed.data?.persisted === false)) {
+      setErrorMsg(parsed.error || 'Failed to save content permanently.');
       return;
     }
     if (parsed.data?.item) {
@@ -2178,10 +2297,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
     showNotice(
       editingContentId
-        ? 'Changes saved and published live to all users!'
+        ? 'Changes saved permanently to backend database!'
         : publishNowOnSubmit
-          ? 'Published live to all users immediately!'
-          : 'Saved as draft (unpublished).'
+          ? 'Saved permanently & published live to all users!'
+          : 'Saved permanently as Draft in backend database (not published yet — survives refresh).'
     );
     resetContentForm();
     await loadAdminCatalog();
@@ -2339,7 +2458,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const pendingCounts = useMemo(() => {
     if (!data) return { total: 0, content: 0, episodes: 0, promos: 0, channels: 0 };
     const content = data.content.filter((c) => c.verificationStatus === 'pending_verification').length;
-    const episodes = data.episodes.filter((e) => e.verificationStatus === 'pending_verification').length;
+    const episodes =
+      typeof data.pendingEpisodesCount === 'number'
+        ? data.pendingEpisodesCount
+        : data.episodes.filter((e) => e.verificationStatus === 'pending_verification').length;
     const promos = data.promos.filter((p) => p.verificationStatus === 'pending_verification').length;
     const channels = data.channels.filter((c) => c.verificationStatus === 'pending_verification').length;
     return { total: content + episodes + promos + channels, content, episodes, promos, channels };
@@ -2432,8 +2554,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           <div className="space-y-2.5 text-center">
             <div className="relative h-16 w-16 mx-auto flex items-center justify-center">
               <div className="absolute inset-0 rounded-2xl bg-[#0EA5E9]/20 blur-md" />
-              <div className="relative h-16 w-16 rounded-2xl bg-[#0B172E] border border-[#0EA5E9]/55 shadow-[0_0_25px_rgba(14,165,233,0.22)] flex items-center justify-center">
-                <Crown className="h-7 w-7 text-[#38BDF8]" />
+              <div className="relative h-16 w-16 rounded-2xl bg-[#0B172E] border border-[#0EA5E9]/55 shadow-[0_0_25px_rgba(14,165,233,0.22)] overflow-hidden flex items-center justify-center p-1.5">
+                <img
+                  src={OFFICIAL_LOGO_URL}
+                  alt="Dastaan M+ Official Logo"
+                  className="h-full w-full object-contain rounded-xl"
+                />
               </div>
             </div>
             <h1 className="font-display text-2xl font-bold text-white tracking-tight">
@@ -2616,6 +2742,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     { id: 'admin_episodes', label: 'Episodes & Channels', icon: <Layers className="h-4 w-4" /> },
     { id: 'admin_upload_import', label: 'Upload & Import', icon: <CloudUpload className="h-4 w-4" /> },
     { id: 'admin_analytics', label: 'Analytics', icon: <BarChart3 className="h-4 w-4" /> },
+    { id: 'admin_health', label: 'System Health', icon: <Activity className="h-4 w-4" /> },
   ];
 
   const renderValidationBadge = (state: SourceValidationState | null) => {
@@ -2654,8 +2781,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         <div className="space-y-5">
           <div className="flex items-center justify-between gap-2 px-1">
             <BrandLogo size="sm" />
-            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#38BDF8] shrink-0">
-              <Crown className="h-3.5 w-3.5 text-[#38BDF8]" />
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#38BDF8] shrink-0">
               <span>Owner</span>
             </span>
           </div>
@@ -2743,14 +2869,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {/* 1. DASHBOARD OVERVIEW */}
         {data && screen === 'admin_dashboard' && (
           <div className="space-y-6 animate-dm-fade-up">
-            {/* Reference-Matched Crown-in-Shield Hero Header */}
+            {/* Official Dastaan M+ Owner Panel Hero Header */}
             <div className="dm-card rounded-3xl p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
               <div className="flex items-center gap-4 min-w-0">
                 <div className="relative h-16 w-16 shrink-0 flex items-center justify-center">
                   <div className="absolute inset-0 rounded-2xl bg-[#0EA5E9]/20 blur-md" />
-                  <div className="relative h-16 w-16 rounded-2xl bg-gradient-to-b from-[#0E1E3A] to-[#060D1A] border border-[#0EA5E9]/55 shadow-[0_0_24px_rgba(14,165,233,0.22)] flex items-center justify-center">
-                    <Shield className="h-9 w-9 text-[#0EA5E9]/85" />
-                    <Crown className="h-4 w-4 text-[#38BDF8] absolute" />
+                  <div className="relative h-16 w-16 rounded-2xl bg-[#060D1A] border border-[#0EA5E9]/45 shadow-[0_0_24px_rgba(14,165,233,0.2)] overflow-hidden flex items-center justify-center p-1">
+                    <img
+                      src={OFFICIAL_LOGO_URL}
+                      alt="Dastaan M+ Official Logo"
+                      className="h-full w-full object-contain rounded-xl"
+                    />
                   </div>
                 </div>
                 <div className="space-y-1 min-w-0">
@@ -2840,7 +2969,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="dm-card rounded-2xl p-4 space-y-1">
                 <p className="text-xs text-slate-400">Published Episodes</p>
                 <p className="text-2xl font-display font-bold tabular-nums text-[#38BDF8]">
-                  {data.episodes.filter((e) => e.isPublished).length}
+                  {typeof data.publishedEpisodesCount === 'number'
+                    ? data.publishedEpisodesCount
+                    : data.episodes.filter((e) => e.isPublished).length}
                 </p>
               </div>
               <div className="dm-card rounded-2xl p-4 space-y-1">
@@ -2875,7 +3006,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {
                   id: 'admin_episodes' as AppScreen,
                   title: 'Manage Channels, Episodes & Promos',
-                  sub: `${data.channels.length} channels · ${data.episodes.length} episodes`,
+                  sub: `${data.channels.length} channels · ${
+                    typeof data.totalEpisodesCount === 'number'
+                      ? data.totalEpisodesCount
+                      : data.episodes.length
+                  } episodes`,
                   icon: <Radio className="h-4 w-4 text-[#0EA5E9]" />,
                 },
                 {
@@ -3366,6 +3501,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               showNotice={showNotice}
               setErrorMsg={setErrorMsg}
             />
+
           </div>
         )}
 
@@ -3386,7 +3522,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             </div>
 
-            {/* Complete Auto-Sync Engine (Dramas, Movies, OSTs & Promos >= 2026-12-11) */}
+            {/* Complete Auto-Sync Engine (Dramas, Movies, OSTs & Promos > 2026-12-15) */}
             <section className="dm-card rounded-2xl p-4 sm:p-5 space-y-3.5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="space-y-0.5">
@@ -3395,7 +3531,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <span>Complete Auto-Sync (Dramas, Movies, OSTs &amp; Promos)</span>
                   </div>
                   <p className="text-xs text-[#C0C7C4]">
-                    Retrieves complete Drama playlists, Movie playlists, OST playlists, and Episode Promos published on or after 2026-12-11 (excluding Shorts), with 3-worker concurrency, resumable server checkpoints, verified cast portraits, and automatic ON AIR / FINISHED / UPCOMING status updates.
+                    Retrieves complete Drama playlists, Movie playlists, OST playlists, and Episode Promos published on or after 2026-12-15 (excluding Shorts, recaps, and highlights; undated promos go to Needs Review), with 5-worker concurrency, resumable server checkpoints, verified cast portraits, and automatic ON AIR / FINISHED / UPCOMING status updates.
                   </p>
                 </div>
               </div>
@@ -4635,11 +4771,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               >
                 <Plus className="h-4 w-4" />
                 <span>
-                  {editingContentId
+                {editingContentId
+                  ? 'Save Changes Permanently'
+                  : publishNowOnSubmit
                     ? 'Save & Publish Live'
-                    : publishNowOnSubmit
-                      ? 'Publish Content Live'
-                      : 'Save Draft'}
+                    : 'Save Permanently (Draft)'}
                 </span>
               </button>
             </form>
@@ -4760,7 +4896,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             id: 'movie',
                             label: `Movies (${data.content.filter((c) => c.type === 'movie').length})`,
                           },
-                          { id: 'episode', label: `Episodes (${data.episodes.length})` },
+                          {
+                            id: 'episode',
+                            label: `Episodes (${
+                              typeof data.totalEpisodesCount === 'number'
+                                ? data.totalEpisodesCount
+                                : data.episodes.length
+                            })`,
+                          },
                           {
                             id: 'drama',
                             label: `Dramas (${data.content.filter((c) => c.type === 'drama').length})`,
@@ -4854,17 +4997,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 <span aria-hidden="true">·</span>
                                 <span className="text-[#C0C7C4]">{item.channelOrStudio}</span>
                                 <span aria-hidden="true">·</span>
-                                <span
-                                  className={item.isPublished ? 'text-[#38BDF8]' : 'text-[#C0C7C4]'}
-                                >
-                                  {item.isPublished ? 'Published' : 'Unpublished'}
-                                </span>
+                                {(() => {
+                                  const badge = getPublicationBadge(item);
+                                  return <span className={badge.className}>{badge.label}</span>;
+                                })()}
                                 <span aria-hidden="true">·</span>
                                 <span className="text-[#C0C7C4]">
                                   {item.type === 'drama'
-                                    ? `${dramaEps.length} episodes`
+                                    ? `${data.episodeCountsByContentId?.[item.id] ?? dramaEps.length} episodes`
                                     : item.type === 'ost'
-                                      ? `${dramaEps.length} tracks`
+                                      ? `${data.episodeCountsByContentId?.[item.id] ?? dramaEps.length} tracks`
                                       : getSourceBadgeText(item.source)}
                                 </span>
                                 {isStrictlyOnAir && item.broadcastSchedule && (
@@ -4968,25 +5110,94 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               <Eye className="h-3.5 w-3.5 text-[#0EA5E9]" />
                               <span>Preview & Test Video</span>
                             </button>
-                            {item.verificationStatus === 'approved' && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const resp = await apiFetch(`/api/admin/content/${item.id}`, {
-                                    method: 'PUT',
-                                    token: effectiveToken,
-                                    body: JSON.stringify({ isPublished: !item.isPublished }),
-                                  });
-                                  const parsed = await safeParseJson<{ item?: MediaContent }>(resp);
-                                  if (parsed.ok && parsed.data?.item) {
-                                    publishContentToFirestore(parsed.data.item).catch(() => {});
+                            <button
+                              type="button"
+                              disabled={publishBusyId === item.id}
+                              onClick={async () => {
+                                setPublishBusyId(item.id);
+                                setErrorMsg(null);
+                                try {
+                                  const isLive =
+                                    item.isPublished &&
+                                    item.verificationStatus === 'approved' &&
+                                    (!item.publicationStatus || item.publicationStatus === 'published');
+                                  const res = isLive
+                                    ? await unpublishContentNow(item.id, effectiveToken)
+                                    : await publishContentNow(item.id, effectiveToken);
+                                  if (!res.ok || !res.data) {
+                                    throw new Error(
+                                      res.error || 'Failed to update publication status.'
+                                    );
                                   }
+                                  if (res.data.item) {
+                                    publishContentToFirestore(res.data.item).catch(() => {});
+                                  }
+                                  showNotice(
+                                    isLive
+                                      ? `Removed "${item.title}" from app listing (record & media preserved; can re-publish anytime).`
+                                      : `Published "${item.title}" live to all users!`
+                                  );
                                   await loadAdminCatalog();
                                   onCatalogUpdated();
+                                } catch (err) {
+                                  setErrorMsg(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Failed to update publication status.'
+                                  );
+                                } finally {
+                                  setPublishBusyId(null);
+                                }
+                              }}
+                              className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                                item.isPublished && item.verificationStatus === 'approved'
+                                  ? 'border-white/20 text-slate-200 hover:bg-white/5'
+                                  : 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                              }`}
+                            >
+                              {publishBusyId === item.id
+                                ? 'Updating...'
+                                : item.isPublished && item.verificationStatus === 'approved'
+                                  ? 'Unpublish / Remove from App'
+                                  : 'Publish Live'}
+                            </button>
+                            {item.type === 'drama' && (
+                              <button
+                                type="button"
+                                disabled={publishBusyId === `eps_${item.id}`}
+                                onClick={async () => {
+                                  setPublishBusyId(`eps_${item.id}`);
+                                  setErrorMsg(null);
+                                  try {
+                                    const res = await publishAllDramaEpisodesNow(
+                                      item.id,
+                                      effectiveToken
+                                    );
+                                    if (!res.ok || !res.data) {
+                                      throw new Error(
+                                        res.error || 'Failed to publish saved episodes.'
+                                      );
+                                    }
+                                    showNotice(
+                                      `Published ${res.data.publishedCount} saved episode(s) for "${item.title}"${res.data.skippedNoSource ? ` (${res.data.skippedNoSource} skipped: missing playable source)` : ''}.`
+                                    );
+                                    await loadAdminCatalog();
+                                    onCatalogUpdated();
+                                  } catch (err) {
+                                    setErrorMsg(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Failed to publish saved episodes.'
+                                    );
+                                  } finally {
+                                    setPublishBusyId(null);
+                                  }
                                 }}
-                                className="px-3 py-1.5 rounded-lg border border-white/15 text-xs text-white hover:bg-white/5 cursor-pointer"
+                                className="px-3 py-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/10 text-xs text-emerald-200 hover:bg-emerald-500/20 cursor-pointer disabled:opacity-50"
                               >
-                                {item.isPublished ? 'Unpublish' : 'Publish'}
+                                {publishBusyId === `eps_${item.id}`
+                                  ? 'Publishing...'
+                                  : 'Publish All Saved Eps'}
                               </button>
                             )}
                             {item.type === 'drama' ? (
@@ -5492,7 +5703,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       ? { introEndSeconds: Math.max(0, Math.floor(Number(epIntroEnd))) }
                       : {}),
                     sourceReference: epSourceRef,
-                    ...(!editingEpisodeId ? { publishImmediately: epPublishNow } : {}),
+                    ...(!editingEpisodeId
+                      ? {
+                          publishImmediately: epPublishNow,
+                          saveMode: epPublishNow ? 'publish' : 'draft',
+                        }
+                      : {}),
                     source: {
                       kind: hasEpVideo
                         ? epVideoCfId.trim() && !epVideoUrl.trim()
@@ -5516,9 +5732,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     },
                   }),
                 });
-                const parsed = await safeParseJson<{ error?: string; item?: Episode }>(resp);
-                if (!parsed.ok) {
-                  setErrorMsg(parsed.error || 'Failed to save episode.');
+                const parsed = await safeParseJson<{
+                  error?: string;
+                  item?: Episode;
+                  persisted?: boolean;
+                }>(resp);
+                if (!parsed.ok || (!editingEpisodeId && parsed.data?.persisted === false)) {
+                  setErrorMsg(parsed.error || 'Failed to save episode permanently.');
                   return;
                 }
                 if (parsed.data?.item) {
@@ -5526,10 +5746,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 }
                 showNotice(
                   editingEpisodeId
-                    ? 'Episode updated and published live!'
+                    ? 'Episode updated permanently!'
                     : epPublishNow
-                      ? 'Episode published live to all users immediately!'
-                      : 'Episode saved as draft.'
+                      ? 'Episode saved permanently & published live!'
+                      : 'Episode saved permanently as Draft in backend database (survives refresh).'
                 );
                 setEditingEpisodeId(null);
                 setEpTitle('');
@@ -5790,20 +6010,83 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 className="dm-pill-cta min-h-[40px] px-5 rounded-full font-semibold text-xs cursor-pointer"
               >
                 {editingEpisodeId
-                  ? 'Save & Publish Episode'
+                  ? 'Save Episode Changes'
                   : epPublishNow
-                    ? 'Publish Episode Live'
-                    : 'Save Episode Draft'}
+                    ? 'Save & Publish Episode Live'
+                    : 'Save Episode Permanently (Draft)'}
               </button>
             </form>
 
-            {/* Existing Episodes List */}
-            {data.episodes.length > 0 && (
-              <div className="space-y-2.5">
-                <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                  Episodes ({data.episodes.length})
-                </h3>
-                {data.episodes.slice(0, adminEpLimit).map((ep) => {
+            {/* Indexed Server-Backed Episodes List */}
+            {(epServerResult ? epServerResult.items.length > 0 || epFilterStatus !== 'all' || epFilterQuery.trim() !== '' : data.episodes.length > 0) && (
+              <div className="space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                    {epServerResult
+                      ? `Episodes (${epServerResult.total.toLocaleString()} match${epServerResult.total === 1 ? '' : 'es'} · page ${epServerResult.page}/${epServerResult.totalPages} · ${epServerResult.queryTimeMs}ms)`
+                      : `Episodes (${data.episodes.length}${
+                          data.isSummaryPayload &&
+                          typeof data.totalEpisodesCount === 'number' &&
+                          data.totalEpisodesCount > data.episodes.length
+                            ? ` recent of ${data.totalEpisodesCount.toLocaleString()}`
+                            : ''
+                        })`}
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Filter episodes by publication status"
+                      value={epFilterStatus}
+                      onChange={(e) => {
+                        const next = e.target.value as typeof epFilterStatus;
+                        setEpFilterStatus(next);
+                        loadServerEpisodesPage({ page: 1, status: next });
+                      }}
+                      className="h-8 px-2.5 rounded-lg bg-[#0B172E] border border-white/15 text-xs text-white cursor-pointer"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="published">Published</option>
+                      <option value="draft">Saved Drafts</option>
+                      <option value="pending">Pending Publication</option>
+                      <option value="unpublished">Unpublished</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={epFilterQuery}
+                      onChange={(e) => setEpFilterQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          loadServerEpisodesPage({ page: 1, q: epFilterQuery });
+                        }
+                      }}
+                      placeholder="Search title, drama, e12..."
+                      className="h-8 px-3 rounded-lg bg-[#0B172E] border border-white/15 text-xs text-white placeholder:text-slate-500 w-44"
+                    />
+                    <button
+                      type="button"
+                      disabled={epServerLoading}
+                      onClick={() => loadServerEpisodesPage({ page: 1 })}
+                      className="h-8 px-3 rounded-lg border border-[#0EA5E9]/40 bg-[#0EA5E9]/10 text-xs font-semibold text-[#38BDF8] cursor-pointer disabled:opacity-50"
+                    >
+                      {epServerLoading ? 'Searching...' : 'Query DB'}
+                    </button>
+                    {epServerResult && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEpServerResult(null);
+                          setEpFilterQuery('');
+                          setEpFilterStatus('all');
+                          setEpServerPage(1);
+                        }}
+                        className="h-8 px-2.5 rounded-lg border border-white/15 text-xs text-slate-300 hover:bg-white/5 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {(epServerResult ? epServerResult.items : data.episodes.slice(0, adminEpLimit)).map((ep) => {
                   const parent = data.content.find((c) => c.id === ep.contentId);
                   return (
                     <div
@@ -5818,9 +6101,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <span aria-hidden="true">·</span>
                           <span className="text-slate-300">{ep.releaseStatus}</span>
                           <span aria-hidden="true">·</span>
-                          <span className={ep.isPublished ? 'text-sky-300' : 'text-slate-400'}>
-                            {ep.isPublished ? 'Published' : ep.verificationStatus}
-                          </span>
+                          {(() => {
+                            const badge = getPublicationBadge(ep);
+                            return <span className={badge.className}>{badge.label}</span>;
+                          })()}
                           <span aria-hidden="true">·</span>
                           <span className="text-slate-400">{getSourceBadgeText(ep.source)}</span>
                         </div>
@@ -5849,27 +6133,58 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <Eye className="h-3.5 w-3.5 text-[#0EA5E9]" />
                           <span>Preview</span>
                         </button>
-                        {ep.verificationStatus === 'approved' && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const resp = await apiFetch(`/api/admin/episodes/${ep.id}`, {
-                                method: 'PUT',
-                                token: effectiveToken,
-                                body: JSON.stringify({ isPublished: !ep.isPublished }),
-                              });
-                              const parsed = await safeParseJson<{ item?: Episode }>(resp);
-                              if (parsed.ok && parsed.data?.item) {
-                                publishEpisodeToFirestore(parsed.data.item).catch(() => {});
+                        <button
+                          type="button"
+                          disabled={publishBusyId === ep.id}
+                          onClick={async () => {
+                            setPublishBusyId(ep.id);
+                            setErrorMsg(null);
+                            try {
+                              const isLive =
+                                ep.isPublished &&
+                                ep.verificationStatus === 'approved' &&
+                                (!ep.publicationStatus || ep.publicationStatus === 'published');
+                              const res = isLive
+                                ? await unpublishEpisodeNow(ep.id, effectiveToken)
+                                : await publishEpisodeNow(ep.id, effectiveToken);
+                              if (!res.ok || !res.data) {
+                                throw new Error(
+                                  res.error || 'Failed to update episode status.'
+                                );
                               }
+                              if (res.data.item) {
+                                publishEpisodeToFirestore(res.data.item).catch(() => {});
+                              }
+                              showNotice(
+                                isLive
+                                  ? `Unpublished "${ep.title}" (record preserved).`
+                                  : `Published "${ep.title}" live!`
+                              );
+                              if (epServerResult) await loadServerEpisodesPage();
                               await loadAdminCatalog();
                               onCatalogUpdated();
-                            }}
-                            className="px-3 py-1.5 rounded-lg border border-slate-400/20 text-xs text-white hover:bg-white/5 cursor-pointer"
-                          >
-                            {ep.isPublished ? 'Unpublish' : 'Publish'}
-                          </button>
-                        )}
+                            } catch (err) {
+                              setErrorMsg(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Failed to update episode status.'
+                              );
+                            } finally {
+                              setPublishBusyId(null);
+                            }
+                          }}
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                            ep.isPublished && ep.verificationStatus === 'approved'
+                              ? 'border-slate-400/20 text-white hover:bg-white/5'
+                              : 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                          }`}
+                        >
+                          {publishBusyId === ep.id
+                            ? 'Updating...'
+                            : ep.isPublished && ep.verificationStatus === 'approved'
+                              ? 'Unpublish'
+                              : 'Publish Live'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -5997,16 +6312,61 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
                   );
                   })}
-                {data.episodes.length > adminEpLimit && (
-                  <div className="flex justify-center pt-1">
+                {epServerResult ? (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                     <button
                       type="button"
-                      onClick={() => setAdminEpLimit((l) => l + 50)}
-                      className="min-h-[40px] px-6 rounded-full dm-row-btn text-xs font-semibold text-[#38BDF8] cursor-pointer"
+                      disabled={epServerLoading || epServerResult.page <= 1}
+                      onClick={() => loadServerEpisodesPage({ page: epServerResult.page - 1 })}
+                      className="min-h-[38px] px-4 rounded-full dm-row-btn text-xs font-semibold text-white cursor-pointer disabled:opacity-40"
                     >
-                      Load More Episodes ({adminEpLimit} of {data.episodes.length})
+                      Previous Page
+                    </button>
+                    <span className="text-xs text-slate-400 px-2 tabular-nums">
+                      Page {epServerResult.page} of {epServerResult.totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={epServerLoading || epServerResult.page >= epServerResult.totalPages}
+                      onClick={() => loadServerEpisodesPage({ page: epServerResult.page + 1 })}
+                      className="min-h-[38px] px-4 rounded-full dm-row-btn text-xs font-semibold text-[#38BDF8] cursor-pointer disabled:opacity-40"
+                    >
+                      Next Page
                     </button>
                   </div>
+                ) : (
+                  (data.episodes.length > adminEpLimit ||
+                    (data.isSummaryPayload &&
+                      typeof data.totalEpisodesCount === 'number' &&
+                      data.totalEpisodesCount > data.episodes.length)) && (
+                    <div className="flex flex-wrap justify-center gap-2 pt-1">
+                      {data.episodes.length > adminEpLimit && (
+                        <button
+                          type="button"
+                          onClick={() => setAdminEpLimit((l) => l + 50)}
+                          className="min-h-[40px] px-6 rounded-full dm-row-btn text-xs font-semibold text-[#38BDF8] cursor-pointer"
+                        >
+                          Load More Episodes ({adminEpLimit} of {data.episodes.length})
+                        </button>
+                      )}
+                      {data.isSummaryPayload &&
+                        typeof data.totalEpisodesCount === 'number' &&
+                        data.totalEpisodesCount > data.episodes.length && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              loadServerEpisodesPage({ page: 1 });
+                            }}
+                            disabled={epServerLoading}
+                            className="min-h-[40px] px-6 rounded-full dm-row-btn text-xs font-semibold text-[#DCEBFA] cursor-pointer disabled:opacity-60"
+                          >
+                            {epServerLoading
+                              ? 'Querying Index...'
+                              : `Browse All ${data.totalEpisodesCount.toLocaleString()} (Indexed)`}
+                          </button>
+                        )}
+                    </div>
+                  )
                 )}
               </div>
             )}
@@ -7906,7 +8266,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     {channelDirectory.promoPlaylists.length > 0 && (
                       <div className="space-y-2 pt-2 border-t border-slate-500/20">
                         <p className="text-xs font-bold uppercase tracking-wider text-[#38BDF8]">
-                          Promo Playlists ({channelDirectory.promoPlaylists.length} · Use Complete Auto-Sync for &ge; 2026-12-11)
+                          Promo Playlists ({channelDirectory.promoPlaylists.length} · Use Complete Auto-Sync for &gt;= 2026-12-15)
                         </p>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-40 overflow-y-auto pr-1">
                           {channelDirectory.promoPlaylists.map((pl) => (
@@ -7933,7 +8293,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   );
                                   onNavigate('admin_content');
                                   showNotice(
-                                    `Added promo playlist "${pl.title}" to Complete Auto-Sync (filtered >= 2026-12-11).`
+                                    `Added promo playlist "${pl.title}" to Complete Auto-Sync (filtered >= 2026-12-15).`
                                   );
                                 }}
                                 className="px-3 py-1.5 rounded-full bg-[#0EA5E9]/20 border border-[#0EA5E9]/40 text-[#38BDF8] font-semibold text-[11px] shrink-0 cursor-pointer"
@@ -8606,6 +8966,96 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               } (${playlistItems.filter((it) => it.selected && it.importStatus !== 'imported').length})`}
                         </span>
                       </button>
+
+                      {(playlistImportKind === 'drama' || playlistImportKind === 'ost') &&
+                        playlistTargetMode === 'existing' &&
+                        playlistTargetDramaId && (
+                          <button
+                            type="button"
+                            disabled={playlistImportBusy}
+                            onClick={async () => {
+                              const selected = playlistItems
+                                .map((it, idx) => ({ it, idx }))
+                                .filter(({ it }) => it.selected && it.importStatus !== 'imported');
+                              if (selected.length === 0) {
+                                setErrorMsg('Select at least one item to save as draft.');
+                                return;
+                              }
+                              setPlaylistImportBusy(true);
+                              setErrorMsg(null);
+                              const batchId = `batch_${Date.now().toString(36)}`;
+                              const CHUNK = 200;
+                              const totalChunks = Math.ceil(selected.length / CHUNK);
+                              let savedTotal = 0;
+                              let dupTotal = 0;
+                              let failTotal = 0;
+                              try {
+                                for (let cIdx = 0; cIdx < totalChunks; cIdx++) {
+                                  const slice = selected.slice(cIdx * CHUNK, (cIdx + 1) * CHUNK);
+                                  const res = await saveEpisodesBatchNow(
+                                    {
+                                      batchId,
+                                      contentId: playlistTargetDramaId,
+                                      label: playlistMeta?.playlistTitle || 'Playlist Draft Save',
+                                      saveMode: 'draft',
+                                      chunkIndex: cIdx,
+                                      totalChunks,
+                                      episodes: slice.map(({ it }) => ({
+                                        contentId: playlistTargetDramaId,
+                                        seasonNumber: Number(it.customSeasonNumber || 1),
+                                        episodeNumber: Number(it.customEpisodeNumber || 1),
+                                        title: it.customTitle.trim() || it.title,
+                                        description: it.description,
+                                        thumbnailUrl: it.customThumbnailUrl.trim() || it.thumbnailUrl,
+                                        releaseDate: it.publishedAt ? it.publishedAt.slice(0, 10) : undefined,
+                                        releaseDateConfirmed: Boolean(it.publishedAt),
+                                        sourceReference: it.watchUrl || playlistUrlInput.trim(),
+                                        source: {
+                                          kind: it.sourceKindHint || 'embed',
+                                          url: it.directMediaUrl || it.embedUrl || it.watchUrl,
+                                          availableQualities: ['auto'],
+                                          subtitles: [],
+                                          audioTracks: [],
+                                        },
+                                      })),
+                                    },
+                                    effectiveToken
+                                  );
+                                  if (!res.ok || !res.data) {
+                                    throw new Error(
+                                      res.error || `Batch chunk ${cIdx + 1}/${totalChunks} failed.`
+                                    );
+                                  }
+                                  savedTotal += res.data.savedCount;
+                                  dupTotal += res.data.skippedDuplicates;
+                                  failTotal += res.data.failedItems.length;
+                                  const doneIndices = new Set(slice.map((s) => s.idx));
+                                  setPlaylistItems((prev) =>
+                                    prev.map((p, i) =>
+                                      doneIndices.has(i) ? { ...p, importStatus: 'imported' } : p
+                                    )
+                                  );
+                                }
+                                showNotice(
+                                  `Saved permanently as Draft in DB (${savedTotal} saved, ${dupTotal} duplicates skipped, ${failTotal} failed · batch ${batchId}). Survives refresh — publish anytime from Content/Episodes.`
+                                );
+                                await loadAdminCatalog();
+                              } catch (err) {
+                                setErrorMsg(
+                                  err instanceof Error
+                                    ? err.message
+                                    : `Batch save interrupted after ${savedTotal} saved items (checkpoint ${batchId}).`
+                                );
+                              } finally {
+                                setPlaylistImportBusy(false);
+                              }
+                            }}
+                            className="min-h-[42px] px-5 rounded-full border border-amber-400/45 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 font-semibold text-xs inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                          >
+                            <Save className="h-4 w-4" />
+                            <span>Save Selected as Draft (DB)</span>
+                          </button>
+                        )}
 
                       {playlistItems.some((it) => it.importStatus === 'failed') && (
                         <button
@@ -9831,6 +10281,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           );
         })()}
+
+        {/* 6. SYSTEM HEALTH & URL DIAGNOSTICS (Owner-only) */}
+        {data && screen === 'admin_health' && (
+          <div className="space-y-6 animate-dm-fade-up">
+            <div>
+              <h1 className="font-display text-2xl font-bold text-white">
+                System Health &amp; Diagnostics
+              </h1>
+              <p className="text-xs text-slate-400 mt-1">
+                Live storage footprint, 250 MB package compliance, backup readiness, URL health checks, and diagnostics.
+              </p>
+            </div>
+            <OwnerHealthPanel
+              effectiveToken={effectiveToken}
+              catalog={data.content || []}
+              showNotice={showNotice}
+              setErrorMsg={setErrorMsg}
+            />
+          </div>
+        )}
       </main>
 
       {/* Cloudflare Asset Library Picker Modal */}

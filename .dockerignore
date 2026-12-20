@@ -3,8 +3,14 @@ backups/
 downloads/
 data/media/
 data/media/.variants/
+data/episode-shards/
+data/import-checkpoints.json
 android/
+.aistudio/
+dist/
 .git/
 *.log
 *.tmp
+*.bak
 .DS_Store
+

@@ -1,5 +1,5 @@
 import { AlertCircle, CheckCircle2, Loader2, User } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { saveCustomUsernameNow } from '../api';
 import {
   isFirebaseConfigured,
@@ -13,7 +13,21 @@ interface UsernameSetupModalProps {
   authToken: string | null;
   allowClose?: boolean;
   onClose?: () => void;
-  onSaved: (newDisplayName: string) => void;
+  onSaved: (
+    newDisplayName: string,
+    meta?: { lastUsernameChangedAt?: string; nextUsernameChangeAt?: string; canChangeUsername?: boolean }
+  ) => void;
+}
+
+function formatRemainingCooldown(nextChangeMs: number): string {
+  const diffMs = Math.max(0, nextChangeMs - Date.now());
+  const totalMinutes = Math.ceil(diffMs / 60000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${Math.max(1, minutes)}m`;
 }
 
 export const UsernameSetupModal: React.FC<UsernameSetupModalProps> = ({
@@ -23,22 +37,55 @@ export const UsernameSetupModal: React.FC<UsernameSetupModalProps> = ({
   onClose,
   onSaved,
 }) => {
-  const initialDraft =
-    user.customUsernameSet &&
-    user.displayName &&
-    !user.displayName.includes('@') &&
-    user.displayName.length <= 10
-      ? user.displayName
-      : '';
+  const hasCompletedUsername = Boolean(
+    user.customUsernameSet === true &&
+      user.displayName &&
+      !user.displayName.includes('@') &&
+      user.displayName.trim().length >= 1 &&
+      user.displayName.trim().length <= 10 &&
+      user.displayName.trim() !== 'Member'
+  );
+
+  // Hard safety valve: NEVER trap a user who already completed initial username setup.
+  useEffect(() => {
+    if (hasCompletedUsername && !allowClose && onClose) {
+      onClose();
+    }
+  }, [hasCompletedUsername, allowClose, onClose]);
+
+  const initialDraft = hasCompletedUsername ? user.displayName : '';
   const [username, setUsername] = useState(initialDraft);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const nextChangeMs = user.nextUsernameChangeAt ? Date.parse(user.nextUsernameChangeAt) : NaN;
+  // Cooldown applies ONLY to optional changes AFTER initial setup is permanently complete.
+  const isOnCooldown = Boolean(
+    hasCompletedUsername &&
+      (user.canChangeUsername === false || (Number.isFinite(nextChangeMs) && Date.now() < nextChangeMs))
+  );
+  const canDismiss = Boolean(allowClose || hasCompletedUsername || isOnCooldown);
+  const nextEligibleLabel =
+    Number.isFinite(nextChangeMs) && nextChangeMs > Date.now()
+      ? `${formatRemainingCooldown(nextChangeMs)} remaining · ${new Date(nextChangeMs).toLocaleString(undefined, {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        })}`
+      : null;
 
   const trimmedLen = username.trim().length;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (isOnCooldown && username.trim() !== (user.displayName || '').trim()) {
+      setError(
+        nextEligibleLabel
+          ? `You can change your username once every 7 days (${nextEligibleLabel}).`
+          : 'You can change your username once every 7 days.'
+      );
+      return;
+    }
     const check = isValidCustomUsername(username);
     if (!check.ok) {
       setError(check.error || 'Invalid username.');
@@ -47,12 +94,12 @@ export const UsernameSetupModal: React.FC<UsernameSetupModalProps> = ({
 
     setBusy(true);
     try {
-      // Reserve uniqueness in Firestore first when signed in with Firebase Google
+      // Reserve uniqueness + enforce 7-day cooldown in Firestore first when signed in with Firebase Google
       if (user.authProvider === 'firebase_google' && isFirebaseConfigured) {
         const fbRes = await reserveAndSyncUsernameInFirestore(
           user.uid,
           check.cleaned,
-          user.customUsernameSet ? user.displayName : undefined,
+          hasCompletedUsername ? user.displayName : undefined,
           user.preferences
         );
         if (!fbRes.ok) {
@@ -67,13 +114,21 @@ export const UsernameSetupModal: React.FC<UsernameSetupModalProps> = ({
         return;
       }
 
-      onSaved(apiRes.data?.displayName || check.cleaned);
+      onSaved(apiRes.data?.displayName || check.cleaned, {
+        lastUsernameChangedAt: apiRes.data?.lastUsernameChangedAt,
+        nextUsernameChangeAt: apiRes.data?.nextUsernameChangeAt,
+        canChangeUsername: apiRes.data?.canChangeUsername,
+      });
     } catch {
       setError('Unable to save username right now. Please try again.');
     } finally {
       setBusy(false);
     }
   };
+
+  if (hasCompletedUsername && !allowClose) {
+    return null;
+  }
 
   return (
     <div
@@ -88,13 +143,24 @@ export const UsernameSetupModal: React.FC<UsernameSetupModalProps> = ({
             <User className="h-6 w-6 text-[#19BDF2]" />
           </div>
           <h2 className="font-display text-xl font-bold text-[#DCEBFA]">
-            Choose Your Username
+            {hasCompletedUsername ? 'Change Username' : 'Choose Your Username'}
           </h2>
           <p className="text-xs text-[#8295AD] leading-relaxed">
-            Pick a short public name to show in the app instead of your Google email address. Your
-            email stays securely linked to your account for login and recovery.
+            {hasCompletedUsername
+              ? 'Changing your username is optional. Your email remains private for sign-in and account recovery.'
+              : 'Pick a short public username to display instead of your Google email address. This one-time setup will not be shown again.'}
           </p>
         </div>
+
+        {isOnCooldown && (
+          <div className="rounded-2xl bg-[#19BDF2]/10 border border-[#19BDF2]/35 px-3.5 py-2.5 flex items-start gap-2 text-xs text-[#DCEBFA]">
+            <AlertCircle className="h-4 w-4 text-[#19BDF2] shrink-0 mt-0.5" />
+            <span>
+              Optional username changes have a 7-day cooldown. You can continue using Dastaan M+ normally.
+              {nextEligibleLabel ? ` (${nextEligibleLabel}).` : ''}
+            </span>
+          </div>
+        )}
 
         {error && (
           <div className="rounded-2xl bg-red-500/12 border border-red-500/35 px-3.5 py-2.5 flex items-start gap-2 text-xs text-red-200">
@@ -120,8 +186,9 @@ export const UsernameSetupModal: React.FC<UsernameSetupModalProps> = ({
             <input
               id="dm-custom-username"
               type="text"
-              autoFocus
+              autoFocus={!isOnCooldown}
               required
+              disabled={isOnCooldown}
               maxLength={10}
               value={username}
               onChange={(e) => {
@@ -129,41 +196,42 @@ export const UsernameSetupModal: React.FC<UsernameSetupModalProps> = ({
                 if (error) setError(null);
               }}
               placeholder="e.g. Ali or Mohid"
-              className="w-full h-12 px-4 rounded-2xl dm-input text-sm font-medium"
+              className="w-full h-12 px-4 rounded-2xl dm-input text-sm font-medium disabled:opacity-60"
             />
             <p className="text-[11px] text-[#8295AD]">
-              1–10 characters (no minimum length). Letters, numbers, spaces, dots, hyphens, and
-              underscores allowed.
+              Max 10 characters (no minimum length). Once saved, optional future changes unlock every 7 days.
             </p>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-2.5">
-            <button
-              type="submit"
-              disabled={busy || trimmedLen === 0 || trimmedLen > 10}
-              className="flex-1 min-h-[46px] px-5 rounded-full dm-pill-cta font-bold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-            >
-              {busy ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Saving...</span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 className="h-4 w-4" />
-                  <span>Save Username</span>
-                </>
-              )}
-            </button>
+            {!isOnCooldown && (
+              <button
+                type="submit"
+                disabled={busy || trimmedLen === 0 || trimmedLen > 10}
+                className="flex-1 min-h-[46px] px-5 rounded-full dm-pill-cta font-bold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+              >
+                {busy ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Saving...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="h-4 w-4" />
+                    <span>Save Username</span>
+                  </>
+                )}
+              </button>
+            )}
 
-            {allowClose && onClose && (
+            {canDismiss && onClose && (
               <button
                 type="button"
                 disabled={busy}
                 onClick={onClose}
-                className="min-h-[46px] px-5 rounded-full dm-row-btn text-xs font-semibold text-[#8295AD] hover:text-[#DCEBFA] cursor-pointer"
+                className={`${isOnCooldown ? 'flex-1 dm-pill-cta text-[#041122] font-bold' : 'dm-row-btn text-[#8295AD] hover:text-[#DCEBFA] font-semibold'} min-h-[46px] px-5 rounded-full text-xs cursor-pointer`}
               >
-                Cancel
+                {isOnCooldown ? 'Continue to App' : 'Cancel'}
               </button>
             )}
           </div>

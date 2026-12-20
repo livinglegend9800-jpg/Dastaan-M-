@@ -11,8 +11,13 @@ import {
   User,
   X,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, exchangeGoogleSessionToken, isNativeAndroidApp, safeParseJson } from './api';
+import { flushOfflineProgressQueue, syncWatchProgressNow } from './utils/progressSync';
+
+const SmartCalendarScreen = React.lazy(() =>
+  import('./components/SmartCalendarScreen').then((m) => ({ default: m.SmartCalendarScreen }))
+);
 import { AdminPanel } from './components/AdminPanel';
 import { AuthScreens } from './components/AuthScreens';
 import { BrandLogo, OFFICIAL_LOGO_URL } from './components/BrandLogo';
@@ -57,6 +62,7 @@ import { useTVRemoteNavigation } from './hooks/useTVRemoteNavigation';
 import { TRANSLATIONS } from './i18n';
 import type {
   AppScreen,
+  CatalogRankings,
   Episode,
   LiveChannel,
   MediaContent,
@@ -177,18 +183,27 @@ export default function App() {
   }>({ available: false, sizeBytes: 0 });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  const [rankings, setRankings] = useState<CatalogRankings | null>(null);
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [showUsernameModal, setShowUsernameModal] = useState<'none' | 'required' | 'edit'>('none');
+  const [bootProgress, setBootProgress] = useState(1);
+  const [bootStatus, setBootStatus] = useState('Starting Dastaan M+...');
+  const [bootDelayed, setBootDelayed] = useState(false);
 
   const needsGoogleCustomUsername = (u: {
     authProvider?: string;
     displayName?: string;
     customUsernameSet?: boolean;
+    lastUsernameChangedAt?: string;
   }) => {
     if (u.authProvider !== 'firebase_google') return false;
-    if (u.customUsernameSet === true) return false;
     const dn = (u.displayName || '').trim();
-    return !dn || dn.includes('@') || dn.length > 10 || dn === 'Member';
+    const hasValidName = Boolean(dn && !dn.includes('@') && dn.length >= 1 && dn.length <= 10 && dn !== 'Member');
+    if (u.customUsernameSet === true && hasValidName) return false;
+    if (hasValidName && u.lastUsernameChangedAt && Number.isFinite(Date.parse(u.lastUsernameChangedAt))) {
+      return false;
+    }
+    return true;
   };
 
   const t = TRANSLATIONS[user.preferences.language] || TRANSLATIONS.en;
@@ -211,6 +226,11 @@ export default function App() {
   }, [previousScreen]);
 
   const lastCatalogVersionRef = useRef<number>(0);
+  const lastCatalogSignatureRef = useRef<string>('');
+  const lastCatalogSyncIsoRef = useRef<string>('');
+  const lastFirestoreVersionRef = useRef<number>(0);
+  const detailsOriginRef = useRef<AppScreen>('home');
+  const contentLoadedOnceRef = useRef<boolean>(false);
 
   const navigate = useCallback((next: AppScreen) => {
     const prev = screenRef.current;
@@ -268,9 +288,13 @@ export default function App() {
         return;
       }
       if (screen === 'drama_details' || screen === 'movie_details' || screen === 'all_episodes') {
-        navigate(
-          previousScreen === 'player' || previousScreen === 'splash' ? 'home' : previousScreen
-        );
+        const targetBack =
+          screen === 'all_episodes'
+            ? previousScreen === 'player' || previousScreen === 'splash'
+              ? 'home'
+              : previousScreen
+            : detailsOriginRef.current || 'home';
+        navigate(targetBack === 'player' || targetBack === 'splash' ? 'home' : targetBack);
         return;
       }
       if (screen !== 'home') {
@@ -307,112 +331,245 @@ export default function App() {
     return Array.from(map.values());
   };
 
-  const loadCatalog = useCallback(async () => {
-    try {
-      const [resp, overlay] = await Promise.all([
-        apiFetch('/api/catalog', { cache: 'no-store' }),
-        isFirebaseConfigured ? fetchPublishedCatalogOverlayFromFirestore().catch(() => null) : Promise.resolve(null),
-      ]);
-      if (resp.ok) {
-        const parsed = await safeParseJson<{
-          catalogVersion?: number;
-          content?: unknown;
-          bannerDramaIds?: unknown;
-          episodes?: unknown[];
-          promos?: unknown;
-          channels?: unknown;
-          notifications?: unknown;
-        }>(resp);
-        const data = parsed.ok && parsed.data ? parsed.data : null;
-        if (data) {
-          if (typeof data.catalogVersion === 'number') {
-            lastCatalogVersionRef.current = Math.max(
-              lastCatalogVersionRef.current,
-              data.catalogVersion
-            );
+  const loadCatalog = useCallback(
+    async (options?: {
+      forceFull?: boolean;
+      manual?: boolean;
+    }): Promise<{ status: 'updated' | 'unchanged' | 'error'; deltaCount?: number; heroUrl?: string }> => {
+      const canIncremental =
+        !options?.forceFull &&
+        contentLoadedOnceRef.current &&
+        Boolean(lastCatalogSignatureRef.current);
+
+      try {
+        const qs = new URLSearchParams();
+        if (canIncremental) {
+          qs.set('signature', lastCatalogSignatureRef.current);
+          if (lastCatalogSyncIsoRef.current) {
+            qs.set('since', lastCatalogSyncIsoRef.current);
           }
-          if (overlay && typeof overlay.version === 'number') {
-            lastCatalogVersionRef.current = Math.max(
-              lastCatalogVersionRef.current,
-              overlay.version
+        } else {
+          // Always use slim catalog on initial/full boot so even 150K+ episodes stay fast (< 500 KB)
+          qs.set('slim', '1');
+        }
+        const catalogPath = qs.toString() ? `/api/catalog?${qs.toString()}` : '/api/catalog?slim=1';
+
+        const [resp, overlay] = await Promise.all([
+          apiFetch(catalogPath, { cache: 'no-store' }),
+          isFirebaseConfigured
+            ? fetchPublishedCatalogOverlayFromFirestore(
+                options?.forceFull ? 0 : lastFirestoreVersionRef.current
+              ).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        if (resp.ok) {
+          const parsed = await safeParseJson<{
+            unchanged?: boolean;
+            incremental?: boolean;
+            catalogVersion?: number;
+            signature?: string;
+            serverTime?: string;
+            content?: unknown;
+            bannerDramaIds?: unknown;
+            episodes?: unknown[];
+            promos?: unknown;
+            channels?: unknown;
+            notifications?: unknown;
+            rankings?: CatalogRankings;
+          }>(resp);
+          const data = parsed.ok && parsed.data ? parsed.data : null;
+          if (data) {
+            if (typeof data.catalogVersion === 'number') {
+              lastCatalogVersionRef.current = Math.max(
+                lastCatalogVersionRef.current,
+                data.catalogVersion
+              );
+            }
+            if (typeof data.signature === 'string' && data.signature) {
+              lastCatalogSignatureRef.current = data.signature;
+            }
+            if (typeof data.serverTime === 'string' && data.serverTime) {
+              lastCatalogSyncIsoRef.current = data.serverTime;
+            }
+            if (overlay && typeof overlay.version === 'number' && overlay.version > 0) {
+              lastFirestoreVersionRef.current = Math.max(
+                lastFirestoreVersionRef.current,
+                overlay.version
+              );
+              lastCatalogVersionRef.current = Math.max(
+                lastCatalogVersionRef.current,
+                overlay.version
+              );
+            }
+            if (data.rankings) {
+              setRankings(data.rankings);
+            }
+            if (data.notifications) {
+              setNotifications(dedupeById<NotificationItem>(data.notifications));
+            }
+            if (Array.isArray(data.bannerDramaIds)) {
+              const rawBanners =
+                overlay && !overlay.unchanged && overlay.bannerDramaIds?.length
+                  ? overlay.bannerDramaIds
+                  : data.bannerDramaIds;
+              setBannerDramaIds(
+                Array.from(
+                  new Set(rawBanners.filter((id: unknown): id is string => typeof id === 'string'))
+                )
+              );
+            }
+
+            const hasOverlayDelta = Boolean(
+              overlay &&
+                !overlay.unchanged &&
+                ((overlay.content?.length || 0) > 0 ||
+                  (overlay.episodes?.length || 0) > 0 ||
+                  (overlay.promos?.length || 0) > 0 ||
+                  (overlay.channels?.length || 0) > 0 ||
+                  (overlay.deleted?.content?.length || 0) > 0 ||
+                  (overlay.deleted?.episodes?.length || 0) > 0)
             );
-          }
-          const baseContent = dedupeById<MediaContent>(data.content);
-          const baseEpisodes = dedupeById<Episode>(data.episodes);
-          const basePromos = dedupeById<UpcomingPromo>(data.promos);
-          const baseChannels = dedupeById<LiveChannel>(data.channels);
 
-          const mergedContent = overlay
-            ? mergeWithUpdatedAt(baseContent, overlay.content || [], overlay.deleted?.content || [])
-            : baseContent;
-          const mergedEpisodes = overlay
-            ? mergeWithUpdatedAt(baseEpisodes, overlay.episodes || [], overlay.deleted?.episodes || [])
-            : baseEpisodes;
-          const mergedPromos = overlay
-            ? mergeWithUpdatedAt(basePromos, overlay.promos || [], overlay.deleted?.promos || [])
-            : basePromos;
-          const mergedChannels = overlay
-            ? mergeWithUpdatedAt(baseChannels, overlay.channels || [], overlay.deleted?.channels || [])
-            : baseChannels;
+            // Fast path: backend & Firestore both unchanged → zero large downloads, rankings still fresh!
+            if (data.unchanged && !hasOverlayDelta) {
+              return { status: 'unchanged', deltaCount: 0 };
+            }
 
-          const rawBanners =
-            overlay?.bannerDramaIds && overlay.bannerDramaIds.length > 0
-              ? overlay.bannerDramaIds
-              : data.bannerDramaIds;
+            const incContent = dedupeById<MediaContent>(data.content);
+            const incEpisodes = dedupeById<Episode>(data.episodes);
+            const incPromos = dedupeById<UpcomingPromo>(data.promos);
+            const incChannels = dedupeById<LiveChannel>(data.channels);
 
-          setContent(dedupeById<MediaContent>(mergedContent));
-          setBannerDramaIds(
-            Array.isArray(rawBanners)
+            const applyOverlay = <T extends { id: string; updatedAt?: string }>(
+              base: T[],
+              ovItems: T[] | undefined,
+              deleted: string[] | undefined
+            ) => (overlay && !overlay.unchanged ? mergeWithUpdatedAt(base, ovItems || [], deleted || []) : base);
+
+            if (data.incremental) {
+              const deltaCount =
+                incContent.length +
+                incEpisodes.length +
+                incPromos.length +
+                incChannels.length +
+                (hasOverlayDelta ? overlay!.content.length + overlay!.episodes.length : 0);
+
+              if (deltaCount > 0) {
+                setContent((prev) =>
+                  dedupeById<MediaContent>(
+                    applyOverlay(mergeWithUpdatedAt(prev, incContent, []), overlay?.content, overlay?.deleted?.content)
+                  )
+                );
+                setEpisodes((prev) =>
+                  dedupeById<Episode>(
+                    applyOverlay(mergeWithUpdatedAt(prev, incEpisodes, []), overlay?.episodes, overlay?.deleted?.episodes)
+                  )
+                );
+                setPromos((prev) =>
+                  dedupeById<UpcomingPromo>(
+                    applyOverlay(mergeWithUpdatedAt(prev, incPromos, []), overlay?.promos, overlay?.deleted?.promos)
+                  )
+                );
+                setChannels((prev) =>
+                  dedupeById<LiveChannel>(
+                    applyOverlay(mergeWithUpdatedAt(prev, incChannels, []), overlay?.channels, overlay?.deleted?.channels)
+                  )
+                );
+              }
+              return { status: deltaCount > 0 ? 'updated' : 'unchanged', deltaCount };
+            }
+
+            // Full catalog hydrate
+            const mergedContent = applyOverlay(incContent, overlay?.content, overlay?.deleted?.content);
+            const mergedEpisodes = applyOverlay(incEpisodes, overlay?.episodes, overlay?.deleted?.episodes);
+            const mergedPromos = applyOverlay(incPromos, overlay?.promos, overlay?.deleted?.promos);
+            const mergedChannels = applyOverlay(incChannels, overlay?.channels, overlay?.deleted?.channels);
+
+            const rawBanners =
+              overlay && !overlay.unchanged && overlay.bannerDramaIds?.length
+                ? overlay.bannerDramaIds
+                : data.bannerDramaIds;
+
+            const finalContent = dedupeById<MediaContent>(mergedContent);
+            const finalBanners = Array.isArray(rawBanners)
               ? Array.from(
                   new Set(rawBanners.filter((id: unknown): id is string => typeof id === 'string'))
                 )
-              : []
-          );
-          setEpisodes(dedupeById<Episode>(mergedEpisodes));
-          setPromos(dedupeById<UpcomingPromo>(mergedPromos));
-          setChannels(dedupeById<LiveChannel>(mergedChannels));
-          setNotifications(dedupeById<NotificationItem>(data.notifications));
-          setTimeout(() => {
-            try {
-              const compactCache = {
-                ...data,
-                content: mergedContent,
-                episodes: mergedEpisodes.slice(0, 150),
-                promos: mergedPromos,
-                channels: mergedChannels,
-              };
-              localStorage.setItem(CACHED_CATALOG_KEY, JSON.stringify(compactCache));
-            } catch {
-              // ignore storage quota errors
-            }
-          }, 0);
-          return;
+              : [];
+
+            contentLoadedOnceRef.current = true;
+            setContent(finalContent);
+            setBannerDramaIds(finalBanners);
+            // Merge slim episodes with any already on-demand loaded drama episodes
+            setEpisodes((prev) =>
+              dedupeById<Episode>(prev.length > 0 ? mergeWithUpdatedAt(prev, mergedEpisodes, []) : mergedEpisodes)
+            );
+            setPromos(dedupeById<UpcomingPromo>(mergedPromos));
+            setChannels(dedupeById<LiveChannel>(mergedChannels));
+
+            setTimeout(() => {
+              try {
+                const compactCache = {
+                  ...data,
+                  content: finalContent,
+                  episodes: mergedEpisodes.slice(0, 150),
+                  promos: mergedPromos,
+                  channels: mergedChannels,
+                };
+                localStorage.setItem(CACHED_CATALOG_KEY, JSON.stringify(compactCache));
+              } catch {
+                // ignore storage quota errors
+              }
+            }, 0);
+
+            const heroMatch =
+              finalContent.find((c) => finalBanners.includes(c.id)) ||
+              finalContent.find((c) => c.isFeatured) ||
+              finalContent.find((c) => c.type === 'drama' || c.type === 'movie');
+            return {
+              status: 'updated',
+              deltaCount: finalContent.length,
+              heroUrl: heroMatch?.posterUrl || heroMatch?.backdropUrl || '',
+            };
+          }
+        }
+      } catch {
+        // Fallback to offline cached catalog only when nothing loaded in memory yet
+      }
+
+      if (!contentLoadedOnceRef.current) {
+        try {
+          const cached =
+            localStorage.getItem(CACHED_CATALOG_KEY) ||
+            localStorage.getItem('dastaan_cached_catalog_v1');
+          if (cached) {
+            const data = JSON.parse(cached);
+            setContent(dedupeById<MediaContent>(data.content));
+            setBannerDramaIds(
+              Array.isArray(data.bannerDramaIds)
+                ? Array.from(
+                    new Set(
+                      data.bannerDramaIds.filter((id: unknown): id is string => typeof id === 'string')
+                    )
+                  )
+                : []
+            );
+            setEpisodes(dedupeById<Episode>(data.episodes));
+            setPromos(dedupeById<UpcomingPromo>(data.promos));
+            setChannels(dedupeById<LiveChannel>(data.channels));
+            setNotifications(dedupeById<NotificationItem>(data.notifications));
+            if (data.rankings) setRankings(data.rankings as CatalogRankings);
+            contentLoadedOnceRef.current = true;
+          }
+        } catch {
+          // ignore
         }
       }
-    } catch {
-      // Fallback to offline cached catalog if available
-    }
-
-    try {
-      const cached =
-        localStorage.getItem(CACHED_CATALOG_KEY) || localStorage.getItem('dastaan_cached_catalog_v1');
-      if (cached) {
-        const data = JSON.parse(cached);
-        setContent(dedupeById<MediaContent>(data.content));
-        setBannerDramaIds(
-          Array.isArray(data.bannerDramaIds)
-            ? Array.from(new Set(data.bannerDramaIds.filter((id: unknown): id is string => typeof id === 'string')))
-            : []
-        );
-        setEpisodes(dedupeById<Episode>(data.episodes));
-        setPromos(dedupeById<UpcomingPromo>(data.promos));
-        setChannels(dedupeById<LiveChannel>(data.channels));
-        setNotifications(dedupeById<NotificationItem>(data.notifications));
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
+      return { status: 'error' };
+    },
+    []
+  );
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -439,7 +596,7 @@ export default function App() {
   }, []);
 
   const refreshCatalogAndHealth = useCallback(async () => {
-    await Promise.all([loadCatalog(), refreshHealth()]);
+    await Promise.all([loadCatalog({ forceFull: true }), refreshHealth()]);
   }, [loadCatalog, refreshHealth]);
 
   const showToast = useCallback((msg: string) => {
@@ -450,8 +607,18 @@ export default function App() {
   const handleManualRefreshCatalog = useCallback(async () => {
     setRefreshingCatalog(true);
     try {
-      await Promise.all([loadCatalog(), refreshHealth()]);
-      showToast('Catalog updated with latest releases');
+      const [res] = await Promise.all([loadCatalog({ manual: true }), refreshHealth()]);
+      if (res.status === 'unchanged') {
+        showToast('Already up to date');
+      } else if (res.status === 'updated') {
+        showToast(
+          res.deltaCount && res.deltaCount > 0
+            ? `Synced latest releases (${res.deltaCount} updated)`
+            : 'Catalog updated with latest releases'
+        );
+      } else {
+        showToast('Connection slow — showing cached catalog');
+      }
     } finally {
       setRefreshingCatalog(false);
     }
@@ -553,8 +720,12 @@ export default function App() {
         })
       : () => {};
 
+    const flushOnOnline = () => {
+      void flushOfflineProgressQueue(authToken);
+    };
     window.addEventListener('focus', onVisibilityOrFocus);
     window.addEventListener('online', onNetworkOnline);
+    window.addEventListener('online', flushOnOnline);
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
 
     return () => {
@@ -566,13 +737,44 @@ export default function App() {
       unsubFirestore();
       window.removeEventListener('focus', onVisibilityOrFocus);
       window.removeEventListener('online', onNetworkOnline);
+      window.removeEventListener('online', flushOnOnline);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
     };
   }, [loadCatalog]);
 
-  // Boot sequence: load health, catalog, session, and transition from Splash
+  // Boot sequence: real initialization gate with smooth 1 -> 100 progress (never fake 100%)
   useEffect(() => {
     let mounted = true;
+    const bootStartedAt = Date.now();
+    let realTasksDone = false;
+    let targetProgress = 12;
+    let displayProgress = 1;
+
+    setBootProgress(1);
+    setBootStatus('Initializing Dastaan M+...');
+
+    const progressTimer = setInterval(() => {
+      if (!mounted) return;
+      const elapsed = Date.now() - bootStartedAt;
+      if (elapsed > 6500 && !realTasksDone) {
+        setBootDelayed(true);
+        setBootStatus('Taking longer than usual — waiting for live server...');
+      }
+      if (realTasksDone) {
+        // Glide cleanly to 100 once real init finishes
+        displayProgress = Math.min(100, displayProgress + Math.max(4, Math.ceil((100 - displayProgress) * 0.35)));
+      } else {
+        // Smooth asymptotic progression up to 94% until real initialization completes
+        const cap = Math.min(94, targetProgress);
+        if (displayProgress < cap) {
+          displayProgress = Math.min(cap, displayProgress + 2);
+        } else if (displayProgress < 92) {
+          displayProgress = Math.min(92, displayProgress + 1);
+        }
+      }
+      setBootProgress(displayProgress);
+    }, 85);
+
     async function boot() {
       if (isFirebaseConfigured) {
         testFirestoreConnection().catch(() => {});
@@ -599,6 +801,8 @@ export default function App() {
               externalRedirect: Boolean(h.apkExternalRedirect),
             });
           }
+          targetProgress = Math.max(targetProgress, 34);
+          if (mounted) setBootStatus('Checking account & preferences...');
         })
         .catch(() => {});
 
@@ -620,8 +824,13 @@ export default function App() {
             setHistory(dedupeById<WatchHistoryItem>(me.history));
             if (isAdminRouteActive() && me.user.isOwner) {
               setScreen((curr) => (curr === 'admin_login' ? 'admin_dashboard' : curr));
+            } else if (!isAdminRouteActive() && needsGoogleCustomUsername(me.user)) {
+              setShowUsernameModal((curr) => (curr === 'none' ? 'required' : curr));
+            } else if (!needsGoogleCustomUsername(me.user)) {
+              setShowUsernameModal((curr) => (curr === 'required' ? 'none' : curr));
             }
           }
+          targetProgress = Math.max(targetProgress, 56);
         })
         .catch(() => {})
         .finally(() => {
@@ -639,7 +848,45 @@ export default function App() {
         setTimeout(resolve, 900);
       });
 
-      await Promise.all([loadCatalog(), healthPromise, mePromise, logoReadyPromise]);
+      const fontsReadyPromise =
+        typeof document !== 'undefined' && 'fonts' in document
+          ? Promise.race([document.fonts.ready.then(() => undefined), new Promise<void>((r) => setTimeout(r, 1200))])
+          : Promise.resolve();
+
+      setBootStatus('Loading live catalog & rankings...');
+      const catalogRes = await loadCatalog({ forceFull: true });
+      targetProgress = Math.max(targetProgress, 78);
+
+      // Preload featured hero poster so Home opens crisp without blank flash
+      const heroPreloadPromise = catalogRes.heroUrl
+        ? new Promise<void>((resolve) => {
+            const img = new Image();
+            img.onload = () => resolve();
+            img.onerror = () => resolve();
+            img.referrerPolicy = 'no-referrer';
+            img.src = catalogRes.heroUrl!;
+            if (img.complete) resolve();
+            setTimeout(resolve, 1400);
+          })
+        : Promise.resolve();
+
+      if (mounted) setBootStatus('Preparing cinema experience...');
+      await Promise.all([healthPromise, mePromise, logoReadyPromise, fontsReadyPromise, heroPreloadPromise]);
+      targetProgress = 96;
+
+      // Ensure a sleek minimum ~3.8s VIP presentation without slowing down slow connections
+      const minSplashMs = 3800;
+      const remaining = Math.max(0, minSplashMs - (Date.now() - bootStartedAt));
+      if (remaining > 0 && mounted && !isAdminRouteActive()) {
+        await new Promise((r) => setTimeout(r, remaining));
+      }
+
+      realTasksDone = true;
+      if (mounted) {
+        setBootDelayed(false);
+        setBootStatus('Ready');
+        setBootProgress(100);
+      }
 
       if (!sessionStorage.getItem('dastaan_guest_counted')) {
         sessionStorage.setItem('dastaan_guest_counted', '1');
@@ -654,8 +901,9 @@ export default function App() {
           if (mounted) {
             setScreen((curr) => (curr === 'splash' ? 'home' : curr));
           }
-        }, 1750);
+        }, 320);
       }
+      setTimeout(() => clearInterval(progressTimer), 500);
     }
 
     boot();
@@ -704,25 +952,65 @@ export default function App() {
             : null;
 
           const safeFbName =
-            fbProfile?.displayName && !fbProfile.displayName.includes('@')
-              ? fbProfile.displayName
+            fbProfile?.displayName &&
+            !fbProfile.displayName.includes('@') &&
+            fbProfile.displayName.trim() !== 'Member' &&
+            fbProfile.displayName.trim().length <= 10
+              ? fbProfile.displayName.trim()
               : '';
-          const preferredCustomFlag = Boolean(
-            fbProfile?.customUsernameSet || backendUser?.customUsernameSet
+          const fbCompleted = Boolean(fbProfile?.customUsernameSet && safeFbName);
+          const backendCompleted = Boolean(
+            backendUser?.customUsernameSet &&
+              backendUser.displayName &&
+              !backendUser.displayName.includes('@') &&
+              backendUser.displayName.trim() !== 'Member' &&
+              backendUser.displayName.trim().length <= 10
           );
+          const preferredCustomFlag = fbCompleted || backendCompleted;
+
+          // If Firestore already has a permanently saved username while backend was stale, sync silently once
+          if (fbCompleted && !backendCompleted && safeFbName && (exchanged?.token || idToken)) {
+            apiFetch('/api/user/username', {
+              method: 'POST',
+              token: exchanged?.token || idToken,
+              body: JSON.stringify({
+                username: safeFbName,
+                ...(fbProfile?.lastUsernameChangedAt
+                  ? { lastUsernameChangedAt: fbProfile.lastUsernameChangedAt }
+                  : {}),
+              }),
+            }).catch(() => {});
+          }
 
           setUser((prev) => {
             const prefs = backendUser?.preferences || prev.preferences || DEFAULT_PREFS;
             const candidateName =
-              (preferredCustomFlag && (safeFbName || backendUser?.displayName)) ||
+              (backendCompleted && backendUser?.displayName) ||
+              (fbCompleted && safeFbName) ||
               (backendUser?.displayName && !backendUser.displayName.includes('@')
                 ? backendUser.displayName
                 : safeFbName || 'Member');
+            const lastChangedIso =
+              backendUser?.lastUsernameChangedAt || fbProfile?.lastUsernameChangedAt;
+            const nextChangeMs = lastChangedIso
+              ? Date.parse(lastChangedIso) + 7 * 24 * 60 * 60 * 1000
+              : NaN;
+            const computedNextIso =
+              preferredCustomFlag && Number.isFinite(nextChangeMs) && Date.now() < nextChangeMs
+                ? new Date(nextChangeMs).toISOString()
+                : undefined;
+            const computedCanChange = preferredCustomFlag
+              ? !computedNextIso
+              : true;
+
             const resolved: UserSession = backendUser
               ? {
                   ...backendUser,
                   displayName: candidateName,
                   customUsernameSet: preferredCustomFlag,
+                  lastUsernameChangedAt: lastChangedIso,
+                  nextUsernameChangeAt: computedNextIso,
+                  canChangeUsername: computedCanChange,
                   preferences: prefs,
                 }
               : {
@@ -731,6 +1019,9 @@ export default function App() {
                   email: fbUser.email || undefined,
                   displayName: candidateName,
                   customUsernameSet: preferredCustomFlag,
+                  lastUsernameChangedAt: lastChangedIso,
+                  nextUsernameChangeAt: computedNextIso,
+                  canChangeUsername: computedCanChange,
                   emailVerified: true,
                   authProvider: 'firebase_google',
                   preferences: prefs,
@@ -748,11 +1039,10 @@ export default function App() {
                 syncOwnerAdminRecord(fbUser.uid, fbUser.email).catch(() => {});
               }
             }
-            if (
-              !isAdminRouteActive() &&
-              (exchanged?.needsUsernameSetup || needsGoogleCustomUsername(resolved))
-            ) {
+            if (!isAdminRouteActive() && needsGoogleCustomUsername(resolved)) {
               setShowUsernameModal((curr) => (curr === 'none' ? 'required' : curr));
+            } else {
+              setShowUsernameModal((curr) => (curr === 'required' ? 'none' : curr));
             }
             return resolved;
           });
@@ -814,8 +1104,73 @@ export default function App() {
     }).catch(() => {});
   };
 
+  const loadedContentEpisodesRef = useRef<Set<string>>(new Set());
+
+  const ensureContentEpisodesLoaded = useCallback(async (contentId: string): Promise<Episode[]> => {
+    if (!contentId || loadedContentEpisodesRef.current.has(contentId)) {
+      return [];
+    }
+    loadedContentEpisodesRef.current.add(contentId);
+    const collected: Episode[] = [];
+    try {
+      let cursor: string | null = null;
+      let pages = 0;
+      do {
+        const qs = new URLSearchParams({ limit: '100' });
+        if (cursor) qs.set('cursor', cursor);
+        const resp = await apiFetch(
+          `/api/content/${encodeURIComponent(contentId)}/episodes?${qs.toString()}`
+        );
+        if (!resp.ok) {
+          loadedContentEpisodesRef.current.delete(contentId);
+          break;
+        }
+        const parsed = await safeParseJson<{
+          items?: Episode[];
+          nextCursor?: string | null;
+          hasMore?: boolean;
+        }>(resp);
+        if (!parsed.ok || !parsed.data) {
+          loadedContentEpisodesRef.current.delete(contentId);
+          break;
+        }
+        if (Array.isArray(parsed.data.items)) {
+          collected.push(...parsed.data.items);
+        }
+        cursor = parsed.data.hasMore && parsed.data.nextCursor ? parsed.data.nextCursor : null;
+        pages += 1;
+      } while (cursor && pages < 50);
+
+      if (collected.length > 0) {
+        setEpisodes((prev) => dedupeById<Episode>([...prev, ...collected]));
+      }
+    } catch {
+      loadedContentEpisodesRef.current.delete(contentId);
+    }
+    return collected;
+  }, []);
+
+  useEffect(() => {
+    if (screen === 'drama_details' && selectedContentId) {
+      void ensureContentEpisodesLoaded(selectedContentId);
+    }
+  }, [screen, selectedContentId, ensureContentEpisodesLoaded]);
+
   const handleOpenDetails = (item: MediaContent) => {
+    const curr = screenRef.current;
+    if (
+      curr !== 'drama_details' &&
+      curr !== 'movie_details' &&
+      curr !== 'player' &&
+      curr !== 'splash' &&
+      !curr.startsWith('admin_')
+    ) {
+      detailsOriginRef.current = curr;
+    }
     setSelectedContentId(item.id);
+    if (item.type === 'drama' || item.type === 'ost') {
+      void ensureContentEpisodesLoaded(item.id);
+    }
     navigate(item.type === 'movie' ? 'movie_details' : 'drama_details');
   };
 
@@ -830,7 +1185,28 @@ export default function App() {
           .find((h) => h.contentId === item.id && !h.completed);
         const epToPlay =
           (hist?.episodeId && dramaEps.find((e) => e.id === hist.episodeId)) || dramaEps[0];
+        void ensureContentEpisodesLoaded(item.id);
         handlePlayEpisode(epToPlay, item, resumeSec ?? hist?.progressSeconds);
+        return;
+      }
+      // On slim catalog boot, fetch this title's episodes on demand before opening the player
+      if (!loadedContentEpisodesRef.current.has(item.id)) {
+        void ensureContentEpisodesLoaded(item.id).then((fetched) => {
+          if (fetched.length > 0) {
+            const sorted = [...fetched].sort(
+              (a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber
+            );
+            const hist = [...history]
+              .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+              .find((h) => h.contentId === item.id && !h.completed);
+            const epToPlay =
+              (hist?.episodeId && sorted.find((e) => e.id === hist.episodeId)) || sorted[0];
+            handlePlayEpisode(epToPlay, item, resumeSec ?? hist?.progressSeconds);
+          } else {
+            setSelectedContentId(item.id);
+            navigate('drama_details');
+          }
+        });
         return;
       }
     }
@@ -1004,6 +1380,16 @@ export default function App() {
             // ignore
           }
         } else {
+          void syncWatchProgressNow(
+            {
+              contentId: currentTarget.contentId,
+              episodeId: currentTarget.episodeId,
+              progressSeconds: Math.floor(progressSeconds),
+              durationSeconds: Math.floor(durationSeconds),
+              completed,
+            },
+            authToken
+          );
           apiFetch('/api/user/history', {
             method: 'PUT',
             token: authToken,
@@ -1073,24 +1459,24 @@ export default function App() {
     }
   };
 
-  // --- Splash Screen ---
+  // --- VIP Loading Splash Screen (1 -> 100 real initialization gate, zero scroll) ---
   if (screen === 'splash') {
+    const clampedPct = Math.max(1, Math.min(100, Math.round(bootProgress)));
     return (
-      <div className="min-h-screen w-full bg-[#071426] flex flex-col items-center justify-between px-6 py-8 relative overflow-hidden">
+      <div className="h-[100dvh] w-full bg-[radial-gradient(ellipse_at_top,#10264B_0%,#0A1930_48%,#071426_100%)] flex flex-col items-center justify-between px-6 py-6 sm:py-8 relative overflow-hidden">
         <div
           className="absolute inset-0 pointer-events-none flex items-center justify-center"
           aria-hidden="true"
         >
-          <div className="h-80 w-80 sm:h-96 sm:w-96 rounded-full bg-[#19BDF2]/15 blur-3xl animate-pulse" />
+          <div className="h-72 w-72 sm:h-[420px] sm:w-[420px] rounded-full bg-[#19BDF2]/16 blur-3xl animate-pulse" />
+          <div className="absolute -bottom-24 -right-24 h-72 w-72 rounded-full bg-[#3978FF]/18 blur-3xl" />
         </div>
 
-        {/* Top balance spacer keeps the DM+ logo vertically centered */}
-        <div className="h-6 shrink-0" aria-hidden="true" />
+        <div className="h-4 shrink-0" aria-hidden="true" />
 
-        {/* Center Original DM+ Logo + Wordmark + Loading Indicator */}
-        <div className="relative z-10 flex flex-col items-center justify-center text-center gap-5 animate-dm-fade-up">
-          <div className="relative p-[2px] rounded-[28px] bg-gradient-to-br from-[#DCEBFA]/60 via-[#19BDF2]/85 to-[#3978FF]/45 animate-dm-logo-glow">
-            <div className="h-32 w-32 sm:h-40 sm:w-40 rounded-[26px] overflow-hidden bg-[#071426] flex items-center justify-center">
+        <div className="relative z-10 flex flex-col items-center justify-center text-center gap-5 sm:gap-6 max-w-sm w-full">
+          <div className="relative p-[2px] rounded-[30px] bg-gradient-to-br from-[#DCEBFA]/70 via-[#19BDF2] to-[#3978FF]/55 shadow-[0_0_52px_rgba(25,189,242,0.38)] animate-dm-logo-glow">
+            <div className="h-28 w-28 sm:h-36 sm:w-36 rounded-[28px] overflow-hidden bg-[#071426] flex items-center justify-center">
               <img
                 src={OFFICIAL_LOGO_URL}
                 alt="Dastaan M+"
@@ -1107,21 +1493,33 @@ export default function App() {
               <span className="bg-gradient-to-b from-[#DCEBFA] via-[#DCEBFA] to-[#8295AD] bg-clip-text text-transparent">
                 Dastaan
               </span>{' '}
-              <span className="text-[#19BDF2] drop-shadow-[0_0_12px_rgba(25,189,242,0.55)]">
+              <span className="text-[#19BDF2] drop-shadow-[0_0_16px_rgba(25,189,242,0.65)]">
                 M+
               </span>
             </h1>
             <p className="text-xs sm:text-sm text-[#8295AD] tracking-wide">{t.tagline}</p>
           </div>
 
-          <div className="w-48 h-1.5 rounded-full bg-white/10 overflow-hidden border border-[#DCEBFA]/15">
-            <div className="h-full w-1/2 bg-gradient-to-r from-[#19BDF2] via-[#3978FF] to-[#DCEBFA] rounded-full shadow-[0_0_12px_rgba(25,189,242,0.85)] animate-dm-loading-bar" />
+          <div className="w-full max-w-[260px] space-y-2.5 pt-1">
+            <div className="flex items-center justify-between text-[11px] font-medium">
+              <span className={`truncate pr-2 ${bootDelayed ? 'text-[#19BDF2]' : 'text-[#8295AD]'}`}>
+                {bootStatus}
+              </span>
+              <span className="font-mono font-bold tabular-nums text-[#DCEBFA] shrink-0">
+                {clampedPct}%
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden border border-[#DCEBFA]/15 p-[1px]">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#3978FF] via-[#19BDF2] to-[#DCEBFA] shadow-[0_0_16px_rgba(25,189,242,0.85)] transition-[width] duration-150 ease-out"
+                style={{ width: `${clampedPct}%` }}
+              />
+            </div>
           </div>
         </div>
 
-        {/* Bottom Credit */}
-        <footer className="relative z-10 pb-safe pt-4 text-center">
-          <p className="text-xs font-medium tracking-[0.16em] text-[#8295AD]">
+        <footer className="relative z-10 pb-safe pt-2 text-center shrink-0">
+          <p className="text-[11px] sm:text-xs font-medium tracking-[0.18em] text-[#8295AD]">
             Made by <span className="text-[#DCEBFA] font-semibold">Mohid</span>
           </p>
         </footer>
@@ -1137,7 +1535,8 @@ export default function App() {
     screen === 'admin_episodes' ||
     screen === 'admin_upload_import' ||
     screen === 'admin_verification' ||
-    screen === 'admin_analytics'
+    screen === 'admin_analytics' ||
+    screen === 'admin_health'
   ) {
     return (
       <ErrorBoundary>
@@ -1177,6 +1576,7 @@ export default function App() {
     { id: 'osts', label: t.nav.osts },
     { id: 'live_channels', label: t.nav.liveChannels },
     { id: 'coming_soon', label: t.nav.comingSoon },
+    { id: 'calendar', label: 'Calendar' },
   ];
 
   const mobileTabs: { id: AppScreen; label: string; icon: React.ReactNode }[] = [
@@ -1195,11 +1595,11 @@ export default function App() {
       <div className="min-h-screen text-[#DCEBFA] flex flex-col">
         {/* Top Bar: Translucent Liquid Glass Header + Floating Glass Nav Dock */}
         <header className="sticky top-0 z-30 dm-glass-bar">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-6">
+          <div className="max-w-7xl mx-auto px-2.5 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-1.5 sm:gap-5">
             <button
               type="button"
               onClick={() => navigate('home')}
-              className="shrink-0 cursor-pointer min-h-[44px] flex items-center rounded-xl"
+              className="shrink-0 cursor-pointer min-h-[40px] flex items-center rounded-xl"
               aria-label={t.brandName}
             >
               <BrandLogo size="sm" />
@@ -1239,25 +1639,39 @@ export default function App() {
               })}
             </nav>
 
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <div className="flex items-center gap-0.5 sm:gap-2 shrink-0 min-w-0">
+              <button
+                type="button"
+                onClick={() => navigate('calendar')}
+                aria-label="Drama Calendar"
+                title="Calendar: Airing Schedules, Upcoming Dramas & Releases"
+                className={`lg:hidden h-9 w-9 sm:min-h-[44px] sm:min-w-[44px] rounded-full hover:bg-white/10 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                  screen === 'calendar'
+                    ? 'text-[#19BDF2] bg-[#19BDF2]/10'
+                    : 'text-[#8295AD] hover:text-[#19BDF2]'
+                }`}
+              >
+                <Calendar className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px]" />
+              </button>
+
               <button
                 type="button"
                 onClick={() => navigate('search')}
                 aria-label={t.nav.search}
-                className="min-h-[44px] min-w-[44px] rounded-full hover:bg-white/10 text-[#8295AD] hover:text-[#19BDF2] inline-flex items-center justify-center transition-colors cursor-pointer"
+                className="h-9 w-9 sm:min-h-[44px] sm:min-w-[44px] rounded-full hover:bg-white/10 text-[#8295AD] hover:text-[#19BDF2] inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
               >
-                <Search className="h-[18px] w-[18px]" />
+                <Search className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px]" />
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowNotifications((s) => !s)}
                 aria-label={t.sections.notifications}
-                className="relative min-h-[44px] min-w-[44px] rounded-full hover:bg-white/10 text-[#8295AD] hover:text-[#19BDF2] inline-flex items-center justify-center transition-colors cursor-pointer"
+                className="relative h-9 w-9 sm:min-h-[44px] sm:min-w-[44px] rounded-full hover:bg-white/10 text-[#8295AD] hover:text-[#19BDF2] inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
               >
-                <Bell className="h-[18px] w-[18px]" />
+                <Bell className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px]" />
                 {visibleNotifications.length > 0 && (
-                  <span className="absolute top-2.5 right-2.5 h-2 w-2 rounded-full bg-[#19BDF2] shadow-[0_0_8px_rgba(25,189,242,0.95)]" />
+                  <span className="absolute top-2 right-2 h-1.5 w-1.5 sm:h-2 sm:w-2 rounded-full bg-[#19BDF2] shadow-[0_0_8px_rgba(25,189,242,0.95)]" />
                 )}
               </button>
 
@@ -1266,7 +1680,7 @@ export default function App() {
                 onClick={() => navigate('my_list')}
                 aria-label={t.nav.myList}
                 title={t.nav.myList}
-                className="inline-flex min-h-[44px] min-w-[44px] sm:px-3.5 rounded-full border border-[#DCEBFA]/15 bg-[#101F38]/85 hover:border-[#19BDF2]/75 text-xs font-medium text-[#DCEBFA] items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                className="inline-flex h-9 w-9 sm:min-h-[44px] sm:w-auto sm:px-3.5 rounded-full border border-[#DCEBFA]/15 bg-[#101F38]/85 hover:border-[#19BDF2]/75 text-xs font-medium text-[#DCEBFA] items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
               >
                 <Bookmark className="h-3.5 w-3.5 text-[#19BDF2]" />
                 <span className="hidden sm:inline">{t.nav.myList}</span>
@@ -1275,10 +1689,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => navigate('profile')}
-                className="min-h-[44px] px-4 rounded-full dm-pill-cta font-bold text-xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                className="h-9 sm:min-h-[44px] px-2.5 sm:px-4 rounded-full dm-pill-cta font-bold text-[11px] sm:text-xs inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 cursor-pointer max-w-[118px] sm:max-w-[144px]"
               >
-                <User className="h-3.5 w-3.5" />
-                <span className="max-w-[110px] truncate">
+                <User className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" />
+                <span className="truncate">
                   {user.mode === 'registered' ? user.displayName : t.actions.signIn}
                 </span>
               </button>
@@ -1353,6 +1767,9 @@ export default function App() {
                 channels={channels}
                 watchlist={watchlist}
                 history={history}
+                rankings={rankings}
+                authToken={authToken}
+                isSignedIn={user.mode === 'registered'}
                 refreshingCatalog={refreshingCatalog}
                 onRefreshCatalog={handleManualRefreshCatalog}
                 onNavigate={navigate}
@@ -1405,15 +1822,14 @@ export default function App() {
                   c.genres.some((g) => selectedContent.genres.includes(g))
               )}
               isSaved={watchlist.some((w) => w.contentId === selectedContent.id)}
-              onBack={() =>
+              onBack={() => {
+                const origin = detailsOriginRef.current;
                 navigate(
-                  selectedContent.type === 'ost'
-                    ? 'osts'
-                    : selectedContent.type === 'drama'
-                      ? 'dramas'
-                      : 'movies'
-                )
-              }
+                  origin && origin !== 'drama_details' && origin !== 'movie_details' && origin !== 'player' && origin !== 'splash'
+                    ? origin
+                    : 'home'
+                );
+              }}
               onPlayContent={handlePlayContent}
               onPlayEpisode={handlePlayEpisode}
               onPlayPromo={handlePlayPromo}
@@ -1475,6 +1891,22 @@ export default function App() {
                 navigate('player');
               }}
             />
+          )}
+
+          {screen === 'calendar' && (
+            <Suspense
+              fallback={
+                <div className="min-h-[40vh] flex items-center justify-center text-sm text-[#8295AD]">
+                  Loading Calendar...
+                </div>
+              }
+            >
+              <SmartCalendarScreen
+                content={content}
+                authToken={authToken}
+                onOpenContent={handleOpenDetails}
+              />
+            </Suspense>
           )}
 
           {screen === 'upcoming_promos' && (
@@ -1568,9 +2000,10 @@ export default function App() {
                 if (wl) setWatchlist(wl);
                 if (hist) setHistory(hist);
                 navigate('home');
-                if (needsUsernameSetup || needsGoogleCustomUsername(authedUser)) {
+                if (needsGoogleCustomUsername(authedUser) && (needsUsernameSetup || !authedUser.customUsernameSet)) {
                   setShowUsernameModal('required');
                 } else {
+                  setShowUsernameModal('none');
                   showToast(`Welcome, ${authedUser.displayName}`);
                 }
               }}
@@ -1727,23 +2160,29 @@ export default function App() {
         )}
 
         {/* Custom Username Modal for Google Sign-In */}
-        {showUsernameModal !== 'none' && user.mode === 'registered' && user.uid && (
-          <UsernameSetupModal
-            user={user}
-            authToken={authToken}
-            allowClose={showUsernameModal === 'edit'}
-            onClose={() => setShowUsernameModal('none')}
-            onSaved={(newName) => {
-              setUser((prev) => ({
-                ...prev,
-                displayName: newName,
-                customUsernameSet: true,
-              }));
-              setShowUsernameModal('none');
-              showToast(`Welcome, ${newName}`);
-            }}
-          />
-        )}
+        {showUsernameModal !== 'none' &&
+          user.mode === 'registered' &&
+          user.uid &&
+          (showUsernameModal === 'edit' || needsGoogleCustomUsername(user)) && (
+            <UsernameSetupModal
+              user={user}
+              authToken={authToken}
+              allowClose={showUsernameModal === 'edit' || user.customUsernameSet === true}
+              onClose={() => setShowUsernameModal('none')}
+              onSaved={(newName, meta) => {
+                setUser((prev) => ({
+                  ...prev,
+                  displayName: newName,
+                  customUsernameSet: true,
+                  lastUsernameChangedAt: meta?.lastUsernameChangedAt ?? new Date().toISOString(),
+                  nextUsernameChangeAt: meta?.nextUsernameChangeAt,
+                  canChangeUsername: meta?.canChangeUsername ?? false,
+                }));
+                setShowUsernameModal('none');
+                showToast(`Welcome, ${newName}`);
+              }}
+            />
+          )}
       </div>
     </ErrorBoundary>
   );

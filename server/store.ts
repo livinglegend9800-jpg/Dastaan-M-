@@ -9,9 +9,13 @@ import type {
   NotificationItem,
   PromoCategory,
   PromoPlaylistSource,
+  SmartCollection,
   UpcomingPromo,
   UploadJobItem,
+  UrlHealthRecord,
+  UserNotificationRecord,
   UserPreferences,
+  UserRatingItem,
   WatchHistoryItem,
   WatchlistItem,
 } from '../src/types';
@@ -24,9 +28,14 @@ export interface StoredUser {
   emailVerified: boolean;
   authProvider?: 'custom' | 'firebase_google';
   customUsernameSet?: boolean;
+  lastUsernameChangedAt?: string;
   preferences: UserPreferences;
   watchlist: WatchlistItem[];
   history: WatchHistoryItem[];
+  ratings?: UserRatingItem[];
+  userNotifications?: UserNotificationRecord[];
+  lastActiveAt?: string;
+  lastInactivityReminderAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -70,8 +79,10 @@ export interface AppStoreData {
   bannerDramaIds: string[];
   appSettings: AppSettings;
   notifications: NotificationItem[];
+  collections?: SmartCollection[];
   auditLogs: AuditLogEntry[];
   uploadJobs: UploadJobItem[];
+  urlHealthChecks?: UrlHealthRecord[];
   analytics: {
     guestSessions: number;
     totalPlays: number;
@@ -80,6 +91,7 @@ export interface AppStoreData {
       episodeId?: string;
       title: string;
       isGuest: boolean;
+      viewerKey?: string;
       timestamp: string;
     }[];
   };
@@ -95,6 +107,23 @@ const AUTO_SYNC_JOBS_PATH = path.resolve(DATA_DIR, 'autosync-jobs.json');
 
 if (!STORE_PATH.startsWith(DATA_DIR + path.sep) || !SHADOW_STORE_PATH.startsWith(DATA_DIR + path.sep)) {
   throw new Error('Invalid store path resolution');
+}
+
+// Fast mtime/size-validated memory cache so repeated reads never re-parse multi-MB JSON files
+let storeCache: { data: AppStoreData; mtimeMs: number; size: number } | null = null;
+
+function readFileStatSafe(fp: string): { mtimeMs: number; size: number } | null {
+  try {
+    const st = fs.statSync(fp);
+    return st.isFile() ? { mtimeMs: st.mtimeMs, size: st.size } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoreFileStats(): { sizeBytes: number; mtimeMs: number } | null {
+  const st = readFileStatSafe(STORE_PATH);
+  return st ? { sizeBytes: st.size, mtimeMs: st.mtimeMs } : null;
 }
 
 export function getDataDirPath(): string {
@@ -254,8 +283,10 @@ export function migrateStoreData(parsed: Partial<AppStoreData>): AppStoreData {
       ...(parsed.appSettings || {}),
     },
     notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
+    collections: Array.isArray(parsed.collections) ? parsed.collections : [],
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
     uploadJobs: Array.isArray(parsed.uploadJobs) ? parsed.uploadJobs : [],
+    urlHealthChecks: Array.isArray(parsed.urlHealthChecks) ? parsed.urlHealthChecks : [],
     analytics: {
       ...DEFAULT_STORE.analytics,
       ...(parsed.analytics || {}),
@@ -383,6 +414,19 @@ function recoverStoreFromShadowOrBackups(): { data: AppStoreData; recoveredFrom:
   return { data: candidates[0].data, recoveredFrom: candidates[0].name };
 }
 
+export function loadStoreReadOnly(): AppStoreData {
+  const st = readFileStatSafe(STORE_PATH);
+  if (storeCache && st && storeCache.mtimeMs === st.mtimeMs && storeCache.size === st.size) {
+    return storeCache.data;
+  }
+  const loaded = loadStore();
+  const afterSt = readFileStatSafe(STORE_PATH);
+  if (afterSt) {
+    storeCache = { data: loaded, mtimeMs: afterSt.mtimeMs, size: afterSt.size };
+  }
+  return loaded;
+}
+
 export function loadStore(): AppStoreData {
   try {
     if (!fs.existsSync(DATA_DIR)) {
@@ -407,6 +451,10 @@ export function loadStore(): AppStoreData {
     const checked = validateStoreStructure(parsed);
     if (!checked.ok || !checked.data) {
       throw new Error(`Invalid primary store: ${checked.errors.join(' ')}`);
+    }
+    const currentSt = readFileStatSafe(STORE_PATH);
+    if (currentSt) {
+      storeCache = { data: checked.data, mtimeMs: currentSt.mtimeMs, size: currentSt.size };
     }
     const isPrimaryCatalogEmpty =
       checked.data.content.length === 0 &&
@@ -483,7 +531,11 @@ export function saveStore(
 
   // Zero-Data-Loss guard: refuse accidental domain-level wipes or massive unexplained catalog drops
   if (fs.existsSync(STORE_PATH)) {
-    const existing = tryReadValidStoreFromFile(STORE_PATH);
+    const stNow = readFileStatSafe(STORE_PATH);
+    const existing =
+      storeCache && stNow && storeCache.mtimeMs === stNow.mtimeMs && storeCache.size === stNow.size
+        ? storeCache.data
+        : tryReadValidStoreFromFile(STORE_PATH);
     if (existing) {
       const hadRecords =
         existing.users.length > 0 ||
@@ -515,8 +567,11 @@ export function saveStore(
           Boolean(existing.adminCredential?.passwordHash) &&
           !normalized.adminCredential?.passwordHash;
         const massiveContentDrop =
-          existing.content.length >= 5 &&
-          normalized.content.length < Math.ceil(existing.content.length * 0.2);
+          existing.content.length >= 10 &&
+          normalized.content.length < Math.ceil(existing.content.length * 0.75);
+        const massiveEpisodeDrop =
+          existing.episodes.length >= 100 &&
+          normalized.episodes.length < Math.ceil(existing.episodes.length * 0.75);
 
         if (
           droppedContentToZero ||
@@ -525,10 +580,11 @@ export function saveStore(
           droppedChannelsToZero ||
           droppedPromoSourcesToZero ||
           droppedAdminCred ||
-          massiveContentDrop
+          massiveContentDrop ||
+          massiveEpisodeDrop
         ) {
           throw new Error(
-            'DLP Guard blocked an unexpected catalog/settings wipe without explicit delete or restore confirmation.'
+            `DLP Guard blocked an unexpected catalog/episode drop (content ${existing.content.length} -> ${normalized.content.length}, episodes ${existing.episodes.length} -> ${normalized.episodes.length}). Pass explicit delete/restore confirmation to proceed.`
           );
         }
       }
@@ -557,25 +613,30 @@ export function saveStore(
     ? JSON.stringify(normalized)
     : JSON.stringify(normalized, null, 2);
 
-  // Verify JSON parses cleanly before writing
-  JSON.parse(serialized);
-  fs.writeFileSync(tmpPath, serialized, 'utf8');
+  const buf = Buffer.from(serialized, 'utf8');
+  const expectedSha = crypto.createHash('sha256').update(buf).digest('hex');
+  fs.writeFileSync(tmpPath, buf);
   const writtenStat = fs.statSync(tmpPath);
-  if (!writtenStat.isFile() || writtenStat.size === 0) {
-    throw new Error('DLP verification failed: temporary store write produced empty file.');
+  if (!writtenStat.isFile() || writtenStat.size !== buf.length || writtenStat.size === 0) {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw new Error('DLP verification failed: temporary store write size mismatch.');
   }
-  JSON.parse(fs.readFileSync(tmpPath, 'utf8'));
+  const verifySha = crypto.createHash('sha256').update(fs.readFileSync(tmpPath)).digest('hex');
+  if (verifySha !== expectedSha) {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw new Error('DLP verification failed: SHA-256 mismatch before atomic rename.');
+  }
   fs.renameSync(tmpPath, STORE_PATH);
 
-  // Read-back verification on live store file
-  const verifiedBack = tryReadValidStoreFromFile(STORE_PATH);
-  if (!verifiedBack) {
+  const finalStat = readFileStatSafe(STORE_PATH);
+  if (!finalStat || finalStat.size !== buf.length) {
     throw new Error('DLP read-back verification failed after atomic store save.');
   }
+  storeCache = { data: normalized, mtimeMs: finalStat.mtimeMs, size: finalStat.size };
 
   if (!options?.skipAutoBackupHook && afterStoreSaveHook) {
     try {
-      afterStoreSaveHook(verifiedBack);
+      afterStoreSaveHook(normalized);
     } catch {
       // non-fatal post-save hook error
     }
@@ -583,7 +644,7 @@ export function saveStore(
 
   if (catalogChangeHook) {
     try {
-      catalogChangeHook(verifiedBack);
+      catalogChangeHook(normalized);
     } catch {
       // non-fatal live broadcast hook error
     }

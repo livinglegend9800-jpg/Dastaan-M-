@@ -17,7 +17,272 @@ const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const VARIANTS_DIR = path.resolve(MEDIA_DIR, '.variants');
 const LOCAL_MEDIA_URL_PREFIX = '/api/media/files/';
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_LOCAL_MEDIA_FILES = 2500;
+const MAX_LOCAL_MEDIA_FILES = (() => {
+  const parsed = Number.parseInt(process.env.DASTAAN_MAX_LOCAL_MEDIA_FILES || '', 10);
+  return Number.isFinite(parsed) && parsed >= 500 ? parsed : 10000;
+})();
+export const MAX_LOCAL_MEDIA_BYTES = (() => {
+  const parsedMb = Number.parseInt(process.env.DASTAAN_MAX_LOCAL_MEDIA_MB || '', 10);
+  const mb = Number.isFinite(parsedMb) && parsedMb >= 20 ? parsedMb : 120;
+  return mb * 1024 * 1024;
+})();
+
+let mediaStatsCache: { bytes: number; fileCount: number; measuredAt: number } | null = null;
+
+export function getLocalMediaCacheStats(force = false): {
+  bytes: number;
+  fileCount: number;
+  capBytes: number;
+  atCap: boolean;
+} {
+  const now = Date.now();
+  if (!force && mediaStatsCache && now - mediaStatsCache.measuredAt < 15_000) {
+    return {
+      bytes: mediaStatsCache.bytes,
+      fileCount: mediaStatsCache.fileCount,
+      capBytes: MAX_LOCAL_MEDIA_BYTES,
+      atCap:
+        mediaStatsCache.bytes >= MAX_LOCAL_MEDIA_BYTES ||
+        mediaStatsCache.fileCount >= MAX_LOCAL_MEDIA_FILES,
+    };
+  }
+  let bytes = 0;
+  let fileCount = 0;
+  const walk = (dir: string) => {
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const e of entries) {
+        const fp = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          walk(fp);
+        } else if (e.isFile()) {
+          try {
+            bytes += fs.statSync(fp).size;
+            fileCount += 1;
+          } catch {
+            // ignore transient file
+          }
+        }
+      }
+    } catch {
+      // ignore missing dir
+    }
+  };
+  walk(MEDIA_DIR);
+  mediaStatsCache = { bytes, fileCount, measuredAt: now };
+  return {
+    bytes,
+    fileCount,
+    capBytes: MAX_LOCAL_MEDIA_BYTES,
+    atCap: bytes >= MAX_LOCAL_MEDIA_BYTES || fileCount >= MAX_LOCAL_MEDIA_FILES,
+  };
+}
+
+export function isLocalMediaCacheAtCap(): boolean {
+  return getLocalMediaCacheStats().atCap;
+}
+
+export function invalidateLocalMediaStatsCache(): void {
+  mediaStatsCache = null;
+}
+
+export function collectReferencedLocalMediaFilenames(store: AppStoreData): Set<string> {
+  const refs = new Set<string>();
+  const addRef = (url?: string) => {
+    const fname = extractLocalMediaFilename(url);
+    if (fname) refs.add(fname);
+  };
+  for (const item of store.content || []) {
+    addRef(item.posterUrl);
+    addRef(item.backdropUrl);
+    for (const m of item.cast || []) addRef(m.imageUrl);
+  }
+  for (const ep of store.episodes || []) addRef(ep.thumbnailUrl);
+  for (const p of store.promos || []) addRef(p.thumbnailUrl);
+  for (const ch of store.channels || []) addRef(ch.logoUrl);
+  return refs;
+}
+
+export interface MediaCacheCleanupReport {
+  dryRun: boolean;
+  bytesBefore: number;
+  bytesAfter: number;
+  mbBefore: number;
+  mbAfter: number;
+  mbFreed: number;
+  capMb: number;
+  filesBefore: number;
+  filesAfter: number;
+  removedTempFiles: number;
+  removedVariantFiles: number;
+  removedOrphanFiles: number;
+  removedDuplicateFiles: number;
+  preservedReferencedFiles: number;
+  withinCapAfter: boolean;
+}
+
+/**
+ * Safely cleans temporary cached files, regenerable resized variants, orphaned unreferenced
+ * files, and duplicate unreferenced copies from data/media/ using LRU order.
+ * NEVER deletes database records, episode records, playlist URLs, backups, or referenced live assets.
+ */
+export function cleanupLocalMediaCache(
+  store: AppStoreData,
+  options?: { maxBytes?: number; dryRun?: boolean }
+): MediaCacheCleanupReport {
+  const maxBytes = Math.max(20 * 1024 * 1024, options?.maxBytes ?? MAX_LOCAL_MEDIA_BYTES);
+  const dryRun = Boolean(options?.dryRun);
+  const referenced = collectReferencedLocalMediaFilenames(store);
+  const before = getLocalMediaCacheStats(true);
+
+  let bytesCurrent = before.bytes;
+  let removedTempFiles = 0;
+  let removedVariantFiles = 0;
+  let removedOrphanFiles = 0;
+  let removedDuplicateFiles = 0;
+
+  const unlinkSafe = (fp: string, size: number, allowedRoot: string): boolean => {
+    const resolved = path.resolve(fp);
+    if (!resolved.startsWith(allowedRoot + path.sep)) return false;
+    if (!dryRun) {
+      try {
+        fs.unlinkSync(resolved);
+      } catch {
+        return false;
+      }
+    }
+    bytesCurrent = Math.max(0, bytesCurrent - size);
+    return true;
+  };
+
+  interface FileEntry {
+    filePath: string;
+    name: string;
+    size: number;
+    atimeMs: number;
+  }
+
+  const readEntries = (dir: string): FileEntry[] => {
+    const out: FileEntry[] = [];
+    if (!fs.existsSync(dir)) return out;
+    try {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!e.isFile()) continue;
+        const fp = path.join(dir, e.name);
+        try {
+          const st = fs.statSync(fp);
+          out.push({
+            filePath: fp,
+            name: e.name,
+            size: st.size,
+            atimeMs: Math.min(st.atimeMs || st.mtimeMs, st.mtimeMs),
+          });
+        } catch {
+          // ignore transient file
+        }
+      }
+    } catch {
+      // ignore missing dir
+    }
+    return out;
+  };
+
+  // Pass 1: Remove leftover temporary files (*.tmp, *.r2tmp, *.opt.*) in media/ and .variants/
+  for (const dir of [MEDIA_DIR, VARIANTS_DIR]) {
+    for (const f of readEntries(dir)) {
+      if (/\.(tmp|r2tmp)$/i.test(f.name) || /\.opt\.\d+\./i.test(f.name)) {
+        if (unlinkSafe(f.filePath, f.size, MEDIA_DIR)) {
+          removedTempFiles += 1;
+        }
+      }
+    }
+  }
+
+  // Pass 2: Remove orphaned unreferenced base files (LRU first — always safe since zero live references)
+  const baseEntries = readEntries(MEDIA_DIR);
+  const unreferencedOrphans = baseEntries
+    .filter((f) => !referenced.has(f.name))
+    .sort((a, b) => a.atimeMs - b.atimeMs);
+
+  // Deduplicate exact-content unreferenced files first regardless of cap
+  const refHashes = new Set<string>();
+  for (const f of baseEntries) {
+    if (!referenced.has(f.name)) continue;
+    try {
+      const h = crypto.createHash('sha256').update(fs.readFileSync(f.filePath)).digest('hex');
+      refHashes.add(h);
+    } catch {
+      // ignore unreadable file
+    }
+  }
+
+  const remainingOrphans: FileEntry[] = [];
+  for (const f of unreferencedOrphans) {
+    let isDup = false;
+    try {
+      const h = crypto.createHash('sha256').update(fs.readFileSync(f.filePath)).digest('hex');
+      if (refHashes.has(h)) {
+        isDup = true;
+      } else {
+        refHashes.add(h);
+      }
+    } catch {
+      // ignore unreadable file
+    }
+    if (isDup) {
+      if (unlinkSafe(f.filePath, f.size, MEDIA_DIR)) {
+        removedDuplicateFiles += 1;
+      }
+    } else {
+      remainingOrphans.push(f);
+    }
+  }
+
+  // Evict remaining unreferenced orphans (oldest first) when above cap
+  for (const f of remainingOrphans) {
+    if (bytesCurrent <= maxBytes) break;
+    if (unlinkSafe(f.filePath, f.size, MEDIA_DIR)) {
+      removedOrphanFiles += 1;
+    }
+  }
+
+  // Pass 3: If still above cap, evict regenerable resized cached variants (LRU first)
+  if (bytesCurrent > maxBytes) {
+    const variantEntries = readEntries(VARIANTS_DIR).sort((a, b) => a.atimeMs - b.atimeMs);
+    for (const f of variantEntries) {
+      if (bytesCurrent <= maxBytes) break;
+      if (unlinkSafe(f.filePath, f.size, VARIANTS_DIR)) {
+        removedVariantFiles += 1;
+      }
+    }
+  }
+
+  if (!dryRun) {
+    invalidateLocalMediaStatsCache();
+  }
+  const after = dryRun
+    ? { bytes: bytesCurrent, fileCount: before.fileCount - removedTempFiles - removedDuplicateFiles - removedOrphanFiles - removedVariantFiles }
+    : getLocalMediaCacheStats(true);
+
+  const freedBytes = Math.max(0, before.bytes - after.bytes);
+  return {
+    dryRun,
+    bytesBefore: before.bytes,
+    bytesAfter: after.bytes,
+    mbBefore: Number((before.bytes / (1024 * 1024)).toFixed(2)),
+    mbAfter: Number((after.bytes / (1024 * 1024)).toFixed(2)),
+    mbFreed: Number((freedBytes / (1024 * 1024)).toFixed(2)),
+    capMb: Number((maxBytes / (1024 * 1024)).toFixed(0)),
+    filesBefore: before.fileCount,
+    filesAfter: after.fileCount,
+    removedTempFiles,
+    removedVariantFiles,
+    removedOrphanFiles,
+    removedDuplicateFiles,
+    preservedReferencedFiles: referenced.size,
+    withinCapAfter: after.bytes <= maxBytes,
+  };
+}
 
 const ALLOWED_IMAGE_MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -451,13 +716,10 @@ export async function saveRemoteImageToLocalStorage(
 
   const task = (async (): Promise<string> => {
     ensureMediaDir();
-    try {
-      const existingCount = fs.readdirSync(MEDIA_DIR).length;
-      if (existingCount >= MAX_LOCAL_MEDIA_FILES) {
-        return effectiveUrl;
-      }
-    } catch {
-      // ignore dir count failure
+    // Never download additional remote images once local disk cache hits its byte/file cap.
+    // Already-cached files remain intact; new images fall back cleanly to their verified CDN URL.
+    if (getLocalMediaCacheStats().atCap) {
+      return effectiveUrl;
     }
     const candidates = getCandidateOriginalImageUrls(effectiveUrl);
 

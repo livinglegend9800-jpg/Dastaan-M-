@@ -21,6 +21,7 @@ import {
   type VerifiedMetadataResult,
 } from './metadata';
 import {
+  classifyEpisodeConfidence,
   classifyYouTubePlaylistTitle,
   discoverChannelDramaPlaylists,
   enrichPlaylistPublishedDates,
@@ -41,12 +42,12 @@ import {
   withStoreLock,
 } from './store';
 
-export const PROMO_INITIAL_CUTOFF_DATE = '2026-12-11';
+export const PROMO_INITIAL_CUTOFF_DATE = '2026-12-15';
 export const ON_AIR_RECENCY_DAYS = 30;
-const RECENT_EP_CACHE_BATCH_SIZE = 4;
-const DISCOVERY_CONCURRENCY = 3;
-const WORKER_CONCURRENCY = 3;
-const MOVIE_METADATA_CONCURRENCY = 3;
+const RECENT_EP_CACHE_BATCH_SIZE = 6;
+const DISCOVERY_CONCURRENCY = 5;
+const WORKER_CONCURRENCY = 5;
+const MOVIE_METADATA_CONCURRENCY = 5;
 
 export interface CompleteAutoSyncDramaResult {
   dramaId: string;
@@ -260,18 +261,44 @@ function updateJobTelemetry(job: CompleteAutoSyncJobState) {
     (job.newEpisodesAdded || 0);
 }
 
-export function isPromoPublishedOnOrAfterCutoff(publishedAt?: string): boolean {
-  if (!publishedAt || typeof publishedAt !== 'string') return false;
-  const trimmed = publishedAt.trim();
-  const isoDateMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
-  if (isoDateMatch) {
-    return isoDateMatch[1] >= PROMO_INITIAL_CUTOFF_DATE;
+export function isMoviePromoOrClipTitle(title: string, description = ''): boolean {
+  const t = String(title || '').trim();
+  const d = String(description || '').trim();
+  if (!t) return false;
+  if (
+    /\b(promo|trailer|teaser|first\s*look|coming\s*soon|behind\s*the\s*scenes|bts|glimpse|sneak\s*peek|highlights?|best\s*moments?|making\s*of)\b/i.test(t) ||
+    /\b(romantic\s+scenes?|comedy\s+scenes?|emotional\s+scenes?|sad\s+scenes?|funny\s+scenes?|best\s+scenes?|fight\s+scenes?|entry\s+scene|last\s+scene)\b/i.test(t) ||
+    /\b(tonight|tomorrow|this\s+(?:saturday|sunday|friday|monday|tuesday|wednesday|thursday|weekend)|second\s+day\s+of\s+eid)\b.*\b(at\s+\d{1,2}[:.]\d{2}|only\s+on)\b/i.test(t) ||
+    /\b(saturday|sunday|friday)\s+at\s+\d{1,2}[:.]\d{2}\s*(?:a\.?m\.?|p\.?m\.?)\s+only\s+on\b/i.test(t) ||
+    /\bwatch\s+this\s+weekend\b/i.test(t) ||
+    /\btelefilm\b.+\bis\s+ready\s+with\b/i.test(t) ||
+    /\bpromo\b/i.test(d.slice(0, 120))
+  ) {
+    return true;
   }
+  return false;
+}
+
+export function extractVerifiedIsoDate(publishedAt?: string): string | null {
+  if (!publishedAt || typeof publishedAt !== 'string') return null;
+  const trimmed = publishedAt.trim();
+  if (!trimmed) return null;
+  const isoDateMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoDateMatch) return isoDateMatch[1];
   const ms = Date.parse(trimmed);
-  if (Number.isNaN(ms)) return false;
-  const isoDay = new Date(ms).toISOString().slice(0, 10);
+  if (Number.isNaN(ms)) return null;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function isPromoPublishedAfterCutoff(publishedAt?: string): boolean {
+  const isoDay = extractVerifiedIsoDate(publishedAt);
+  if (!isoDay) return false;
+  // Inclusive cutoff: eligible only on or after December 15, 2026
   return isoDay >= PROMO_INITIAL_CUTOFF_DATE;
 }
+
+// Keep alias export enforcing inclusive >= 2026-12-15 cutoff
+export const isPromoPublishedOnOrAfterCutoff = isPromoPublishedAfterCutoff;
 
 export function getLatestEpisodeDate(episodeDates?: string[]): string | undefined {
   const validDates = (episodeDates || [])
@@ -893,7 +920,7 @@ async function runAutoSyncJobLoop(
               : task.playlistKind === 'ost'
                 ? 'Syncing OST playlists & soundtracks...'
                 : task.playlistKind === 'promo'
-                  ? `Syncing Upcoming Promos (>= ${PROMO_INITIAL_CUTOFF_DATE})...`
+                  ? `Syncing Upcoming Promos (> ${PROMO_INITIAL_CUTOFF_DATE})...`
                   : 'Syncing complete Drama playlists...';
 
           try {
@@ -962,7 +989,7 @@ async function runAutoSyncJobLoop(
                 })
             );
 
-            // A. PROMO PLAYLIST BRANCH (>= 2026-12-11 strict cutoff)
+            // A. PROMO PLAYLIST BRANCH (inclusive >= 2026-12-15 cutoff; undated -> needs review)
             if (effectiveKind === 'promo') {
               await enrichPlaylistPublishedDates(cleanItems, {
                 playlistId: task.playlistId || plResult.playlistId,
@@ -983,10 +1010,12 @@ async function runAutoSyncJobLoop(
               await withStoreLock(() => {
                 const store = loadStore();
                 for (const item of cleanItems) {
-                  if (!isPromoPublishedOnOrAfterCutoff(item.publishedAt)) {
+                  const verifiedDate = extractVerifiedIsoDate(item.publishedAt);
+                  if (verifiedDate && verifiedDate < PROMO_INITIAL_CUTOFF_DATE) {
                     skippedOldCount += 1;
                     continue;
                   }
+                  const hasVerifiedDate = Boolean(verifiedDate);
                   const playUrl = item.directMediaUrl || item.embedUrl;
                   const isDupPromo = store.promos.some(
                     (p) =>
@@ -1038,8 +1067,15 @@ async function runAutoSyncJobLoop(
                     releaseDate: undefined,
                     releaseDateConfirmed: false,
                     releaseStatus: 'upcoming',
-                    verificationStatus: publishNewDramas ? 'approved' : 'pending_verification',
-                    isPublished: publishNewDramas,
+                    ...(hasVerifiedDate
+                      ? {}
+                      : {
+                          classificationUncertain: true,
+                          classificationReason: `Missing verified original publication date — queued for Owner review (cutoff: ${PROMO_INITIAL_CUTOFF_DATE}).`,
+                        }),
+                    verificationStatus: hasVerifiedDate && publishNewDramas ? 'approved' : 'pending_verification',
+                    publicationStatus: hasVerifiedDate && publishNewDramas ? 'published' : 'pending_publication',
+                    isPublished: hasVerifiedDate && publishNewDramas,
                     sourceReference: item.watchUrl || task.playlistUrl,
                     updatedAt: ts,
                   };
@@ -1356,9 +1392,15 @@ async function runAutoSyncJobLoop(
               await withStoreLock(() => {
                 const store = loadStore();
                 for (const item of cleanItems) {
+                  if (isMoviePromoOrClipTitle(item.title, item.description || '')) {
+                    continue;
+                  }
                   const movieTitle = (
                     cleanMovieTitleFromVideoTitle(item.title) || item.title
                   ).slice(0, 200);
+                  if (isMoviePromoOrClipTitle(movieTitle)) {
+                    continue;
+                  }
                   const normMovieTitle = normalizeMediaTitle(movieTitle);
                   const playUrl = item.directMediaUrl || item.embedUrl;
                   const playKind: MediaSourceConfig['kind'] =
@@ -1735,20 +1777,46 @@ async function runAutoSyncJobLoop(
               syncedDramaIds.add(drama.id);
 
               const existingEps = store.episodes.filter((e) => e.contentId === drama!.id);
-              let maxEpNum = existingEps.reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0);
+              const existingByUrl = new Map<string, Episode>();
+              const existingByTitle = new Map<string, Episode>();
+              const existingByVideoId = new Map<string, Episode>();
+              let maxEpNum = 0;
+              for (const ep of existingEps) {
+                if ((ep.episodeNumber || 0) > maxEpNum) maxEpNum = ep.episodeNumber || 0;
+                const url = ep.source?.url || '';
+                if (url) {
+                  existingByUrl.set(url, ep);
+                  const vidMatch = url.match(/(?:embed\/|v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+                  if (vidMatch) existingByVideoId.set(vidMatch[1], ep);
+                }
+                const normTitle = ep.title.trim().toLowerCase();
+                if (normTitle) existingByTitle.set(normTitle, ep);
+              }
+
               let newEpCount = 0;
               let updEpCount = 0;
               let dupCount = 0;
               const epsToPersistThumb: Episode[] = [];
 
               for (const item of cleanItems) {
+                // Multi-signal episode confidence guard: skip short/ambiguous clips instead of inflating episode counts
+                const confidence = classifyEpisodeConfidence({
+                  title: item.title,
+                  durationSeconds: item.durationSeconds,
+                  playlistMode: 'drama',
+                });
+                if (confidence !== 'episode') {
+                  dupCount += 1;
+                  continue;
+                }
+
                 const playUrl = item.directMediaUrl || item.embedUrl;
-                const matchEp = existingEps.find(
-                  (ep) =>
-                    (item.videoId && ep.source?.url?.includes(item.videoId)) ||
-                    ep.source?.url === playUrl ||
-                    ep.title.trim().toLowerCase() === item.title.trim().toLowerCase()
-                );
+                const normItemTitle = item.title.trim().toLowerCase();
+                const matchEp =
+                  (item.videoId ? existingByVideoId.get(item.videoId) : undefined) ||
+                  (playUrl ? existingByUrl.get(playUrl) : undefined) ||
+                  (normItemTitle ? existingByTitle.get(normItemTitle) : undefined);
+
                 if (matchEp) {
                   let changed = false;
                   if (!matchEp.thumbnailUrl && item.thumbnailUrl) {
@@ -1781,6 +1849,9 @@ async function runAutoSyncJobLoop(
                 epsToPersistThumb.push(createdEp);
                 store.episodes.push(createdEp);
                 existingEps.push(createdEp);
+                if (item.videoId) existingByVideoId.set(item.videoId, createdEp);
+                if (playUrl) existingByUrl.set(playUrl, createdEp);
+                if (normItemTitle) existingByTitle.set(normItemTitle, createdEp);
                 newEpCount += 1;
               }
 

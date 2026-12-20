@@ -28,6 +28,7 @@ import type { Translations } from '../i18n';
 import { buildResponsiveMediaUrl } from '../utils/mediaUrl';
 import type {
   AppScreen,
+  CatalogRankings,
   Episode,
   LiveChannel,
   MediaContent,
@@ -93,6 +94,9 @@ interface HomeScreenProps {
   channels: LiveChannel[];
   watchlist: WatchlistItem[];
   history: WatchHistoryItem[];
+  rankings?: CatalogRankings | null;
+  authToken?: string | null;
+  isSignedIn?: boolean;
   refreshingCatalog?: boolean;
   onRefreshCatalog?: () => void;
   onNavigate: (screen: AppScreen) => void;
@@ -113,11 +117,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   channels,
   watchlist,
   history,
+  rankings,
+  authToken,
+  isSignedIn = false,
   refreshingCatalog = false,
   onRefreshCatalog,
   onNavigate,
   onPlayContent,
-  onPlayEpisode,
   onPlayChannel,
   onPlayPromo,
   onDetails,
@@ -127,6 +133,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [featuredIdx, setFeaturedIdx] = useState(0);
   const [heroPaused, setHeroPaused] = useState(false);
   const [selectedOstChannel, setSelectedOstChannel] = useState<string>('all');
+  const [heroPosterAspectMap, setHeroPosterAspectMap] = useState<Record<string, 'landscape' | 'portrait'>>({});
+  const [personalRecs, setPersonalRecs] = useState<MediaContent[]>([]);
 
   const featuredList = useMemo(() => {
     if (Array.isArray(bannerDramaIds) && bannerDramaIds.length > 0) {
@@ -169,50 +177,134 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     [content]
   );
 
-  // 3. ON AIR Dramas (strictly releaseStatus === 'on_air')
-  const onAirDramas = useMemo(
+  // Fetch strictly user-isolated personalized recommendations from backend
+  useEffect(() => {
+    if (!isSignedIn || !authToken) {
+      setPersonalRecs([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/recommendations?limit=15', {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        const json = await safeParseJson<{
+          personalized?: boolean;
+          recommendedForYou?: MediaContent[];
+        }>(res);
+        if (!cancelled && json.ok && json.data?.personalized && Array.isArray(json.data.recommendedForYou)) {
+          setPersonalRecs(json.data.recommendedForYou.slice(0, 15));
+        } else if (!cancelled) {
+          setPersonalRecs([]);
+        }
+      } catch {
+        if (!cancelled) setPersonalRecs([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isSignedIn, authToken]);
+
+  // 2. Continue Watching (user's own unfinished content only, strictly isolated)
+  const continueItems = useMemo(
     () =>
-      dramas
-        .filter((d) => d.releaseStatus === 'on_air')
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-    [dramas]
+      [...history]
+        .filter((h) => !h.completed && h.progressSeconds > 0)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 15),
+    [history]
   );
 
-  // 5. Movies (~10 ranked by recency & popularity)
-  const homeMovies = useMemo(
+  // 3. Trending Now (ONLY genuine recent viewing activity — NEVER fabricated or arbitrary!)
+  const trendingNow = useMemo(() => {
+    const rankScore = new Map([
+      ...(rankings?.trendingDramas || []).map((r) => [r.id, r.score] as const),
+      ...(rankings?.trendingMovies || []).map((r) => [r.id, r.score] as const),
+    ]);
+    return moviesAndDramas
+      .filter((c) => {
+        const score = rankScore.get(c.id) ?? c.trendingScore ?? 0;
+        const recent = c.recentViews7d || 0;
+        return score > 0 || recent > 0;
+      })
+      .sort((a, b) => {
+        const sA = rankScore.get(a.id) ?? a.trendingScore ?? 0;
+        const sB = rankScore.get(b.id) ?? b.trendingScore ?? 0;
+        if (sB !== sA) return sB - sA;
+        if ((b.recentViews7d || 0) !== (a.recentViews7d || 0)) {
+          return (b.recentViews7d || 0) - (a.recentViews7d || 0);
+        }
+        return (b.viewCount || 0) - (a.viewCount || 0);
+      })
+      .slice(0, 15);
+  }, [moviesAndDramas, rankings]);
+
+  // 4. Most Viewed (ONLY genuine actual viewCount > 0 — dramas & movies only)
+  const mostViewed = useMemo(() => {
+    return moviesAndDramas
+      .filter((c) => (c.viewCount || 0) > 0)
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0))
+      .slice(0, 15);
+  }, [moviesAndDramas]);
+
+  // 5. Geo Classics (verified Geo TV / Geo Entertainment dramas only)
+  const geoClassics = useMemo(() => {
+    return dramas
+      .filter((d) => /\bgeo\b|harpal\s*geo/i.test(d.channelOrStudio || ''))
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.releaseYear || 0) - (a.releaseYear || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 15);
+  }, [dramas]);
+
+  // 6. Green TV Specials (verified Green Entertainment dramas only)
+  const greenSpecials = useMemo(() => {
+    return dramas
+      .filter((d) => /\bgreen\b/i.test(d.channelOrStudio || ''))
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 15);
+  }, [dramas]);
+
+  // 8. Movies ONLY (exclude any movie promos, telefilm broadcast announcements, scene clips, trailers, teasers, or shorts)
+  const MOVIE_PROMO_EXCLUDE_RE =
+    /\b(promo|trailer|teaser|first\s*look|coming\s*soon|behind\s*the\s*scenes|bts|shorts|best\s*moment|highlight|ost\s*video|romantic\s+scenes?|comedy\s+scenes?|emotional\s+scenes?|sad\s+scenes?|funny\s+scenes?|best\s+scenes?|watch\s+this\s+weekend)\b|\b(tonight|tomorrow|saturday|sunday|friday|weekend)\s+at\s+\d{1,2}[:.]\d{2}\b|\btelefilm\b.+\bis\s+ready\s+with\b/i;
+  const homeMovies = useMemo(() => {
+    return movies
+      .filter((m) => !MOVIE_PROMO_EXCLUDE_RE.test(m.title || ''))
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 15);
+  }, [movies]);
+
+  // 10. Split Promo Sections (Upcoming Drama Promos vs Upcoming Episode Promos, >= 2026-12-15 inclusive)
+  const PROMO_CUTOFF = '2026-12-15';
+  const eligiblePromos = useMemo(
     () =>
-      [...movies]
-        .sort((a, b) => {
-          const scoreA = (a.viewCount || 0) + (a.isTrending ? 5000 : 0);
-          const scoreB = (b.viewCount || 0) + (b.isTrending ? 5000 : 0);
-          if (scoreB !== scoreA) return scoreB - scoreA;
-          return b.updatedAt.localeCompare(a.updatedAt);
-        })
-        .slice(0, 10),
-    [movies]
+      promos.filter((p) => {
+        const d = typeof p.publishedAt === 'string' ? p.publishedAt.trim().slice(0, 10) : '';
+        return /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= PROMO_CUTOFF;
+      }),
+    [promos]
   );
 
-  // 6. Promos (newest promos first from all configured channel playlists)
-  const homePromos = useMemo(() => {
-    return [...promos]
+  const upcomingDramaPromos = useMemo(() => {
+    return [...eligiblePromos]
+      .filter((p) => p.promoCategory === 'upcoming_drama')
       .sort((a, b) =>
         (b.publishedAt || b.updatedAt || '').localeCompare(a.publishedAt || a.updatedAt || '')
       )
-      .slice(0, 6);
-  }, [promos]);
+      .slice(0, 12);
+  }, [eligiblePromos]);
 
-  // 4. Trending Dramas (~10 ranked by views, trending flag, and recency)
-  const trendingDramas = useMemo(() => {
-    const scored = [...dramas].sort((a, b) => {
-      const scoreA = (a.viewCount || 0) + (a.isTrending ? 5000 : 0);
-      const scoreB = (b.viewCount || 0) + (b.isTrending ? 5000 : 0);
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      return b.updatedAt.localeCompare(a.updatedAt);
-    });
-    return scored.slice(0, 10);
-  }, [dramas]);
+  const upcomingEpisodePromos = useMemo(() => {
+    return [...eligiblePromos]
+      .filter((p) => p.promoCategory !== 'upcoming_drama')
+      .sort((a, b) =>
+        (b.publishedAt || b.updatedAt || '').localeCompare(a.publishedAt || a.updatedAt || '')
+      )
+      .slice(0, 12);
+  }, [eligiblePromos]);
 
-  // 5. OST Channels + Filtered OST Playlists
+  // 11. OST Channels + Filtered OST Playlists
   const ostChannels = useMemo(() => {
     const set = new Set<string>();
     for (const o of osts) {
@@ -229,7 +321,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     [osts, selectedOstChannel]
   );
 
-  // 6. Recently Added Complete Playlists (~10 newest finished/complete dramas & movies)
   const epCountsByContentId = useMemo(() => {
     const counts = new Map<string, number>();
     for (const ep of episodes) {
@@ -238,102 +329,39 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     return counts;
   }, [episodes]);
 
-  const recentlyAdded = useMemo(() => {
-    const completePool = moviesAndDramas.filter((c) => {
-      if (c.type === 'movie') return Boolean(c.source?.url || c.source?.cloudflareVideoId);
-      const epCount = epCountsByContentId.get(c.id) || 0;
-      return c.releaseStatus === 'finished' || epCount >= 1;
-    });
-    const sourcePool = completePool.length > 0 ? completePool : moviesAndDramas;
-    return [...sourcePool]
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 10);
-  }, [moviesAndDramas, epCountsByContentId]);
-
-  // 7. Recommended For You
-  const recommended = useMemo(() => {
-    const flagged = moviesAndDramas.filter((c) => c.isRecommended);
-    const pool = flagged.length > 0 ? flagged : moviesAndDramas;
-    const shownIds = new Set([
-      ...onAirDramas.slice(0, 4).map((d) => d.id),
-      ...trendingDramas.slice(0, 4).map((d) => d.id),
-    ]);
-    const deduped = pool.filter((c) => !shownIds.has(c.id));
-    return (deduped.length >= 4 ? deduped : pool).slice(0, 10);
-  }, [moviesAndDramas, onAirDramas, trendingDramas]);
-
-  // 8. Latest Episodes (Drama episodes ONLY — never OST tracks)
-  const latestEpisodes = useMemo(() => {
-    const dramaEps = episodes.filter((ep) => {
-      const parent = contentById.get(ep.contentId);
-      return !parent || parent.type === 'drama';
-    });
-    return [...dramaEps].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 8);
-  }, [episodes, contentById]);
-
-  const continueItems = useMemo(
-    () =>
-      [...history]
-        .filter((h) => !h.completed && h.progressSeconds > 0)
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-        .slice(0, 6),
-    [history]
-  );
-
   const hasAnyCatalog = content.length > 0 || channels.length > 0 || promos.length > 0;
 
   return (
     <div className="space-y-9 sm:space-y-12 animate-dm-fade-up">
-      {/* 1. Main Home Banner Carousel */}
+      {/* 1. VIP Main Home Banner Carousel (Atmospheric Liquid Blue Backdrop + Large Uncropped Poster) */}
       {activeHero ? (
         <section
           onMouseEnter={() => setHeroPaused(true)}
           onMouseLeave={() => setHeroPaused(false)}
-          className="relative rounded-3xl overflow-hidden bg-[radial-gradient(ellipse_at_top_right,#173161_0%,#0A1930_55%,#071426_100%)] border border-[#0EA5E9]/30 shadow-[0_0_40px_rgba(14,165,233,0.14)] min-h-[360px] sm:min-h-[440px] flex items-end"
+          className="relative rounded-3xl overflow-hidden bg-[radial-gradient(ellipse_at_top_right,#173161_0%,#0A1930_55%,#071426_100%)] border border-[#19BDF2]/30 shadow-[0_20px_60px_rgba(3,10,24,0.65),0_0_40px_rgba(25,189,242,0.12)] min-h-[430px] sm:min-h-[490px] lg:min-h-[540px] flex items-center"
         >
           {(() => {
-            const hasDistinctBackdrop = Boolean(
-              activeHero.backdropUrl && activeHero.backdropUrl !== activeHero.posterUrl
-            );
             const rawHeroBg = activeHero.backdropUrl || activeHero.posterUrl;
             const heroBgSrc = buildResponsiveMediaUrl(rawHeroBg, 1280);
             if (!heroBgSrc) return null;
-            return hasDistinctBackdrop ? (
+            return (
               <img
                 src={heroBgSrc}
-                alt={activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
+                alt=""
+                aria-hidden="true"
                 loading="eager"
                 decoding="async"
+                fetchPriority="high"
                 referrerPolicy="no-referrer"
-                className="absolute inset-0 h-full w-full object-cover object-[50%_20%] transition-transform duration-700"
+                className="absolute inset-0 h-full w-full object-cover object-center scale-105 blur-lg opacity-45 pointer-events-none"
               />
-            ) : (
-              <>
-                <img
-                  src={heroBgSrc}
-                  alt=""
-                  aria-hidden="true"
-                  loading="eager"
-                  decoding="async"
-                  referrerPolicy="no-referrer"
-                  className="absolute inset-0 h-full w-full object-cover object-center scale-110 blur-2xl opacity-45 pointer-events-none"
-                />
-                <img
-                  src={heroBgSrc}
-                  alt={activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
-                  loading="eager"
-                  decoding="async"
-                  referrerPolicy="no-referrer"
-                  className="absolute inset-0 h-full w-full object-contain object-center opacity-95"
-                />
-              </>
             );
           })()}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#071426] via-[#071426]/70 to-[#071426]/20" />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#071426]/95 via-[#071426]/55 to-transparent" />
-          <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(25,189,242,0.16),transparent_55%)] pointer-events-none" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#071426] via-[#071426]/65 to-[#071426]/30 pointer-events-none" />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#071426]/95 via-[#071426]/72 to-[#0A1930]/35 pointer-events-none" />
+          <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(25,189,242,0.18),transparent_58%)] pointer-events-none" />
 
-          <div className="absolute top-4 right-4 z-20 flex items-center gap-2">
+          <div className="absolute top-3.5 right-3.5 sm:top-4 sm:right-4 z-20 flex items-center gap-1.5 sm:gap-2">
             {onRefreshCatalog && (
               <button
                 type="button"
@@ -341,7 +369,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 disabled={refreshingCatalog}
                 aria-label="Refresh latest catalog"
                 title="Refresh latest dramas, movies & episodes"
-                className="min-h-[38px] px-3 rounded-full dm-glass-dock text-xs font-semibold text-[#DCEBFA] hover:border-[#19BDF2] inline-flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+                className="min-h-[36px] sm:min-h-[38px] px-3 rounded-full dm-glass-dock text-xs font-semibold text-[#DCEBFA] hover:border-[#19BDF2] inline-flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 text-[#19BDF2] ${refreshingCatalog ? 'animate-spin' : ''}`}
@@ -359,7 +387,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     setFeaturedIdx((prev) => (prev - 1 + featuredList.length) % featuredList.length)
                   }
                   aria-label="Previous featured banner"
-                  className="min-h-[38px] min-w-[38px] rounded-full dm-glass-dock hover:border-[#19BDF2] text-[#DCEBFA] inline-flex items-center justify-center transition-colors cursor-pointer"
+                  className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-full dm-glass-dock hover:border-[#19BDF2] text-[#DCEBFA] inline-flex items-center justify-center transition-colors cursor-pointer"
                 >
                   <ChevronLeft className="h-4 w-4" />
                 </button>
@@ -367,7 +395,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   type="button"
                   onClick={() => setFeaturedIdx((prev) => (prev + 1) % featuredList.length)}
                   aria-label="Next featured banner"
-                  className="min-h-[38px] min-w-[38px] rounded-full dm-glass-dock hover:border-[#19BDF2] text-[#DCEBFA] inline-flex items-center justify-center transition-colors cursor-pointer"
+                  className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-full dm-glass-dock hover:border-[#19BDF2] text-[#DCEBFA] inline-flex items-center justify-center transition-colors cursor-pointer"
                 >
                   <ChevronRight className="h-4 w-4" />
                 </button>
@@ -375,15 +403,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             )}
           </div>
 
-          <div className="relative z-10 w-full p-6 sm:p-10 flex items-end justify-between gap-6">
-            <div className="flex flex-col gap-3.5 max-w-2xl flex-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#19BDF2]">
+          <div className="relative z-10 w-full p-5 pt-14 sm:p-8 sm:pt-12 lg:p-10 xl:p-12 flex flex-col-reverse md:flex-row items-center md:items-end justify-between gap-6 lg:gap-10">
+            <div className="flex flex-col gap-3 sm:gap-4 max-w-xl lg:max-w-2xl flex-1 min-w-0 w-full text-center md:text-left items-center md:items-start">
+              <div className="flex flex-wrap items-center justify-center md:justify-start gap-2 text-xs font-semibold text-[#19BDF2]">
                 <span>{t.sections.featured}</span>
                 <span aria-hidden="true" className="text-[#8295AD]">·</span>
-                <span className="uppercase tracking-wider font-bold text-white">
+                <span className="uppercase tracking-wider font-bold text-[#DCEBFA]">
                   {t.statuses[activeHero.releaseStatus] || t.statuses.on_air}
                 </span>
-                <span aria-hidden="true" className="text-[#C0C7C4]">·</span>
+                <span aria-hidden="true" className="text-[#8295AD]">·</span>
                 <span className="text-[#C0C7C4]">
                   {activeHero.type === 'ost'
                     ? t.labels.ost
@@ -393,13 +421,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 </span>
                 {activeHero.channelOrStudio && (
                   <>
-                    <span aria-hidden="true" className="text-[#C0C7C4]">·</span>
-                    <span className="text-[#C0C7C4]">{activeHero.channelOrStudio}</span>
+                    <span aria-hidden="true" className="text-[#8295AD]">·</span>
+                    <span className="text-[#DCEBFA]/90">{activeHero.channelOrStudio}</span>
                   </>
                 )}
                 {activeHero.releaseStatus === 'on_air' && activeHero.broadcastSchedule && (
                   <>
-                    <span aria-hidden="true" className="text-[#C0C7C4]">·</span>
+                    <span aria-hidden="true" className="text-[#8295AD]">·</span>
                     <span className="inline-flex items-center gap-1 text-[#38BDF8]">
                       <Clock className="h-3 w-3" />
                       <span>{activeHero.broadcastSchedule}</span>
@@ -408,21 +436,21 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 )}
               </div>
 
-              <h1 className="font-display text-3xl sm:text-5xl font-bold text-white leading-tight [text-wrap:balance] drop-shadow-[0_4px_14px_rgba(0,0,0,0.85)]">
+              <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-bold text-white leading-[1.1] tracking-tight [text-wrap:balance] drop-shadow-[0_4px_18px_rgba(0,0,0,0.85)]">
                 {activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
               </h1>
 
               {activeHero.description && (
-                <p className="text-sm sm:text-base text-[#C0C7C4] line-clamp-3 leading-relaxed max-w-2xl">
+                <p className="text-xs sm:text-sm lg:text-[15px] text-[#DCEBFA]/80 line-clamp-2 sm:line-clamp-3 leading-relaxed max-w-xl">
                   {activeHero.description}
                 </p>
               )}
 
-              <div className="flex flex-wrap items-center gap-3 pt-1">
+              <div className="flex flex-wrap items-center justify-center md:justify-start gap-2.5 sm:gap-3 pt-1">
                 <button
                   type="button"
                   onClick={() => onPlayContent(activeHero)}
-                  className="min-h-[46px] px-6 rounded-full dm-pill-cta font-bold text-sm inline-flex items-center gap-2.5 cursor-pointer"
+                  className="min-h-[46px] px-6 sm:px-7 rounded-full dm-pill-cta font-bold text-sm inline-flex items-center gap-2.5 cursor-pointer shadow-[0_0_28px_rgba(25,189,242,0.35)]"
                 >
                   <span className="h-6 w-6 rounded-full bg-[#071426]/20 flex items-center justify-center">
                     <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
@@ -433,34 +461,27 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 <button
                   type="button"
                   onClick={() => onDetails(activeHero)}
-                  className="min-h-[46px] px-5 rounded-full dm-row-btn text-white font-semibold text-sm inline-flex items-center gap-2 cursor-pointer"
+                  className="min-h-[46px] px-5 rounded-full dm-row-btn text-[#DCEBFA] font-semibold text-sm inline-flex items-center gap-2 cursor-pointer"
                 >
-                  <Info className="h-4 w-4 text-[#38BDF8]" />
+                  <Info className="h-4 w-4 text-[#19BDF2]" />
                   <span>{t.actions.details}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => onToggleSave(activeHero)}
-                  className={`min-h-[46px] px-4 rounded-full border text-sm font-medium inline-flex items-center gap-2 backdrop-blur-md transition-colors cursor-pointer ${
-                    savedIds.has(activeHero.id)
-                      ? 'border-[#0EA5E9] bg-[#0EA5E9]/20 text-[#38BDF8]'
-                      : 'border-[#C0C7C4]/25 bg-[#060D1A]/60 hover:border-[#0EA5E9]/60 text-white'
-                  }`}
-                >
-                  {savedIds.has(activeHero.id) ? (
-                    <Check className="h-4 w-4" />
-                  ) : (
+                {!savedIds.has(activeHero.id) && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleSave(activeHero)}
+                    aria-label={t.actions.saveForLater}
+                    className="min-h-[46px] px-4 rounded-full border border-[#DCEBFA]/20 bg-[#071426]/65 hover:border-[#19BDF2]/65 text-[#DCEBFA] text-sm font-medium inline-flex items-center gap-2 backdrop-blur-md transition-colors cursor-pointer"
+                  >
                     <Bookmark className="h-4 w-4" />
-                  )}
-                  <span className="hidden sm:inline">
-                    {savedIds.has(activeHero.id) ? t.actions.inMyList : t.actions.saveForLater}
-                  </span>
-                </button>
+                    <span className="hidden sm:inline">{t.actions.saveForLater}</span>
+                  </button>
+                )}
               </div>
 
               {featuredList.length > 1 && (
-                <div className="flex items-center gap-2 pt-2 overflow-x-auto no-scrollbar">
+                <div className="flex items-center gap-2 pt-2 max-w-full overflow-x-auto no-scrollbar">
                   {featuredList.map((f, i) => (
                     <button
                       key={f.id}
@@ -469,8 +490,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       aria-label={`Featured item ${i + 1}: ${f.title}`}
                       className={`shrink-0 inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-[11px] font-semibold transition-all cursor-pointer ${
                         i === featuredIdx
-                          ? 'border-[#0EA5E9] bg-[#0EA5E9]/25 text-white shadow-[0_0_12px_rgba(14,165,233,0.35)]'
-                          : 'border-[#C0C7C4]/20 bg-[#060D1A]/65 text-[#C0C7C4] hover:border-[#0EA5E9]/50 hover:text-white'
+                          ? 'border-[#19BDF2] bg-[#19BDF2]/25 text-white shadow-[0_0_12px_rgba(25,189,242,0.35)]'
+                          : 'border-[#DCEBFA]/20 bg-[#071426]/65 text-[#8295AD] hover:border-[#19BDF2]/55 hover:text-white'
                       }`}
                     >
                       {f.posterUrl && (
@@ -478,15 +499,72 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                           src={f.posterUrl}
                           alt=""
                           referrerPolicy="no-referrer"
-                          className="h-5 w-4 rounded-sm object-contain bg-[#060D1A] shrink-0"
+                          className="h-5 w-4 rounded-sm object-cover bg-[#071426] shrink-0"
                         />
                       )}
-                      <span className="max-w-[115px] truncate">{f.title}</span>
+                      <span className="max-w-[110px] truncate">{f.title}</span>
                     </button>
                   ))}
                 </div>
               )}
             </div>
+
+            {/* Large, Crisp, Uncropped Featured Poster / Artwork (orientation reserved from first render to prevent layout shift) */}
+            {(() => {
+              const rawPoster = activeHero.posterUrl || activeHero.backdropUrl;
+              const heroPosterSrc = buildResponsiveMediaUrl(rawPoster, 800);
+              if (!heroPosterSrc) return null;
+              const inferredLandscape =
+                /ytimg\.com|youtube\.com|maxresdefault|hqdefault|sddefault|mqdefault/i.test(
+                  rawPoster || ''
+                ) ||
+                (Boolean(activeHero.backdropUrl) && activeHero.backdropUrl === activeHero.posterUrl);
+              const isLandscape =
+                (heroPosterAspectMap[activeHero.id] || (inferredLandscape ? 'landscape' : 'portrait')) ===
+                'landscape';
+              return (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onDetails(activeHero)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onDetails(activeHero);
+                    }
+                  }}
+                  aria-label={`View details for ${activeHero.title}`}
+                  className={`relative shrink-0 rounded-2xl overflow-hidden bg-[#0A1930]/80 border border-[#19BDF2]/45 shadow-[0_24px_56px_rgba(0,0,0,0.72),0_0_36px_rgba(25,189,242,0.22)] ring-1 ring-white/10 transition-transform duration-300 hover:scale-[1.02] cursor-pointer ${
+                    isLandscape
+                      ? 'w-full max-w-[360px] sm:max-w-[430px] md:w-[370px] lg:w-[450px] xl:w-[490px] aspect-video'
+                      : 'w-[210px] sm:w-[250px] md:w-[240px] lg:w-[285px] xl:w-[315px] aspect-[2/3]'
+                  }`}
+                >
+                  <img
+                    src={heroPosterSrc}
+                    alt={activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
+                    loading="eager"
+                    decoding="sync"
+                    fetchPriority="high"
+                    referrerPolicy="no-referrer"
+                    onLoad={(e) => {
+                      const img = e.currentTarget;
+                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        const detected: 'landscape' | 'portrait' =
+                          img.naturalWidth / img.naturalHeight >= 1.15 ? 'landscape' : 'portrait';
+                        setHeroPosterAspectMap((prev) =>
+                          prev[activeHero.id] === detected
+                            ? prev
+                            : { ...prev, [activeHero.id]: detected }
+                        );
+                      }
+                    }}
+                    className="h-full w-full object-contain bg-[#071426]/65"
+                  />
+                  <div className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/15" />
+                </div>
+              );
+            })()}
           </div>
         </section>
       ) : content.length > 0 ? (
@@ -551,14 +629,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </section>
       )}
 
-      {/* 2. Continue Watching */}
+      {/* 2. Continue Watching (immediately below Main Hero Banner — strictly user-specific) */}
       {continueItems.length > 0 && (
         <SectionRow
           title={t.sections.continueWatching}
           seeAllLabel={t.actions.seeAll}
           onSeeAll={() => onNavigate('continue_watching')}
         >
-          <div className="grid grid-flow-col auto-cols-[155px] sm:auto-cols-[175px] md:grid-flow-row md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-1">
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
             {continueItems.map((h) => {
               const item = contentById.get(h.contentId);
               if (!item) return null;
@@ -567,107 +645,181 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   ? Math.round((h.progressSeconds / h.durationSeconds) * 100)
                   : 0;
               return (
-                <ContentCard
-                  key={h.id}
-                  item={item}
-                  t={t}
-                  isSaved={savedIds.has(item.id)}
-                  onPlay={onPlayContent}
-                  onDetails={onDetails}
-                  onToggleSave={onToggleSave}
-                  progressPercent={pct}
-                />
+                <div key={h.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                  <ContentCard
+                    item={item}
+                    t={t}
+                    isSaved={savedIds.has(item.id)}
+                    onPlay={onPlayContent}
+                    onDetails={onDetails}
+                    onToggleSave={onToggleSave}
+                    progressPercent={pct}
+                  />
+                </div>
               );
             })}
           </div>
         </SectionRow>
       )}
 
-      {/* 3. ON AIR Dramas */}
-      {onAirDramas.length > 0 && (
+      {/* 3. Trending Now (only shown when genuine recent viewing/trending activity exists) */}
+      {trendingNow.length > 0 && (
         <SectionRow
-          title={t.sections.onAirDramas}
+          title="Trending Now"
           seeAllLabel={t.actions.seeAll}
           onSeeAll={() => onNavigate('dramas')}
         >
-          <div className="grid grid-flow-col auto-cols-[155px] sm:auto-cols-[175px] md:grid-flow-row md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-1">
-            {onAirDramas.slice(0, 6).map((item) => (
-              <ContentCard
-                key={item.id}
-                item={item}
-                t={t}
-                isSaved={savedIds.has(item.id)}
-                onPlay={onPlayContent}
-                onDetails={onDetails}
-                onToggleSave={onToggleSave}
-              />
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {trendingNow.map((item, idx) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                  priority={idx < 4}
+                />
+              </div>
             ))}
           </div>
         </SectionRow>
       )}
 
-      {/* 4. Trending Dramas (~10) */}
-      {trendingDramas.length > 0 && (
-        <SectionRow
-          title={t.sections.trendingDramas}
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('dramas')}
-        >
-          <div className="grid grid-flow-col auto-cols-[155px] sm:auto-cols-[175px] md:grid-flow-row md:grid-cols-4 lg:grid-cols-5 gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-1">
-            {trendingDramas.slice(0, 10).map((item) => (
-              <ContentCard
-                key={item.id}
-                item={item}
-                t={t}
-                isSaved={savedIds.has(item.id)}
-                onPlay={onPlayContent}
-                onDetails={onDetails}
-                onToggleSave={onToggleSave}
-              />
+      {/* 4. Most Viewed (only shown when genuine actual viewCount > 0 exists) */}
+      {mostViewed.length > 0 && (
+        <SectionRow title="Most Viewed">
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {mostViewed.map((item) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
             ))}
           </div>
         </SectionRow>
       )}
 
-      {/* 5. Movies */}
+      {/* 5. Geo Classics (verified Geo TV / Geo Entertainment dramas only) */}
+      {geoClassics.length > 0 && (
+        <SectionRow
+          title="Geo Classics"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {geoClassics.map((item, idx) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                  priority={idx < 4}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 6. Green TV Specials (verified Green Entertainment dramas only) */}
+      {greenSpecials.length > 0 && (
+        <SectionRow
+          title="Green TV Specials"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {greenSpecials.map((item, idx) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                  priority={geoClassics.length === 0 && idx < 4}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 7. Recommended For You (strictly user-specific from backend viewing activity) */}
+      {personalRecs.length > 0 && (
+        <SectionRow title={t.sections.recommended}>
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {personalRecs.map((item) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 8. Movies (directly below Recommended For You — actual movies only, zero promos/trailers) */}
       {homeMovies.length > 0 && (
         <SectionRow
           title={t.nav.movies}
           seeAllLabel={t.actions.seeAll}
           onSeeAll={() => onNavigate('movies')}
         >
-          <div className="grid grid-flow-col auto-cols-[155px] sm:auto-cols-[175px] md:grid-flow-row md:grid-cols-4 lg:grid-cols-5 gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-1">
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
             {homeMovies.map((item) => (
-              <ContentCard
-                key={item.id}
-                item={item}
-                t={t}
-                isSaved={savedIds.has(item.id)}
-                onPlay={onPlayContent}
-                onDetails={onDetails}
-                onToggleSave={onToggleSave}
-              />
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
             ))}
           </div>
         </SectionRow>
       )}
 
-      {/* 6. Promos */}
-      {homePromos.length > 0 && (
+      {/* 9. Cast (actors & actresses ONLY — circular portraits, search + A-Z filter) */}
+      <HomeCastRow onDetails={onDetails} />
+
+      {/* 10a. Upcoming Drama Promos */}
+      {upcomingDramaPromos.length > 0 && (
         <SectionRow
-          title={t.labels.promos}
+          title="Upcoming Drama Promos"
           seeAllLabel={t.actions.seeAll}
           onSeeAll={() => onNavigate('upcoming_promos')}
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-            {homePromos.map((promo) => (
+          <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {upcomingDramaPromos.map((promo) => (
               <div
                 key={promo.id}
                 role="button"
                 tabIndex={0}
                 data-tv-focusable="true"
                 onClick={() => onPlayPromo(promo)}
-                className="group rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
+                className="group w-[260px] sm:w-[300px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
               >
                 <div className="aspect-video bg-[#101F38] relative overflow-hidden">
                   {promo.thumbnailUrl ? (
@@ -677,7 +829,57 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       loading="lazy"
                       decoding="async"
                       referrerPolicy="no-referrer"
-                      className="h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
+                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                    />
+                  ) : (
+                    <div className="h-full w-full flex items-center justify-center">
+                      <Sparkles className="h-7 w-7 text-[#19BDF2]/75" />
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#071426]/65 via-transparent to-transparent pointer-events-none" />
+                  <span className="absolute bottom-2.5 right-2.5 h-9 w-9 rounded-full dm-pill-cta flex items-center justify-center">
+                    <Play className="h-4 w-4 fill-current ml-0.5" />
+                  </span>
+                </div>
+                <div className="p-3.5 space-y-1">
+                  <p className="text-xs text-[#19BDF2] font-semibold truncate">
+                    {promo.channelName ? `${promo.channelName} · ` : ''}
+                    {promo.dramaTitle}
+                  </p>
+                  <p className="text-sm font-bold text-[#DCEBFA] line-clamp-1">{promo.title}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 10b. Upcoming Episode Promos */}
+      {upcomingEpisodePromos.length > 0 && (
+        <SectionRow
+          title="Upcoming Episode Promos"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('upcoming_promos')}
+        >
+          <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {upcomingEpisodePromos.map((promo) => (
+              <div
+                key={promo.id}
+                role="button"
+                tabIndex={0}
+                data-tv-focusable="true"
+                onClick={() => onPlayPromo(promo)}
+                className="group w-[260px] sm:w-[300px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
+              >
+                <div className="aspect-video bg-[#101F38] relative overflow-hidden">
+                  {promo.thumbnailUrl ? (
+                    <img
+                      src={promo.thumbnailUrl}
+                      alt={promo.title}
+                      loading="lazy"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                     />
                   ) : (
                     <div className="h-full w-full flex items-center justify-center">
@@ -705,7 +907,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {/* 7. OSTs */}
+      {/* 11. OST Collection (preserved intact below Promos) */}
       {osts.length > 0 && (
         <SectionRow
           title={t.sections.ostSection}
@@ -814,98 +1016,27 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {/* 8. Episodes */}
-      {latestEpisodes.length > 0 && (
+      {/* 12. Live TV & Channels Strip (clean compact row below OSTs) */}
+      {channels.length > 0 && (
         <SectionRow
-          title={t.actions.episodes}
-          seeAllLabel={t.actions.showAllEpisodes}
-          onSeeAll={() => onNavigate('all_episodes')}
+          title={t.nav.liveChannels}
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('live_channels')}
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-            {latestEpisodes.map((ep) => {
-              const parent = contentById.get(ep.contentId);
-              return (
-                <button
-                  key={ep.id}
-                  type="button"
-                  onClick={() => onPlayEpisode(ep, parent)}
-                  className="group text-left rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer"
-                >
-                  <div className="aspect-video bg-[#0B172E] relative overflow-hidden">
-                    {(ep.thumbnailUrl || parent?.backdropUrl || parent?.posterUrl) && (
-                      <img
-                        src={ep.thumbnailUrl || parent?.backdropUrl || parent?.posterUrl}
-                        alt={ep.title}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
-                      />
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-[#060D1A]/65 via-transparent to-transparent pointer-events-none" />
-                    <span className="absolute bottom-2.5 right-2.5 h-9 w-9 rounded-full dm-pill-cta flex items-center justify-center">
-                      <Play className="h-4 w-4 fill-current ml-0.5" />
-                    </span>
-                  </div>
-                  <div className="p-3.5 space-y-1">
-                    <p className="text-xs text-[#38BDF8] font-semibold truncate">
-                      {parent?.title || 'Drama'} · S{ep.seasonNumber} E{ep.episodeNumber}
-                    </p>
-                    <p className="text-sm font-bold text-white truncate">
-                      {ep.titleConfirmed ? ep.title : t.labels.comingSoonTitle}
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-          <div className="flex justify-center pt-1">
-            <button
-              type="button"
-              onClick={() => onNavigate('all_episodes')}
-              className="min-h-[44px] px-6 rounded-full dm-pill-cta font-bold text-xs inline-flex items-center gap-2 cursor-pointer"
-            >
-              <ListVideo className="h-4 w-4" />
-              <span>{t.actions.showAllEpisodes}</span>
-              <ChevronRight className="h-4 w-4" />
-            </button>
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 9. Recently Added */}
-      {recentlyAdded.length > 0 && (
-        <SectionRow title={t.sections.recentlyAdded}>
-          <div className="grid grid-flow-col auto-cols-[155px] sm:auto-cols-[175px] md:grid-flow-row md:grid-cols-4 lg:grid-cols-5 gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-1">
-            {recentlyAdded.slice(0, 10).map((item) => (
-              <ContentCard
-                key={item.id}
-                item={item}
-                t={t}
-                isSaved={savedIds.has(item.id)}
-                onPlay={onPlayContent}
-                onDetails={onDetails}
-                onToggleSave={onToggleSave}
-              />
-            ))}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 10. Recommended For You */}
-      {recommended.length > 0 && (
-        <SectionRow title={t.sections.recommended}>
-          <div className="grid grid-flow-col auto-cols-[155px] sm:auto-cols-[175px] md:grid-flow-row md:grid-cols-4 lg:grid-cols-5 gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-1">
-            {recommended.slice(0, 10).map((item) => (
-              <ContentCard
-                key={item.id}
-                item={item}
-                t={t}
-                isSaved={savedIds.has(item.id)}
-                onPlay={onPlayContent}
-                onDetails={onDetails}
-                onToggleSave={onToggleSave}
-              />
+          <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {channels.slice(0, 12).map((ch) => (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => onPlayChannel(ch)}
+                className="shrink-0 w-[180px] sm:w-[200px] p-3.5 rounded-2xl dm-card dm-card-hover text-left flex items-center gap-3 cursor-pointer"
+              >
+                <Radio className="h-5 w-5 text-[#38BDF8] shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-white truncate">{ch.name}</p>
+                  <p className="text-[11px] text-[#8295AD] truncate">Live broadcast</p>
+                </div>
+              </button>
             ))}
           </div>
         </SectionRow>
@@ -997,6 +1128,351 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
       )}
     </div>
+  );
+};
+
+interface DirectoryPerson {
+  name: string;
+  slug: string;
+  roles: string[];
+  photoUrl?: string;
+  bio?: string;
+  creditsCount: number;
+  creditIds: string[];
+}
+
+function getPersonInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+const CAST_LETTERS = ['ALL', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''), '#'];
+
+const CastAvatarCircle: React.FC<{
+  name: string;
+  photoUrl?: string;
+  sizeClass?: string;
+}> = ({ name, photoUrl, sizeClass = 'h-20 w-20 sm:h-24 sm:w-24' }) => {
+  const [imgStage, setImgStage] = useState<ImageLoadStage>('direct');
+  useEffect(() => {
+    setImgStage('direct');
+  }, [photoUrl]);
+  const src = getCastImageSrc(photoUrl, imgStage);
+
+  if (!src || imgStage === 'failed') {
+    return (
+      <div
+        className={`${sizeClass} rounded-full bg-gradient-to-br from-[#0F2442] to-[#0A182D] border border-sky-400/25 flex items-center justify-center text-sky-200 font-display font-bold text-lg sm:text-xl shadow-md`}
+        aria-hidden="true"
+      >
+        {getPersonInitials(name)}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={name}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={() => setImgStage((prev) => getNextImageLoadStage(photoUrl, prev))}
+      className={`${sizeClass} rounded-full object-cover object-top border border-white/15 bg-[#0A1628] shadow-md`}
+    />
+  );
+};
+
+const HomeCastRow: React.FC<{
+  onDetails: (item: MediaContent) => void;
+}> = ({ onDetails }) => {
+  const [allCast, setAllCast] = useState<DirectoryPerson[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedLetter, setSelectedLetter] = useState('ALL');
+  const [showFilters, setShowFilters] = useState(false);
+  const [activeProfile, setActiveProfile] = useState<{
+    person: DirectoryPerson;
+    credits: MediaContent[];
+  } | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/people');
+        const json = await safeParseJson<{ ok?: boolean; items?: DirectoryPerson[] }>(res);
+        if (!cancelled && json.ok && Array.isArray(json.data?.items)) {
+          setAllCast(json.data.items);
+        }
+      } catch {
+        // Hide gracefully when unavailable
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const filteredCast = useMemo(() => {
+    let list = allCast;
+    if (selectedLetter !== 'ALL') {
+      if (selectedLetter === '#') {
+        list = list.filter((p) => !/^[A-Z]/i.test(p.name));
+      } else {
+        list = list.filter((p) => p.name.toUpperCase().startsWith(selectedLetter));
+      }
+    }
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      list = list.filter((p) => p.name.toLowerCase().includes(q));
+    }
+    return list;
+  }, [allCast, searchQuery, selectedLetter]);
+
+  const availableLetters = useMemo(() => {
+    const set = new Set<string>(['ALL']);
+    for (const p of allCast) {
+      const ch = p.name.trim().charAt(0).toUpperCase();
+      if (/^[A-Z]$/.test(ch)) set.add(ch);
+      else if (ch) set.add('#');
+    }
+    return set;
+  }, [allCast]);
+
+  const openPerson = async (person: DirectoryPerson) => {
+    setProfileLoading(true);
+    setActiveProfile({ person, credits: [] });
+    try {
+      const res = await apiFetch(`/api/people/${encodeURIComponent(person.name)}`);
+      const json = await safeParseJson<{
+        ok?: boolean;
+        person?: DirectoryPerson;
+        credits?: MediaContent[];
+      }>(res);
+      if (json.ok && json.data?.person) {
+        setActiveProfile({ person: json.data.person, credits: json.data.credits || [] });
+      }
+    } catch {
+      // Keep basic header if network fails
+    } finally {
+      setProfileLoading(false);
+    }
+  };
+
+  if (allCast.length === 0) return null;
+
+  return (
+    <>
+      <section className="space-y-3 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="font-display text-lg sm:text-xl font-bold text-white flex items-center gap-2">
+            <Users className="h-5 w-5 text-[#38BDF8] shrink-0" />
+            <span>Cast</span>
+          </h2>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-[#8295AD] tabular-nums shrink-0">
+              {filteredCast.length} {filteredCast.length === 1 ? 'actor' : 'actors'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowFilters((v) => !v)}
+              className="dm-row-btn min-h-[34px] px-3 rounded-full text-xs font-semibold text-[#DCEBFA] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5 text-[#38BDF8]" />
+              <span>{showFilters ? 'Hide Filter' : 'Search & A–Z'}</span>
+            </button>
+          </div>
+        </div>
+
+        {showFilters && (
+          <div className="space-y-2.5 p-3.5 rounded-2xl bg-[#071426]/80 border border-white/10">
+            <div className="relative max-w-md">
+              <Search className="h-4 w-4 text-[#8295AD] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search actor or actress by name..."
+                className="dm-input w-full h-10 pl-9 pr-8 rounded-xl text-xs"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear cast search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8295AD] hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+              {CAST_LETTERS.filter((l) => availableLetters.has(l)).map((letter) => {
+                const active = selectedLetter === letter;
+                return (
+                  <button
+                    key={letter}
+                    type="button"
+                    onClick={() => setSelectedLetter(letter)}
+                    className={`min-w-[30px] h-7 px-2 rounded-lg text-[11px] font-semibold shrink-0 transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#19BDF2] text-[#04101F]'
+                        : 'bg-white/5 text-[#8295AD] hover:text-white hover:bg-white/10'
+                    }`}
+                  >
+                    {letter}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {filteredCast.length === 0 ? (
+          <p className="py-6 text-center text-xs text-[#8295AD]">
+            No cast members match your filter.
+          </p>
+        ) : (
+          <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar -mx-1 px-1">
+            {filteredCast.slice(0, 60).map((person) => (
+              <button
+                key={person.slug || person.name}
+                type="button"
+                onClick={() => void openPerson(person)}
+                className="group shrink-0 w-24 sm:w-28 flex flex-col items-center gap-2 text-center cursor-pointer"
+              >
+                <div className="rounded-full p-0.5 transition-transform duration-200 group-hover:scale-105 group-hover:ring-2 group-hover:ring-[#19BDF2]/70">
+                  <CastAvatarCircle name={person.name} photoUrl={person.photoUrl} />
+                </div>
+                <div className="min-w-0 w-full space-y-0.5">
+                  <p className="text-xs font-semibold text-white group-hover:text-[#38BDF8] truncate transition-colors">
+                    {person.name}
+                  </p>
+                  <p className="text-[10px] text-[#8295AD] truncate tabular-nums">
+                    {person.creditsCount} {person.creditsCount === 1 ? 'project' : 'projects'}
+                  </p>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {activeProfile && (
+        <div
+          className="fixed inset-0 z-50 bg-[#040B16]/88 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeProfile.person.name}
+          onClick={() => setActiveProfile(null)}
+        >
+          <div
+            className="dm-card max-w-3xl w-full rounded-3xl border border-sky-400/20 flex flex-col max-h-[88vh] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Fixed header so profile name & close stay immediately accessible without scrolling */}
+            <div className="p-5 sm:p-6 pb-4 border-b border-white/10 flex items-start justify-between gap-4 shrink-0 bg-[#071426]/95">
+              <div className="flex items-center gap-4 min-w-0">
+                <CastAvatarCircle
+                  name={activeProfile.person.name}
+                  photoUrl={activeProfile.person.photoUrl}
+                  sizeClass="h-16 w-16 sm:h-20 sm:w-20 shrink-0"
+                />
+                <div className="min-w-0 space-y-1">
+                  <h3 className="font-display text-xl sm:text-2xl font-bold text-white truncate">
+                    {activeProfile.person.name}
+                  </h3>
+                  <p className="text-xs text-[#38BDF8] truncate">
+                    {activeProfile.person.roles.length > 0
+                      ? activeProfile.person.roles.join(' · ')
+                      : 'Cast'}
+                  </p>
+                  <p className="text-[11px] text-[#8295AD] tabular-nums">
+                    {activeProfile.person.creditsCount} verified{' '}
+                    {activeProfile.person.creditsCount === 1 ? 'project' : 'projects'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveProfile(null)}
+                aria-label="Close cast profile"
+                className="h-10 w-10 rounded-full hover:bg-white/10 text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {/* Clean independently scrollable body with bio (if verified) + associated dramas & movies */}
+            <div className="p-5 sm:p-6 overflow-y-auto space-y-5 flex-1">
+              {activeProfile.person.bio && (
+                <p className="text-sm text-[#DCEBFA]/90 leading-relaxed">
+                  {activeProfile.person.bio}
+                </p>
+              )}
+
+              <div className="space-y-3">
+                <h4 className="text-xs font-semibold text-[#8295AD]">
+                  Associated Dramas &amp; Movies
+                </h4>
+                {profileLoading ? (
+                  <div className="py-10 flex items-center justify-center gap-2 text-sm text-[#8295AD]">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#38BDF8]" />
+                    <span>Loading projects...</span>
+                  </div>
+                ) : activeProfile.credits.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-[#8295AD]">
+                    No public dramas or movies are linked to this profile yet.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                    {activeProfile.credits.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveProfile(null);
+                          onDetails(item);
+                        }}
+                        className="group rounded-2xl bg-[#060D1A]/70 border border-white/10 hover:border-[#19BDF2]/50 overflow-hidden text-left transition-colors cursor-pointer"
+                      >
+                        <div className="aspect-[2/3] w-full bg-[#0A1628] overflow-hidden">
+                          {item.posterUrl ? (
+                            <img
+                              src={buildResponsiveMediaUrl(item.posterUrl, 360)}
+                              alt={item.title}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-[#8295AD]">
+                              <Film className="h-6 w-6" />
+                            </div>
+                          )}
+                        </div>
+                        <div className="p-2.5 space-y-0.5">
+                          <p className="text-xs font-semibold text-white group-hover:text-[#38BDF8] truncate">
+                            {item.title}
+                          </p>
+                          <p className="text-[10px] text-[#8295AD] truncate">
+                            {item.type === 'movie' ? 'Movie' : 'Drama'}
+                            {item.releaseYearConfirmed && item.releaseYear ? ` · ${item.releaseYear}` : ''}
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 };
 
@@ -1652,22 +2128,16 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
                     </span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => onToggleSave(item)}
-                    className={`min-h-[46px] px-6 rounded-full border text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer ${
-                      isSaved
-                        ? 'border-[#0EA5E9] bg-[#0EA5E9]/15 text-[#38BDF8]'
-                        : 'dm-row-btn text-white'
-                    }`}
-                  >
-                    {isSaved ? (
-                      <Check className="h-4 w-4" />
-                    ) : (
+                  {!isSaved && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleSave(item)}
+                      className="min-h-[46px] px-6 rounded-full border dm-row-btn text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
+                    >
                       <Bookmark className="h-4 w-4 text-[#0EA5E9]" />
-                    )}
-                    <span>{isSaved ? t.actions.inMyList : t.actions.saveForLater}</span>
-                  </button>
+                      <span>{t.actions.saveForLater}</span>
+                    </button>
+                  )}
                 </div>
               );
             })()}
@@ -2511,18 +2981,16 @@ export const OstScreen: React.FC<{
                       <Play className="h-3.5 w-3.5 fill-current" />
                       <span>{t.actions.play}</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => onToggleSave(ost)}
-                      aria-label={isSaved ? t.actions.inMyList : t.actions.saveForLater}
-                      className={`min-h-[40px] min-w-[40px] rounded-full border flex items-center justify-center cursor-pointer ${
-                        isSaved
-                          ? 'border-[#19BDF2] bg-[#19BDF2]/15 text-[#19BDF2]'
-                          : 'border-white/20 text-[#8295AD] hover:border-[#19BDF2] hover:text-[#DCEBFA]'
-                      }`}
-                    >
-                      {isSaved ? <Check className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
-                    </button>
+                    {!isSaved && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleSave(ost)}
+                        aria-label={t.actions.saveForLater}
+                        className="min-h-[40px] min-w-[40px] rounded-full border border-white/20 text-[#8295AD] hover:border-[#19BDF2] hover:text-[#DCEBFA] flex items-center justify-center cursor-pointer"
+                      >
+                        <Bookmark className="h-4 w-4" />
+                      </button>
+                    )}
                     {tracks.length > 0 && (
                       <button
                         type="button"

@@ -29,7 +29,7 @@
       radial-gradient(ellipse 90% 52% at 50% -14%, rgba(25, 189, 242, 0.19), transparent 68%),
       radial-gradient(ellipse 60% 42% at 92% 6%, rgba(57, 120, 255, 0.16), transparent 64%),
       radial-gradient(ellipse 55% 38% at 8% 92%, rgba(25, 189, 242, 0.08), transparent 62%);
-    background-attachment: fixed;
+    background-attachment: scroll;
     min-height: 100vh;
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
@@ -77,30 +77,27 @@
 }
 
 @layer utilities {
-  /* Multi-layer Blue Liquid Glass Card Surface */
+  /* Multi-layer Blue Liquid Glass Card Surface (compositor-safe: zero GPU blur-tile exhaustion on fast scroll) */
   .dm-card,
   .dm-liquid-glass {
     background: linear-gradient(
       155deg,
-      rgba(20, 40, 74, 0.72) 0%,
-      rgba(10, 25, 48, 0.84) 52%,
-      rgba(7, 20, 38, 0.94) 100%
+      rgba(22, 44, 82, 0.92) 0%,
+      rgba(11, 27, 52, 0.95) 52%,
+      rgba(7, 20, 38, 0.98) 100%
     );
-    backdrop-filter: blur(22px) saturate(160%);
-    -webkit-backdrop-filter: blur(22px) saturate(160%);
-    border: 1px solid rgba(25, 189, 242, 0.2);
+    border: 1px solid rgba(25, 189, 242, 0.22);
     box-shadow:
       inset 0 1px 0 rgba(220, 235, 250, 0.22),
-      inset 0 0 28px rgba(25, 189, 242, 0.04),
-      0 14px 36px -14px rgba(3, 10, 24, 0.9);
+      inset 0 0 24px rgba(25, 189, 242, 0.05),
+      0 12px 28px -14px rgba(3, 10, 24, 0.88);
   }
 
   .dm-card-hover {
     transition:
-      transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
-      border-color 240ms ease,
-      box-shadow 260ms ease;
-    will-change: transform;
+      transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 220ms ease,
+      box-shadow 240ms ease;
   }
 
   .dm-card-hover:hover {
@@ -183,20 +180,19 @@
   }
 
   .dm-section-lazy {
-    content-visibility: auto;
-    contain-intrinsic-size: 1px 360px;
+    contain: layout style;
   }
 
-  @media (max-width: 768px) {
-    .dm-card,
-    .dm-liquid-glass {
-      backdrop-filter: blur(8px) saturate(135%);
-      -webkit-backdrop-filter: blur(8px) saturate(135%);
-    }
-    .dm-row-btn {
-      backdrop-filter: none;
-      -webkit-backdrop-filter: none;
-    }
+  /* Lightweight GPU-friendly poster shimmer placeholder */
+  .dm-poster-shimmer {
+    background: linear-gradient(
+      110deg,
+      #0c1e38 25%,
+      #142c52 45%,
+      #0c1e38 65%
+    );
+    background-size: 200% 100%;
+    animation: dmShimmer 1.6s linear infinite;
   }
 
   .dm-nav-indicator {
@@ -212,12 +208,10 @@
   .dm-row-btn {
     background: linear-gradient(
       145deg,
-      rgba(18, 36, 66, 0.82) 0%,
-      rgba(10, 25, 48, 0.9) 100%
+      rgba(18, 36, 66, 0.9) 0%,
+      rgba(10, 25, 48, 0.96) 100%
     );
-    backdrop-filter: blur(14px) saturate(145%);
-    -webkit-backdrop-filter: blur(14px) saturate(145%);
-    border: 1px solid rgba(130, 149, 173, 0.26);
+    border: 1px solid rgba(130, 149, 173, 0.28);
     box-shadow: inset 0 1px 0 rgba(220, 235, 250, 0.12);
     transition:
       border-color 180ms ease,
@@ -235,11 +229,9 @@
   .dm-input {
     background: linear-gradient(
       180deg,
-      rgba(10, 25, 48, 0.85) 0%,
-      rgba(7, 20, 38, 0.92) 100%
+      rgba(10, 25, 48, 0.92) 0%,
+      rgba(7, 20, 38, 0.96) 100%
     );
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
     border: 1px solid rgba(130, 149, 173, 0.28);
     color: #dcebfa;
     text-align: start;
@@ -323,6 +315,15 @@ html.tv-nav-active [data-tv-focusable="true"]:focus {
   }
   100% {
     transform: translateX(220%);
+  }
+}
+
+@keyframes dmShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
   }
 }
 

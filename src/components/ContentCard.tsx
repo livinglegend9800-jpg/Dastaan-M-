@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bookmark, Check, Info, Play, Tv } from 'lucide-react';
+import { Bookmark, Info, Play, Tv } from 'lucide-react';
 import type { MediaContent } from '../types';
 import type { Translations } from '../i18n';
 import { buildResponsiveMediaUrl } from '../utils/mediaUrl';
@@ -12,7 +12,12 @@ interface ContentCardProps {
   onDetails: (item: MediaContent) => void;
   onToggleSave: (item: MediaContent) => void;
   progressPercent?: number;
+  priority?: boolean;
 }
+
+// Shared in-memory image status cache so revisiting pages paints cached posters instantaneously
+const loadedPosterUrls = new Set<string>();
+const failedPosterUrls = new Set<string>();
 
 const ContentCardInner: React.FC<ContentCardProps> = ({
   item,
@@ -22,18 +27,43 @@ const ContentCardInner: React.FC<ContentCardProps> = ({
   onDetails,
   onToggleSave,
   progressPercent,
+  priority = false,
 }) => {
-  const [imgStage, setImgStage] = useState<'primary' | 'original' | 'failed'>('primary');
+  const primaryCandidate = buildResponsiveMediaUrl(item.posterUrl, 360);
+  const originalCandidate = buildResponsiveMediaUrl(item.posterOriginalUrl, 360);
+
+  const [imgStage, setImgStage] = useState<'primary' | 'original' | 'failed'>(() => {
+    if (primaryCandidate && !failedPosterUrls.has(primaryCandidate)) return 'primary';
+    if (originalCandidate && !failedPosterUrls.has(originalCandidate)) return 'original';
+    return primaryCandidate || originalCandidate ? 'primary' : 'failed';
+  });
+  const [imgLoaded, setImgLoaded] = useState<boolean>(() => {
+    const initial =
+      primaryCandidate && !failedPosterUrls.has(primaryCandidate)
+        ? primaryCandidate
+        : originalCandidate;
+    return Boolean(initial && loadedPosterUrls.has(initial));
+  });
 
   useEffect(() => {
-    setImgStage('primary');
-  }, [item.id, item.posterUrl]);
+    const nextStage =
+      primaryCandidate && !failedPosterUrls.has(primaryCandidate)
+        ? 'primary'
+        : originalCandidate && !failedPosterUrls.has(originalCandidate)
+          ? 'original'
+          : primaryCandidate || originalCandidate
+            ? 'primary'
+            : 'failed';
+    setImgStage(nextStage);
+    const nextSrc = nextStage === 'primary' ? primaryCandidate : nextStage === 'original' ? originalCandidate : '';
+    setImgLoaded(Boolean(nextSrc && loadedPosterUrls.has(nextSrc)));
+  }, [item.id, primaryCandidate, originalCandidate]);
 
   const activePosterSrc =
     imgStage === 'primary'
-      ? buildResponsiveMediaUrl(item.posterUrl, 360)
+      ? primaryCandidate
       : imgStage === 'original'
-        ? buildResponsiveMediaUrl(item.posterOriginalUrl, 360)
+        ? originalCandidate
         : '';
 
   const displayTitle = item.titleConfirmed ? item.title : t.labels.comingSoonTitle;
@@ -86,21 +116,37 @@ const ContentCardInner: React.FC<ContentCardProps> = ({
         onClick={() => onDetails(item)}
         className="relative aspect-[2/3] w-full bg-[radial-gradient(ellipse_at_top,#17325C_0%,#101F38_60%,#071426_100%)] overflow-hidden cursor-pointer"
       >
+        {/* Lightweight shimmer shown only until image finishes decoding */}
+        {activePosterSrc && !imgLoaded && (
+          <div aria-hidden="true" className="absolute inset-0 dm-poster-shimmer pointer-events-none" />
+        )}
         {activePosterSrc ? (
           <img
             src={activePosterSrc}
             alt={displayTitle}
-            loading="lazy"
-            decoding="async"
+            width={240}
+            height={360}
+            loading={priority ? 'eager' : 'lazy'}
+            decoding={priority ? 'sync' : 'async'}
+            fetchPriority={priority ? 'high' : 'low'}
             referrerPolicy="no-referrer"
+            onLoad={() => {
+              loadedPosterUrls.add(activePosterSrc);
+              failedPosterUrls.delete(activePosterSrc);
+              setImgLoaded(true);
+            }}
             onError={() => {
-              if (imgStage === 'primary' && item.posterOriginalUrl && item.posterOriginalUrl !== item.posterUrl) {
+              failedPosterUrls.add(activePosterSrc);
+              if (imgStage === 'primary' && originalCandidate && originalCandidate !== primaryCandidate) {
+                setImgLoaded(loadedPosterUrls.has(originalCandidate));
                 setImgStage('original');
               } else {
                 setImgStage('failed');
               }
             }}
-            className="relative z-0 h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
+            className={`relative z-0 h-full w-full object-contain transition-opacity duration-200 group-hover:scale-[1.02] ${
+              imgLoaded ? 'opacity-100' : 'opacity-0'
+            }`}
           />
         ) : (
           <div className="h-full w-full flex flex-col items-center justify-center p-4 text-center bg-gradient-to-b from-[#101F38] to-[#071426]">
@@ -121,23 +167,21 @@ const ContentCardInner: React.FC<ContentCardProps> = ({
           <span>{statusMeta.label}</span>
         </span>
 
-        {/* Quick Save Button Top-Right */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleSave(item);
-          }}
-          aria-label={isSaved ? t.actions.inMyList : t.actions.saveForLater}
-          title={isSaved ? t.actions.inMyList : t.actions.saveForLater}
-          className={`absolute top-2.5 right-2.5 min-h-[34px] min-w-[34px] rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
-            isSaved
-              ? 'border-[#19BDF2] bg-[#0A1930]/90 text-[#19BDF2] shadow-[0_0_14px_rgba(25,189,242,0.35)]'
-              : 'border-[#DCEBFA]/20 bg-[#071426]/85 text-[#8295AD] hover:border-[#19BDF2]/75 hover:text-[#DCEBFA]'
-          }`}
-        >
-          {isSaved ? <Check className="h-3.5 w-3.5" /> : <Bookmark className="h-3.5 w-3.5" />}
-        </button>
+        {/* Quick Save Button Top-Right (Hidden once item is saved to Favorites — manage removal from My List) */}
+        {!isSaved && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSave(item);
+            }}
+            aria-label={t.actions.saveForLater}
+            title={t.actions.saveForLater}
+            className="absolute top-2.5 right-2.5 min-h-[34px] min-w-[34px] rounded-full border border-[#DCEBFA]/20 bg-[#071426]/85 text-[#8295AD] hover:border-[#19BDF2]/75 hover:text-[#DCEBFA] flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <Bookmark className="h-3.5 w-3.5" />
+          </button>
+        )}
 
         {/* Bottom Poster Overlay Title & Unboxed Inline Metadata */}
         <div className="absolute inset-x-0 bottom-0 p-3 space-y-1 min-w-0">

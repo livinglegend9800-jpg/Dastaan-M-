@@ -61,7 +61,7 @@ function encodeRfc3986Path(pathname: string): string {
 
 async function signedR2Request(
   cfg: R2Config,
-  method: 'PUT' | 'GET' | 'HEAD',
+  method: 'PUT' | 'GET' | 'HEAD' | 'DELETE',
   objectKey: string,
   body?: Buffer,
   contentType = 'application/octet-stream'
@@ -126,6 +126,108 @@ async function signedR2Request(
     body: body ? new Uint8Array(body) : undefined,
     signal: AbortSignal.timeout(25000),
   });
+}
+
+export interface R2VerificationResult {
+  configured: boolean;
+  verified: boolean;
+  checkedAt: string;
+  uploadOk: boolean;
+  readOk: boolean;
+  deleteOk: boolean;
+  error?: string;
+}
+
+let cachedR2Verification: { result: R2VerificationResult; atMs: number } | null = null;
+
+export function getCachedR2Verification(): R2VerificationResult {
+  const configured = Boolean(getR2Config());
+  if (!configured) {
+    return {
+      configured: false,
+      verified: false,
+      checkedAt: new Date().toISOString(),
+      uploadOk: false,
+      readOk: false,
+      deleteOk: false,
+      error: 'Cloudflare R2 credentials (R2_BUCKET_NAME, R2_ACCOUNT_ID/R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY) are not configured on the server.',
+    };
+  }
+  if (cachedR2Verification && Date.now() - cachedR2Verification.atMs < 5 * 60_000) {
+    return cachedR2Verification.result;
+  }
+  return {
+    configured: true,
+    verified: false,
+    checkedAt: '',
+    uploadOk: false,
+    readOk: false,
+    deleteOk: false,
+    error: 'Credentials present — click Verify R2 to test live upload, read, and delete permissions.',
+  };
+}
+
+/**
+ * Runs a real PUT -> GET (byte-match) -> DELETE probe against Cloudflare R2.
+ * Never reports verified=true unless every permission actually succeeds.
+ */
+export async function verifyR2StorageConnection(): Promise<R2VerificationResult> {
+  const checkedAt = new Date().toISOString();
+  const cfg = getR2Config();
+  if (!cfg) {
+    const result: R2VerificationResult = {
+      configured: false,
+      verified: false,
+      checkedAt,
+      uploadOk: false,
+      readOk: false,
+      deleteOk: false,
+      error: 'Cloudflare R2 environment credentials are not configured.',
+    };
+    cachedR2Verification = { result, atMs: Date.now() };
+    return result;
+  }
+
+  const probeKey = `_health/probe-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.txt`;
+  const payload = Buffer.from(`dastaan-r2-probe:${checkedAt}`, 'utf8');
+  let uploadOk = false;
+  let readOk = false;
+  let deleteOk = false;
+  let error: string | undefined;
+
+  try {
+    const putResp = await signedR2Request(cfg, 'PUT', probeKey, payload, 'text/plain');
+    uploadOk = putResp.ok;
+    if (!uploadOk) {
+      error = `R2 PUT failed (HTTP ${putResp.status}).`;
+    } else {
+      const getResp = await signedR2Request(cfg, 'GET', probeKey);
+      if (getResp.ok) {
+        const received = Buffer.from(await getResp.arrayBuffer());
+        readOk = received.equals(payload);
+        if (!readOk) error = 'R2 GET returned mismatched bytes.';
+      } else {
+        error = `R2 GET failed (HTTP ${getResp.status}).`;
+      }
+      const delResp = await signedR2Request(cfg, 'DELETE', probeKey);
+      deleteOk = delResp.ok || delResp.status === 204;
+      if (!deleteOk && !error) error = `R2 DELETE failed (HTTP ${delResp.status}).`;
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : 'R2 connectivity test failed.';
+  }
+
+  const result: R2VerificationResult = {
+    configured: true,
+    verified: uploadOk && readOk && deleteOk,
+    checkedAt,
+    uploadOk,
+    readOk,
+    deleteOk,
+    error,
+  };
+  cachedR2Verification = { result, atMs: Date.now() };
+  return result;
 }
 
 function loadFirebaseConfig(): { projectId?: string; firestoreDatabaseId?: string } | null {

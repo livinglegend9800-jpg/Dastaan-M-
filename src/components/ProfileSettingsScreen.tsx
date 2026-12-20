@@ -165,25 +165,67 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
               </button>
             </>
           ) : (
-            <div className="flex flex-wrap items-center justify-center gap-2.5">
-              {user.authProvider === 'firebase_google' && onEditUsername && (
+            <div className="flex flex-col items-center gap-2">
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                {user.authProvider === 'firebase_google' && onEditUsername && (() => {
+                  const nextMs = user.nextUsernameChangeAt ? Date.parse(user.nextUsernameChangeAt) : NaN;
+                  const onCooldown = Boolean(
+                    user.customUsernameSet &&
+                      (user.canChangeUsername === false || (Number.isFinite(nextMs) && Date.now() < nextMs))
+                  );
+                  return (
+                    <button
+                      type="button"
+                      disabled={onCooldown}
+                      onClick={() => {
+                        if (!onCooldown) onEditUsername();
+                      }}
+                      className={`min-h-[44px] px-5 rounded-full text-xs font-bold inline-flex items-center gap-1.5 ${
+                        onCooldown
+                          ? 'dm-row-btn text-[#8295AD] opacity-65 cursor-not-allowed'
+                          : 'dm-pill-cta cursor-pointer'
+                      }`}
+                    >
+                      <User className="h-3.5 w-3.5" />
+                      <span>
+                        {user.customUsernameSet
+                          ? onCooldown
+                            ? 'Change Username (Locked)'
+                            : 'Change Username'
+                          : 'Set Username'}
+                      </span>
+                    </button>
+                  );
+                })()}
                 <button
                   type="button"
-                  onClick={onEditUsername}
-                  className="min-h-[44px] px-5 rounded-full dm-pill-cta text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  onClick={onLogout}
+                  className="min-h-[44px] px-6 rounded-full dm-row-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <User className="h-3.5 w-3.5" />
-                  <span>{user.customUsernameSet ? 'Change Username' : 'Set Username'}</span>
+                  <LogOut className="h-4 w-4 text-[#38BDF8]" />
+                  <span>{t.actions.logout}</span>
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={onLogout}
-                className="min-h-[44px] px-6 rounded-full dm-row-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <LogOut className="h-4 w-4 text-[#38BDF8]" />
-                <span>{t.actions.logout}</span>
-              </button>
+              </div>
+              {user.authProvider === 'firebase_google' &&
+                user.customUsernameSet &&
+                user.nextUsernameChangeAt &&
+                Date.parse(user.nextUsernameChangeAt) > Date.now() && (() => {
+                  const nextMs = Date.parse(user.nextUsernameChangeAt);
+                  const diffMins = Math.max(1, Math.ceil((nextMs - Date.now()) / 60000));
+                  const days = Math.floor(diffMins / (60 * 24));
+                  const hours = Math.floor((diffMins % (60 * 24)) / 60);
+                  const remainingText = days > 0 ? `${days}d ${hours}h` : `${hours > 0 ? `${hours}h ` : ''}${diffMins % 60}m`;
+                  return (
+                    <p className="text-[11px] text-[#8295AD]">
+                      Next optional username change in{' '}
+                      <span className="text-[#DCEBFA] font-medium">{remainingText}</span>{' '}
+                      ({new Date(nextMs).toLocaleString(undefined, {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      })})
+                    </p>
+                  );
+                })()}
             </div>
           )}
         </div>
@@ -329,6 +371,15 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
                   type="checkbox"
                   checked={user.preferences.notifyPromos}
                   onChange={(e) => onUpdatePreferences({ notifyPromos: e.target.checked })}
+                  className="h-4 w-4 accent-[#0EA5E9]"
+                />
+              </label>
+              <label className="flex items-center justify-between min-h-[38px] cursor-pointer">
+                <span>7-day inactivity reminders when new episodes await</span>
+                <input
+                  type="checkbox"
+                  checked={user.preferences.notifyInactivity !== false}
+                  onChange={(e) => onUpdatePreferences({ notifyInactivity: e.target.checked })}
                   className="h-4 w-4 accent-[#0EA5E9]"
                 />
               </label>

@@ -246,9 +246,13 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   // Dynamic HLS / YouTube qualities — only show actual available levels
   const [hlsLevels, setHlsLevels] = useState<{ index: number; label: string; height: number }[]>([]);
   const [selectedQualityIndex, setSelectedQualityIndex] = useState<number>(-1);
+  const [confirmedQualityIndex, setConfirmedQualityIndex] = useState<number>(-1);
   const [autoActiveLabel, setAutoActiveLabel] = useState<string>('');
   const [ytQualityLevels, setYtQualityLevels] = useState<{ code: string; label: string; height: number }[]>([]);
   const [selectedYtQuality, setSelectedYtQuality] = useState<string>('default');
+  const [confirmedYtQuality, setConfirmedYtQuality] = useState<string>('');
+  const [qualityNotice, setQualityNotice] = useState<string | null>(null);
+  const qualityCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [hlsAudioTracks, setHlsAudioTracks] = useState<{ id: number; name: string; lang: string }[]>([]);
   const [selectedAudioId, setSelectedAudioId] = useState<string>('default');
@@ -572,10 +576,13 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
       });
 
       hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+        if (disposed) return;
         const lvl = hls.levels?.[data.level];
+        setConfirmedQualityIndex(hls.autoLevelEnabled ? -1 : data.level);
         if (lvl?.height) {
           setAutoActiveLabel(lvl.height === 2160 ? '2160p (4K)' : `${lvl.height}p`);
         }
+        setQualityNotice(null);
       });
 
       hls.on(Hls.Events.ERROR, (_evt, data) => {
@@ -828,6 +835,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
               }
             },
             onPlaybackQualityChange: ({ data }) => {
+              setConfirmedYtQuality(data || '');
               if (YT_QUALITY_META[data]) {
                 setAutoActiveLabel(YT_QUALITY_META[data].label);
               }
@@ -945,8 +953,13 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   }, [isRawExternalEmbed, isYouTubeControlled, target.isLive]);
 
   useEffect(() => {
+    const getFsElement = () =>
+      document.fullscreenElement ||
+      (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement ||
+      null;
+
     const onFsChange = () => {
-      const fs = Boolean(document.fullscreenElement);
+      const fs = Boolean(getFsElement());
       setIsFullscreen(fs);
       setTimeout(restoreTimestampIfReset, 120);
       if (!fs) {
@@ -958,14 +971,18 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
         }
       }
     };
-    const onOrientationChange = () => {
+    const onOrientationOrResize = () => {
       setTimeout(restoreTimestampIfReset, 150);
     };
     document.addEventListener('fullscreenchange', onFsChange);
-    window.addEventListener('orientationchange', onOrientationChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    window.addEventListener('orientationchange', onOrientationOrResize);
+    window.addEventListener('resize', onOrientationOrResize);
     return () => {
       document.removeEventListener('fullscreenchange', onFsChange);
-      window.removeEventListener('orientationchange', onOrientationChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+      window.removeEventListener('orientationchange', onOrientationOrResize);
+      window.removeEventListener('resize', onOrientationOrResize);
     };
   }, [restoreTimestampIfReset]);
 
@@ -1073,8 +1090,40 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
     } else if (videoRef.current && Number.isFinite(videoRef.current.currentTime) && videoRef.current.currentTime > 0) {
       lastKnownTimeRef.current = videoRef.current.currentTime;
     }
-    if (!document.fullscreenElement) {
-      await el.requestFullscreen().catch(() => {});
+    const fsEl =
+      document.fullscreenElement ||
+      (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement;
+    if (!fsEl) {
+      let entered = false;
+      try {
+        if (typeof el.requestFullscreen === 'function') {
+          await el.requestFullscreen();
+          entered = true;
+        } else if (
+          typeof (el as HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> })
+            .webkitRequestFullscreen === 'function'
+        ) {
+          await (el as HTMLDivElement & { webkitRequestFullscreen: () => Promise<void> })
+            .webkitRequestFullscreen();
+          entered = true;
+        }
+      } catch {
+        entered = false;
+      }
+      // iOS Safari fallback for native HTML5 <video> fullscreen
+      if (!entered && !isYouTubeControlled && videoRef.current) {
+        const iosVideo = videoRef.current as HTMLVideoElement & {
+          webkitEnterFullscreen?: () => void;
+        };
+        if (typeof iosVideo.webkitEnterFullscreen === 'function') {
+          try {
+            iosVideo.webkitEnterFullscreen();
+            entered = true;
+          } catch {
+            // ignore
+          }
+        }
+      }
       setIsFullscreen(true);
       setOrientationMode('landscape');
       try {
@@ -1083,7 +1132,19 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
         // Browsers on desktop or non-fullscreen disallow orientation lock safely
       }
     } else {
-      await document.exitFullscreen().catch(() => {});
+      try {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen();
+        } else if (
+          typeof (document as Document & { webkitExitFullscreen?: () => Promise<void> })
+            .webkitExitFullscreen === 'function'
+        ) {
+          await (document as Document & { webkitExitFullscreen: () => Promise<void> })
+            .webkitExitFullscreen();
+        }
+      } catch {
+        // ignore exit errors
+      }
       setIsFullscreen(false);
       setOrientationMode('auto');
       try {
@@ -1193,6 +1254,10 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
     };
     window.addEventListener('popstate', onPopState);
     return () => {
+      if (qualityCheckTimerRef.current) {
+        clearTimeout(qualityCheckTimerRef.current);
+        qualityCheckTimerRef.current = null;
+      }
       window.removeEventListener('popstate', onPopState);
       if (pushed && !backByPopRef.current && window.history.state?.dmPlayer) {
         try {
@@ -1205,16 +1270,88 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   }, [flushProgress, inlineMode]);
 
   const handleQualityChange = (idx: number) => {
-    setSelectedQualityIndex(idx);
-    if (hlsRef.current) {
-      hlsRef.current.currentLevel = idx;
+    setQualityNotice(null);
+    if (hlsRef.current && videoRef.current) {
+      const savedPos = videoRef.current.currentTime;
+      const wasPlaying = !videoRef.current.paused;
+      try {
+        setSelectedQualityIndex(idx);
+        hlsRef.current.currentLevel = idx;
+        hlsRef.current.nextLevel = idx;
+        if (idx === -1) {
+          setConfirmedQualityIndex(-1);
+          setQualityNotice('Switched to adaptive quality.');
+        } else {
+          const targetLabel = hlsLevels.find((l) => l.index === idx)?.label || `Level ${idx}`;
+          setQualityNotice(`Switching to ${targetLabel}...`);
+        }
+        if (Number.isFinite(savedPos) && savedPos > 0) {
+          videoRef.current.currentTime = savedPos;
+        }
+        if (wasPlaying) {
+          videoRef.current.play().catch(() => {});
+        }
+      } catch {
+        setQualityNotice('Unable to switch stream quality for this source.');
+      }
+    } else if (idx !== -1) {
+      setQualityNotice('This source provides a single native quality.');
     }
     setActivePanel('none');
   };
 
   const handleYtQualityChange = (code: string) => {
-    setSelectedYtQuality(code);
-    ytPlayerRef.current?.setPlaybackQuality?.(code);
+    setQualityNotice(null);
+    const player = ytPlayerRef.current;
+    if (!player) {
+      setActivePanel('none');
+      return;
+    }
+    if (qualityCheckTimerRef.current) {
+      clearTimeout(qualityCheckTimerRef.current);
+      qualityCheckTimerRef.current = null;
+    }
+    try {
+      const savedPos = player.getCurrentTime?.() || 0;
+      setSelectedYtQuality(code);
+      if (code === 'default') {
+        player.setPlaybackQuality?.('default');
+        setConfirmedYtQuality('');
+        setActivePanel('none');
+        return;
+      }
+      const available = player.getAvailableQualityLevels?.() || [];
+      if (available.length > 0 && !available.includes(code)) {
+        setQualityNotice(`${YT_QUALITY_META[code]?.label || code} is unavailable for this video.`);
+        setSelectedYtQuality('default');
+        setActivePanel('none');
+        return;
+      }
+      player.setPlaybackQuality?.(code);
+      if (savedPos > 0 && typeof player.seekTo === 'function') {
+        player.seekTo(savedPos, true);
+      }
+      qualityCheckTimerRef.current = setTimeout(() => {
+        try {
+          const actual = player.getPlaybackQuality?.() || '';
+          setConfirmedYtQuality(actual);
+          if (actual && YT_QUALITY_META[actual]) {
+            setAutoActiveLabel(YT_QUALITY_META[actual].label);
+          }
+          if (actual && actual !== code) {
+            const reqLbl = YT_QUALITY_META[code]?.label || code;
+            const actLbl = YT_QUALITY_META[actual]?.label || actual;
+            setQualityNotice(`YouTube player kept ${actLbl} (requested ${reqLbl}).`);
+          } else {
+            setQualityNotice(null);
+          }
+        } catch {
+          // ignore
+        }
+      }, 1500);
+    } catch {
+      setQualityNotice('Unable to change playback quality on this embedded player.');
+    }
     setActivePanel('none');
   };
 
@@ -1250,18 +1387,22 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   const progressRatio = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
   const qualityButtonLabel = isYouTubeControlled
-    ? selectedYtQuality === 'default'
-      ? autoActiveLabel
+    ? confirmedYtQuality && YT_QUALITY_META[confirmedYtQuality]
+      ? selectedYtQuality === 'default'
+        ? `Auto (${YT_QUALITY_META[confirmedYtQuality].label})`
+        : confirmedYtQuality === selectedYtQuality
+          ? YT_QUALITY_META[confirmedYtQuality].label
+          : `${YT_QUALITY_META[confirmedYtQuality].label}`
+      : autoActiveLabel
         ? `Auto (${autoActiveLabel})`
         : 'Auto'
-      : YT_QUALITY_META[selectedYtQuality]?.label || selectedYtQuality
-    : selectedQualityIndex === -1
+    : confirmedQualityIndex === -1
       ? autoActiveLabel
         ? `Auto (${autoActiveLabel})`
         : nativeVideoResolution
           ? `Auto (${nativeVideoResolution})`
           : 'Auto'
-      : hlsLevels.find((l) => l.index === selectedQualityIndex)?.label || 'Quality';
+      : hlsLevels.find((l) => l.index === confirmedQualityIndex)?.label || 'Auto';
 
   return (
     <div
@@ -1271,14 +1412,14 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
       className={
         inlineMode
           ? 'relative w-full aspect-video rounded-2xl overflow-hidden bg-[#071426] text-[#DCEBFA] flex flex-col select-none border border-[#19BDF2]/30 shadow-[0_0_28px_rgba(25,189,242,0.16)]'
-          : 'fixed inset-0 z-50 bg-[#071426] text-[#DCEBFA] flex flex-col select-none'
+          : 'fixed inset-0 z-50 w-screen h-[100dvh] max-w-none max-h-none bg-[#071426] text-[#DCEBFA] flex flex-col select-none overflow-hidden'
       }
     >
-      {/* Top Player Bar */}
+      {/* Top Player Bar (always overlays viewport so video keeps 100% height on mobile & fullscreen) */}
       <header
-        className={`flex items-center justify-between gap-4 px-4 sm:px-6 py-3 bg-gradient-to-b from-[#071426]/95 via-[#0A1930]/75 to-transparent z-20 transition-opacity duration-300 ${
-          inlineMode ? 'absolute top-0 inset-x-0' : 'relative'
-        } ${showControls || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+        className={`absolute top-0 inset-x-0 flex items-center justify-between gap-3 px-3 sm:px-6 pt-safe py-2.5 sm:py-3.5 bg-gradient-to-b from-[#071426]/92 via-[#0A1930]/65 to-transparent z-20 transition-opacity duration-300 ${
+          showControls || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
       >
         <div className="flex items-center gap-3 min-w-0">
           {!inlineMode && (
@@ -1350,7 +1491,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
       </header>
 
       {/* Main Viewport */}
-      <div className="relative flex-1 flex items-center justify-center bg-[#071426] overflow-hidden">
+      <div className="relative w-full h-full flex-1 flex items-center justify-center bg-[#00050E] overflow-hidden">
         {!hasConfiguredSource ? (
           <div className="max-w-md mx-auto p-6 rounded-3xl dm-liquid-glass text-center space-y-3">
             <AlertCircle className="h-10 w-10 text-[#19BDF2] mx-auto" />
@@ -1427,13 +1568,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
             allowFullScreen
           />
         ) : (
-          <div
-            className={
-              orientationMode === 'portrait' && !inlineMode
-                ? 'relative w-full max-w-[440px] aspect-video mx-auto flex items-center justify-center rounded-2xl overflow-hidden border border-[#19BDF2]/25 shadow-2xl'
-                : 'relative w-full h-full flex items-center justify-center'
-            }
-          >
+          <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
             {isYouTubeControlled ? (
               <div
                 className="relative w-full h-full flex items-center justify-center"
@@ -1636,6 +1771,11 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                 <p className="text-xs font-semibold text-[#8295AD] mb-2">
                   {t.labels.quality}
                 </p>
+                {qualityNotice && (
+                  <p className="text-[11px] text-[#38BDF8] bg-[#19BDF2]/10 border border-[#19BDF2]/30 rounded-lg px-2.5 py-1.5 mb-2">
+                    {qualityNotice}
+                  </p>
+                )}
                 {isYouTubeControlled ? (
                   <>
                     <button
@@ -1649,20 +1789,33 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                     >
                       Auto (Adaptive Bitrate{autoActiveLabel ? ` · ${autoActiveLabel}` : ''})
                     </button>
-                    {ytQualityLevels.map((lvl) => (
-                      <button
-                        key={lvl.code}
-                        type="button"
-                        onClick={() => handleYtQualityChange(lvl.code)}
-                        className={`w-full text-left px-3 py-2 rounded-xl text-sm tabular-nums cursor-pointer ${
-                          selectedYtQuality === lvl.code
-                            ? 'dm-pill-cta font-bold'
-                            : 'text-white hover:bg-white/10'
-                        }`}
-                      >
-                        {lvl.label}
-                      </button>
-                    ))}
+                    {ytQualityLevels.map((lvl) => {
+                      const isActiveActual = confirmedYtQuality === lvl.code;
+                      return (
+                        <button
+                          key={lvl.code}
+                          type="button"
+                          onClick={() => handleYtQualityChange(lvl.code)}
+                          className={`w-full text-left px-3 py-2 rounded-xl text-sm tabular-nums flex items-center justify-between cursor-pointer ${
+                            isActiveActual
+                              ? 'dm-pill-cta font-bold'
+                              : selectedYtQuality === lvl.code
+                                ? 'bg-[#19BDF2]/20 border border-[#19BDF2]/50 text-[#DCEBFA]'
+                                : 'text-white hover:bg-white/10'
+                          }`}
+                        >
+                          <span>{lvl.label}</span>
+                          {isActiveActual && (
+                            <span className="text-[10px] font-semibold opacity-85">Active</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                    {ytQualityLevels.length === 0 && (
+                      <p className="text-xs text-[#C0C7C4] px-1 py-1">
+                        YouTube controls quality automatically for this stream.
+                      </p>
+                    )}
                   </>
                 ) : (
                   <>
@@ -1670,27 +1823,35 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                       type="button"
                       onClick={() => handleQualityChange(-1)}
                       className={`w-full text-left px-3 py-2 rounded-xl text-sm cursor-pointer ${
-                        selectedQualityIndex === -1
+                        confirmedQualityIndex === -1
                           ? 'dm-pill-cta font-bold'
                           : 'text-white hover:bg-white/10'
                       }`}
                     >
                       Auto (Adaptive Bitrate{autoActiveLabel ? ` · ${autoActiveLabel}` : ''})
                     </button>
-                    {hlsLevels.map((lvl) => (
-                      <button
-                        key={lvl.index}
-                        type="button"
-                        onClick={() => handleQualityChange(lvl.index)}
-                        className={`w-full text-left px-3 py-2 rounded-xl text-sm tabular-nums cursor-pointer ${
-                          selectedQualityIndex === lvl.index
-                            ? 'dm-pill-cta font-bold'
-                            : 'text-white hover:bg-white/10'
-                        }`}
-                      >
-                        {lvl.label}
-                      </button>
-                    ))}
+                    {hlsLevels.map((lvl) => {
+                      const isActiveActual = confirmedQualityIndex === lvl.index;
+                      return (
+                        <button
+                          key={lvl.index}
+                          type="button"
+                          onClick={() => handleQualityChange(lvl.index)}
+                          className={`w-full text-left px-3 py-2 rounded-xl text-sm tabular-nums flex items-center justify-between cursor-pointer ${
+                            isActiveActual
+                              ? 'dm-pill-cta font-bold'
+                              : selectedQualityIndex === lvl.index
+                                ? 'bg-[#19BDF2]/20 border border-[#19BDF2]/50 text-[#DCEBFA]'
+                                : 'text-white hover:bg-white/10'
+                          }`}
+                        >
+                          <span>{lvl.label}</span>
+                          {isActiveActual && (
+                            <span className="text-[10px] font-semibold opacity-85">Active</span>
+                          )}
+                        </button>
+                      );
+                    })}
                     {hlsLevels.length === 0 && (
                       <p className="text-xs text-[#C0C7C4] px-1 py-1">
                         Source provides single native stream quality.
@@ -1828,9 +1989,9 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
       {/* Bottom Controls Deck */}
       {hasConfiguredSource && !resolvingSource && !isRawExternalEmbed && !streamError && (
         <footer
-          className={`bg-gradient-to-t from-[#071426] via-[#0A1930]/95 to-transparent px-3 sm:px-6 pt-2 pb-2.5 sm:pt-4 sm:pb-5 space-y-2 sm:space-y-3.5 z-20 transition-opacity duration-300 ${
-            inlineMode ? 'absolute bottom-0 inset-x-0' : 'relative'
-          } ${showControls || !isPlaying || activePanel !== 'none' ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+          className={`absolute bottom-0 inset-x-0 bg-gradient-to-t from-[#071426]/95 via-[#0A1930]/78 to-transparent px-3 sm:px-6 pt-5 pb-2.5 sm:pt-7 sm:pb-5 pb-safe space-y-2 sm:space-y-3 z-20 transition-opacity duration-300 ${
+            showControls || !isPlaying || activePanel !== 'none' ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
         >
           {/* Seek Bar with Electric Cyan Glow Track & Scrubber Thumb */}
           {!target.isLive ? (

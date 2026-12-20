@@ -3,12 +3,16 @@ import { getFreshFirebaseIdToken } from './firebase';
 import type {
   BackupDashboardStatus,
   BackupPointSummary,
+  Episode,
   IntegrityCheckReport,
+  MediaContent,
   MetadataRecoveryCandidate,
   MetadataRecoveryDraft,
   PromoCategory,
   PromoPlaylistSource,
+  PublicationStatus,
   RestoreExecutionReport,
+  UpcomingPromo,
   UserSession,
   WatchHistoryItem,
   WatchlistItem,
@@ -424,9 +428,190 @@ export async function saveCustomUsernameNow(username: string, token?: string | n
     ok: boolean;
     displayName: string;
     customUsernameSet: boolean;
+    lastUsernameChangedAt?: string;
+    nextUsernameChangeAt?: string;
+    canChangeUsername?: boolean;
   }>('/api/user/username', {
     method: 'POST',
     token,
     body: JSON.stringify({ username }),
   });
 }
+
+export interface BatchSaveEpisodeInput {
+  contentId?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  title: string;
+  description?: string;
+  thumbnailUrl?: string;
+  durationMinutes?: number;
+  durationConfirmed?: boolean;
+  releaseDate?: string;
+  releaseDateConfirmed?: boolean;
+  releaseStatus?: string;
+  sourceReference?: string;
+  source?: Episode['source'];
+}
+
+export interface ImportBatchCheckpointSummary {
+  batchId: string;
+  contentId?: string;
+  label: string;
+  status: 'in_progress' | 'completed' | 'partial_error' | 'failed';
+  totalSubmitted: number;
+  savedCount: number;
+  updatedCount: number;
+  skippedDuplicates: number;
+  failedCount: number;
+  lastChunkIndex: number;
+  totalChunks: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function saveEpisodesBatchNow(
+  payload: {
+    batchId?: string;
+    contentId?: string;
+    label?: string;
+    episodes: BatchSaveEpisodeInput[];
+    saveMode?: 'draft' | 'saved' | 'pending_publication' | 'publish';
+    chunkIndex?: number;
+    totalChunks?: number;
+    updateExisting?: boolean;
+  },
+  token?: string | null
+) {
+  return apiJson<{
+    ok: boolean;
+    persisted: boolean;
+    persistedAt: string;
+    publicationStatus: PublicationStatus;
+    batchId: string;
+    savedCount: number;
+    updatedCount: number;
+    skippedDuplicates: number;
+    failedItems: { index: number; title?: string; error: string }[];
+    checkpoint: ImportBatchCheckpointSummary;
+  }>('/api/admin/episodes/batch-save', {
+    method: 'POST',
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchImportCheckpoints(token?: string | null) {
+  return apiJson<{ checkpoints: ImportBatchCheckpointSummary[] }>(
+    '/api/admin/import-checkpoints',
+    { token }
+  );
+}
+
+export async function publishContentNow(contentId: string, token?: string | null) {
+  return apiJson<{ ok: boolean; persisted: boolean; persistedAt: string; item: MediaContent }>(
+    `/api/admin/content/${encodeURIComponent(contentId)}/publish`,
+    { method: 'POST', token }
+  );
+}
+
+export async function unpublishContentNow(contentId: string, token?: string | null) {
+  return apiJson<{ ok: boolean; persisted: boolean; persistedAt: string; item: MediaContent }>(
+    `/api/admin/content/${encodeURIComponent(contentId)}/unpublish`,
+    { method: 'POST', token }
+  );
+}
+
+export async function publishAllDramaEpisodesNow(contentId: string, token?: string | null) {
+  return apiJson<{
+    ok: boolean;
+    persisted: boolean;
+    persistedAt: string;
+    publishedCount: number;
+    skippedNoSource: number;
+  }>(`/api/admin/content/${encodeURIComponent(contentId)}/episodes/publish-all`, {
+    method: 'POST',
+    token,
+  });
+}
+
+export async function publishEpisodeNow(episodeId: string, token?: string | null) {
+  return apiJson<{ ok: boolean; persisted: boolean; persistedAt: string; item: Episode }>(
+    `/api/admin/episodes/${encodeURIComponent(episodeId)}/publish`,
+    { method: 'POST', token }
+  );
+}
+
+export async function unpublishEpisodeNow(episodeId: string, token?: string | null) {
+  return apiJson<{ ok: boolean; persisted: boolean; persistedAt: string; item: Episode }>(
+    `/api/admin/episodes/${encodeURIComponent(episodeId)}/unpublish`,
+    { method: 'POST', token }
+  );
+}
+
+export async function publishPromoNow(promoId: string, token?: string | null) {
+  return apiJson<{ ok: boolean; persisted: boolean; persistedAt: string; item: UpcomingPromo }>(
+    `/api/admin/promos/${encodeURIComponent(promoId)}/publish`,
+    { method: 'POST', token }
+  );
+}
+
+export async function unpublishPromoNow(promoId: string, token?: string | null) {
+  return apiJson<{ ok: boolean; persisted: boolean; persistedAt: string; item: UpcomingPromo }>(
+    `/api/admin/promos/${encodeURIComponent(promoId)}/unpublish`,
+    { method: 'POST', token }
+  );
+}
+
+export async function fetchAdminEpisodesPage(
+  params: {
+    contentId?: string;
+    q?: string;
+    status?: 'all' | 'published' | 'draft' | 'saved' | 'pending' | 'unpublished';
+    page?: number;
+    limit?: number;
+    cursor?: string;
+  },
+  token?: string | null
+) {
+  const qs = new URLSearchParams();
+  if (params.contentId) qs.set('contentId', params.contentId);
+  if (params.q) qs.set('q', params.q);
+  if (params.status && params.status !== 'all') qs.set('status', params.status);
+  if (params.page) qs.set('page', String(params.page));
+  if (params.limit) qs.set('limit', String(params.limit));
+  if (params.cursor) qs.set('cursor', params.cursor);
+  return apiJson<{
+    items: Episode[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+    nextCursor?: string;
+    hasMore: boolean;
+    queryTimeMs: number;
+  }>(`/api/admin/episodes?${qs.toString()}`, { token });
+}
+
+export async function fetchScaleDiagnostics(token?: string | null) {
+  return apiJson<{
+    storeSizeBytes: number;
+    storeSizeMb: number;
+    episodeCount: number;
+    contentCount: number;
+    indexStats: {
+      published: number;
+      drafts: number;
+      pending: number;
+      unpublished: number;
+      indexedContentBuckets: number;
+      indexedVideoKeys: number;
+    };
+    shards: { shardCount: number; totalShardBytes: number };
+    checkpointsCount: number;
+    memory: { rssMb: number; heapUsedMb: number; heapTotalMb: number };
+    estimatedJsonMbAt150k: number;
+    capacityNotes: string[];
+  }>('/api/admin/scale/diagnostics', { token });
+}
+

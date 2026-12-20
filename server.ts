@@ -19,8 +19,11 @@ import {
   classifyPromoCategory,
   evaluateDramaStaleOnAirReview,
   extractDramaNameFromPromoTitle,
+  extractVerifiedIsoDate,
   getCompleteAutoSyncJob,
   inferDramaReleaseStatus,
+  isMoviePromoOrClipTitle,
+  isPromoPublishedAfterCutoff,
   listCompleteAutoSyncJobs,
   pauseCompleteAutoSyncJob,
   PROMO_INITIAL_CUTOFF_DATE,
@@ -33,15 +36,36 @@ import {
   deleteBackupsBatch,
   ensureVerifiedPreOperationBackup,
   getBackupDashboardStatus,
+  mergeStoreRecordsSafe,
   restoreFromBackupId,
   restoreFromPermanentBackup,
+  restoreMissingFromBackupMerge,
   runRecoveryTest,
   saveOrUpdatePermanentBackup,
+  scanAllRecoverySources,
   setCachedOwnerFirebaseToken,
   verifySystemIntegrity,
 } from './server/backup';
+import { verifyR2StorageConnection } from './server/cloudBackup';
 import {
+  buildOwnerAnalyticsAndHealth,
+  buildReleaseCalendar,
+  buildSmartCollections,
+  buildUserContinueWatching,
+  evaluateInactivityReminders,
+  evaluateNewEpisodeNotifications,
+  getPersonProfile,
+  getPersonalizedRecommendations,
+  getUrlHealthSummary,
+  listPeopleDirectory,
+  runAdvancedSearch,
+  runUrlHealthChecks,
+  upsertUserWatchProgress,
+} from './server/coreSystems';
+import {
+  cleanupLocalMediaCache,
   healLocalMediaFilenameFromStore,
+  isLocalMediaCacheAtCap,
   persistContentAssets,
   persistEpisodeThumbnail,
   recoverMissingLocalMediaFromStore,
@@ -101,13 +125,28 @@ import {
 } from './server/security';
 import {
   AppStoreData,
+  getStoreFileStats,
   loadStore,
+  loadStoreReadOnly,
   registerCatalogChangeHook,
   saveStore,
   StoredUser,
   validateStoreStructure,
   withStoreLock,
 } from './server/store';
+import {
+  extractStableVideoKey,
+  getEpisodeIndex,
+  getShardsInfo,
+  invalidateEpisodeIndex,
+  loadImportCheckpoints,
+  queryEpisodesIndexed,
+  resolvePublicationStatus,
+  runIsolatedScaleBenchmark,
+  saveImportCheckpoint,
+  writeContentEpisodeShard,
+  type ImportBatchCheckpoint,
+} from './server/episodeIndex';
 import type {
   AuditLogEntry,
   Episode,
@@ -119,6 +158,7 @@ import type {
   NotificationItem,
   PromoCategory,
   PromoPlaylistSource,
+  PublicationStatus,
   ReleaseStatus,
   UpcomingPromo,
   UploadJobItem,
@@ -280,12 +320,78 @@ function isPlayableStatus(status?: ReleaseStatus): boolean {
   return status === 'released' || status === 'on_air' || status === 'finished';
 }
 
+function parseSaveMode(
+  body: Record<string, unknown>,
+  defaultPublish = false
+): {
+  publishImmediately: boolean;
+  publicationStatus: PublicationStatus;
+  verificationStatus: 'approved' | 'pending_verification';
+} {
+  const rawMode = typeof body.saveMode === 'string' ? body.saveMode.trim() : '';
+  if (rawMode === 'publish' || rawMode === 'published') {
+    return {
+      publishImmediately: true,
+      publicationStatus: 'published',
+      verificationStatus: 'approved',
+    };
+  }
+  if (rawMode === 'draft') {
+    return {
+      publishImmediately: false,
+      publicationStatus: 'draft',
+      verificationStatus: 'pending_verification',
+    };
+  }
+  if (rawMode === 'saved') {
+    return {
+      publishImmediately: false,
+      publicationStatus: 'saved',
+      verificationStatus: 'pending_verification',
+    };
+  }
+  if (rawMode === 'pending_publication') {
+    return {
+      publishImmediately: false,
+      publicationStatus: 'pending_publication',
+      verificationStatus: 'pending_verification',
+    };
+  }
+  if (body.publishImmediately === true) {
+    return {
+      publishImmediately: true,
+      publicationStatus: 'published',
+      verificationStatus: 'approved',
+    };
+  }
+  if (body.publishImmediately === false) {
+    return {
+      publishImmediately: false,
+      publicationStatus: 'draft',
+      verificationStatus: 'pending_verification',
+    };
+  }
+  return defaultPublish
+    ? {
+        publishImmediately: true,
+        publicationStatus: 'published',
+        verificationStatus: 'approved',
+      }
+    : {
+        publishImmediately: false,
+        publicationStatus: 'saved',
+        verificationStatus: 'pending_verification',
+      };
+}
+
 function isPubliclyVisible(item: {
   verificationStatus: string;
   isPublished: boolean;
+  publicationStatus?: PublicationStatus;
   scheduledPublishAt?: string;
   expiresAt?: string;
 }): boolean {
+  if (item.publicationStatus && item.publicationStatus !== 'published') return false;
   if (item.verificationStatus !== 'approved' || !item.isPublished) return false;
   const now = Date.now();
   if (item.scheduledPublishAt) {
@@ -1405,9 +1511,232 @@ async function startServer() {
     };
   }
 
-  // --- Public Catalog & Search ---
-  app.get('/api/catalog', (_req, res) => {
-    const store = loadStore();
+  const USERNAME_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+  const PLAY_DEDUPE_WINDOW_MS = 10 * 60 * 1000;
+  const playDedupMap = new Map<string, number>();
+
+  function hasCompletedCustomUsername(user: {
+    customUsernameSet?: boolean;
+    displayName?: string;
+    lastUsernameChangedAt?: string;
+  }): boolean {
+    const dn = (user.displayName || '').trim();
+    const validName = Boolean(dn && !dn.includes('@') && dn.length >= 1 && dn.length <= 10 && dn !== 'Member');
+    if (!validName) return false;
+    if (user.customUsernameSet === true) return true;
+    // Safe backward-compatible migration: if an existing record already recorded a username change timestamp
+    // alongside a valid custom name (<=10 chars, non-email, not 'Member'), treat setup as completed.
+    if (user.lastUsernameChangedAt && Number.isFinite(Date.parse(user.lastUsernameChangedAt))) {
+      return true;
+    }
+    return false;
+  }
+
+  function getUsernameCooldownState(user: {
+    customUsernameSet?: boolean;
+    lastUsernameChangedAt?: string;
+  }) {
+    const lastIso = user.lastUsernameChangedAt;
+    // 7-day cooldown applies ONLY to optional future changes after initial setup is permanently complete.
+    if (user.customUsernameSet !== true || !lastIso) {
+      return {
+        lastUsernameChangedAt: user.customUsernameSet === true ? lastIso : undefined,
+        nextUsernameChangeAt: undefined,
+        canChangeUsername: true,
+      };
+    }
+    const lastMs = Date.parse(lastIso);
+    if (!Number.isFinite(lastMs)) {
+      return {
+        lastUsernameChangedAt: lastIso,
+        nextUsernameChangeAt: undefined,
+        canChangeUsername: true,
+      };
+    }
+    const nextMs = lastMs + USERNAME_COOLDOWN_MS;
+    const canChange = Date.now() >= nextMs;
+    return {
+      lastUsernameChangedAt: lastIso,
+      nextUsernameChangeAt: canChange ? undefined : new Date(nextMs).toISOString(),
+      canChangeUsername: canChange,
+    };
+  }
+
+  function computeRealRankings(
+    store: AppStoreData,
+    publicContent: ReturnType<typeof normalizePublicContentItem>[],
+    publicEpisodes: AppStoreData['episodes']
+  ) {
+    const nowMs = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const w7Start = nowMs - 7 * dayMs;
+    const w14Start = nowMs - 14 * dayMs;
+
+    const recent7dByContent = new Map<string, number>();
+    const prev7dByContent = new Map<string, number>();
+    const decayedByContent = new Map<string, number>();
+    const recent7dByEp = new Map<string, number>();
+    const decayedByEp = new Map<string, number>();
+
+    for (const evt of store.analytics?.recentPlayEvents || []) {
+      const ts = Date.parse(evt.timestamp);
+      if (!Number.isFinite(ts)) continue;
+      if (ts >= w7Start) {
+        recent7dByContent.set(evt.contentId, (recent7dByContent.get(evt.contentId) || 0) + 1);
+        const ageDays = Math.max(0, (nowMs - ts) / dayMs);
+        const weight = Math.exp(-ageDays * 0.25);
+        decayedByContent.set(evt.contentId, (decayedByContent.get(evt.contentId) || 0) + weight);
+        if (evt.episodeId) {
+          recent7dByEp.set(evt.episodeId, (recent7dByEp.get(evt.episodeId) || 0) + 1);
+          decayedByEp.set(evt.episodeId, (decayedByEp.get(evt.episodeId) || 0) + weight);
+        }
+      } else if (ts >= w14Start) {
+        prev7dByContent.set(evt.contentId, (prev7dByContent.get(evt.contentId) || 0) + 1);
+      }
+    }
+
+    const engagementByContent = new Map<string, number>();
+    for (const u of store.users || []) {
+      const seenWatch = new Set<string>();
+      for (const w of u.watchlist || []) {
+        if (!seenWatch.has(w.contentId)) {
+          seenWatch.add(w.contentId);
+          engagementByContent.set(w.contentId, (engagementByContent.get(w.contentId) || 0) + 2);
+        }
+      }
+      const seenHist = new Set<string>();
+      for (const h of u.history || []) {
+        if (h.progressSeconds >= 15 && !seenHist.has(h.contentId)) {
+          seenHist.add(h.contentId);
+          engagementByContent.set(
+            h.contentId,
+            (engagementByContent.get(h.contentId) || 0) + (h.completed ? 3 : 1.5)
+          );
+        }
+      }
+    }
+
+    const scoreContent = (c: (typeof publicContent)[number]) => {
+      const recent7d = recent7dByContent.get(c.id) || 0;
+      const prev7d = prev7dByContent.get(c.id) || 0;
+      const decayed = decayedByContent.get(c.id) || 0;
+      const growth = Math.max(0, recent7d - prev7d);
+      const engagement = engagementByContent.get(c.id) || 0;
+      const views = Number(c.viewCount || 0);
+      const score = Number(
+        (decayed * 10 + growth * 6 + engagement * 2 + Math.log1p(Math.max(0, views)) * 1.5).toFixed(
+          2
+        )
+      );
+      return { recent7d, prev7d, score, views };
+    };
+
+    const enrichedContent = publicContent.map((c) => {
+      const m = scoreContent(c);
+      return {
+        ...c,
+        recentViews7d: m.recent7d,
+        recentViewsPrev7d: m.prev7d,
+        trendingScore: m.score,
+      };
+    });
+
+    const contentTypeMap = new Map(enrichedContent.map((c) => [c.id, c.type]));
+    const enrichedEpisodes = publicEpisodes.map((ep) => {
+      const r7 = recent7dByEp.get(ep.id) || 0;
+      const dec = decayedByEp.get(ep.id) || 0;
+      const views = Number(ep.viewCount || 0);
+      const score = Number((dec * 10 + Math.log1p(Math.max(0, views)) * 2).toFixed(2));
+      return { ...ep, recentViews7d: r7, trendingScore: score };
+    });
+
+    const dramas = enrichedContent.filter((c) => c.type === 'drama');
+    const movies = enrichedContent.filter(
+      (c) => c.type === 'movie' && !isMoviePromoOrClipTitle(c.title, c.description || '')
+    );
+
+    const trendingDramas = [...dramas]
+      .sort((a, b) => {
+        if ((b.trendingScore || 0) !== (a.trendingScore || 0)) {
+          return (b.trendingScore || 0) - (a.trendingScore || 0);
+        }
+        if ((b.viewCount || 0) !== (a.viewCount || 0)) {
+          return (b.viewCount || 0) - (a.viewCount || 0);
+        }
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      })
+      .slice(0, 15)
+      .map((c) => ({
+        id: c.id,
+        score: c.trendingScore || 0,
+        recentViews7d: c.recentViews7d || 0,
+        recentViewsPrev7d: c.recentViewsPrev7d || 0,
+        viewCount: c.viewCount || 0,
+      }));
+
+    const trendingMovies = [...movies]
+      .sort((a, b) => {
+        if ((b.trendingScore || 0) !== (a.trendingScore || 0)) {
+          return (b.trendingScore || 0) - (a.trendingScore || 0);
+        }
+        if ((b.viewCount || 0) !== (a.viewCount || 0)) {
+          return (b.viewCount || 0) - (a.viewCount || 0);
+        }
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      })
+      .slice(0, 15)
+      .map((c) => ({
+        id: c.id,
+        score: c.trendingScore || 0,
+        recentViews7d: c.recentViews7d || 0,
+        recentViewsPrev7d: c.recentViewsPrev7d || 0,
+        viewCount: c.viewCount || 0,
+      }));
+
+    const mostViewedDramas = dramas
+      .filter((c) => (c.viewCount || 0) > 0)
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0))
+      .slice(0, 15)
+      .map((c) => ({ id: c.id, viewCount: c.viewCount || 0 }));
+
+    const mostViewedMovies = movies
+      .filter((c) => (c.viewCount || 0) > 0)
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0))
+      .slice(0, 15)
+      .map((c) => ({ id: c.id, viewCount: c.viewCount || 0 }));
+
+    const topViewedEpisodes = enrichedEpisodes
+      .filter((ep) => contentTypeMap.get(ep.contentId) === 'drama' && (ep.viewCount || 0) > 0)
+      .sort((a, b) => {
+        if ((b.viewCount || 0) !== (a.viewCount || 0)) {
+          return (b.viewCount || 0) - (a.viewCount || 0);
+        }
+        return (b.recentViews7d || 0) - (a.recentViews7d || 0);
+      })
+      .slice(0, 12);
+
+    const hasRealViewData =
+      enrichedContent.some((c) => (c.viewCount || 0) > 0 || (c.trendingScore || 0) > 0) ||
+      (store.analytics?.recentPlayEvents?.length || 0) > 0;
+    const hasRealEpisodeViews = topViewedEpisodes.length > 0;
+
+    return {
+      enrichedContent,
+      enrichedEpisodes,
+      rankings: {
+        topViewedEpisodes,
+        mostViewedDramas,
+        mostViewedMovies,
+        trendingDramas,
+        trendingMovies,
+        hasRealViewData,
+        hasRealEpisodeViews,
+        updatedAt: new Date(nowMs).toISOString(),
+      },
+    };
+  }
+
+  function buildPublicCatalogSnapshot(store: AppStoreData) {
     const epDatesByContent = new Map<string, string[]>();
     for (const ep of store.episodes) {
       if (!ep.releaseDate) continue;
@@ -1416,17 +1745,17 @@ async function startServer() {
       else epDatesByContent.set(ep.contentId, [ep.releaseDate]);
     }
 
-    const content = dedupeRecordsById(
+    const baseContent = dedupeRecordsById(
       store.content
         .filter((c) => isPubliclyVisible(c) && !isExcludedShortsOrClipContent(c))
         .map((c) => normalizePublicContentItem(c, epDatesByContent))
     );
-    const publishedIds = new Set(content.map((c) => c.id));
-    const contentTypeById = new Map(content.map((c) => [c.id, c.type]));
+    const publishedIds = new Set(baseContent.map((c) => c.id));
+    const contentTypeById = new Map(baseContent.map((c) => [c.id, c.type]));
     const bannerDramaIds = Array.from(
       new Set((store.bannerDramaIds || []).filter((id) => publishedIds.has(id)))
     );
-    const episodes = dedupeRecordsById(
+    const baseEpisodes = dedupeRecordsById(
       store.episodes
         .filter(
           (ep) =>
@@ -1460,15 +1789,137 @@ async function startServer() {
     );
     const channels = dedupeRecordsById(store.channels.filter((ch) => isPubliclyVisible(ch)));
     const notifications = store.notifications.filter((n) => n.verified).slice(0, 30);
-
-    res.json({
-      catalogVersion: liveCatalogVersion,
-      content,
-      episodes,
+    const { enrichedContent, enrichedEpisodes, rankings } = computeRealRankings(
+      store,
+      baseContent,
+      baseEpisodes
+    );
+    return {
+      content: enrichedContent,
+      episodes: enrichedEpisodes,
       promos,
       channels,
       bannerDramaIds,
       notifications,
+      rankings,
+    };
+  }
+
+  // --- Public Catalog, Rankings & Search ---
+  app.get('/api/rankings', (_req, res) => {
+    const store = loadStoreReadOnly();
+    const snap = buildPublicCatalogSnapshot(store);
+    res.json({
+      ...snap.rankings,
+      signature: computeCatalogSignature(store),
+    });
+  });
+
+  app.get('/api/catalog', (req, res) => {
+    const store = loadStoreReadOnly();
+    const signature = computeCatalogSignature(store);
+    const reqSig = typeof req.query.signature === 'string' ? req.query.signature.trim() : '';
+    const reqSinceRaw = typeof req.query.since === 'string' ? req.query.since.trim() : '';
+    const slimMode =
+      String(req.query.slim || '') === '1' || String(req.query.slim || '') === 'true';
+    const serverTime = new Date().toISOString();
+
+    const snap = buildPublicCatalogSnapshot(store);
+
+    if (reqSig && reqSig === signature && !reqSinceRaw) {
+      return res.json({
+        unchanged: true,
+        catalogVersion: liveCatalogVersion,
+        signature,
+        bannerDramaIds: snap.bannerDramaIds,
+        rankings: snap.rankings,
+        notifications: snap.notifications,
+        serverTime,
+      });
+    }
+
+    if (reqSinceRaw) {
+      const sinceMs = Date.parse(reqSinceRaw);
+      if (Number.isFinite(sinceMs)) {
+        const isChanged = (iso?: string) => {
+          if (!iso) return true;
+          const t = Date.parse(iso);
+          return !Number.isFinite(t) || t >= sinceMs - 5000;
+        };
+        return res.json({
+          incremental: true,
+          catalogVersion: liveCatalogVersion,
+          signature,
+          content: snap.content.filter((c) => isChanged(c.updatedAt) || isChanged(c.createdAt)),
+          episodes: snap.episodes.filter((ep) => isChanged(ep.updatedAt)),
+          promos: snap.promos.filter((p) => isChanged(p.updatedAt) || isChanged(p.publishedAt)),
+          channels: snap.channels.filter((ch) => isChanged(ch.updatedAt)),
+          bannerDramaIds: snap.bannerDramaIds,
+          notifications: snap.notifications,
+          rankings: snap.rankings,
+          serverTime,
+        });
+      }
+    }
+
+    const totalPublishedEpisodes = snap.episodes.length;
+    const responseEpisodes = slimMode
+      ? [...snap.episodes]
+          .sort((a, b) => (b.releaseDate || b.updatedAt || '').localeCompare(a.releaseDate || a.updatedAt || ''))
+          .slice(0, 120)
+      : snap.episodes;
+
+    res.json({
+      catalogVersion: liveCatalogVersion,
+      signature,
+      slim: slimMode,
+      totalPublishedEpisodes,
+      content: snap.content,
+      episodes: responseEpisodes,
+      promos: snap.promos,
+      channels: snap.channels,
+      bannerDramaIds: snap.bannerDramaIds,
+      notifications: snap.notifications,
+      rankings: snap.rankings,
+      serverTime,
+    });
+  });
+
+  // Public cursor-paginated episodes for a single drama/title (scales to 20K–30K+ episodes/channel)
+  app.get('/api/content/:id/episodes', (req, res) => {
+    const contentId = String(req.params.id || '').trim();
+    if (!contentId) return res.status(400).json({ error: 'Content ID is required.' });
+    const store = loadStoreReadOnly();
+    const parent = store.content.find((c) => c.id === contentId);
+    if (!parent || !isPubliclyVisible(parent)) {
+      return res.status(404).json({ error: 'Published title not found.' });
+    }
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : undefined;
+    const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit || '50'), 10) || 50));
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+
+    const result = queryEpisodesIndexed(store.episodes, {
+      contentId,
+      status: 'published',
+      publishedOnly: true,
+      q: q || undefined,
+      page,
+      limit,
+      cursor,
+    });
+
+    const filteredItems = result.items.filter((ep) => !isExcludedShortsEpisode(ep));
+    res.json({
+      contentId,
+      items: filteredItems,
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      totalPages: result.totalPages,
+      nextCursor: result.nextCursor,
+      hasMore: result.hasMore,
+      queryTimeMs: result.queryTimeMs,
     });
   });
 
@@ -1578,7 +2029,9 @@ async function startServer() {
     );
     const publicChannels = dedupeRecordsById(store.channels.filter((ch) => isPubliclyVisible(ch)));
     const publicPromos = dedupeRecordsById(
-      store.promos.filter((p) => isPubliclyVisible(p))
+      store.promos.filter(
+        (p) => isPubliclyVisible(p) && isPromoPublishedAfterCutoff(p.publishedAt)
+      )
     );
 
     const matchedContent = publicContent.filter((c) => {
@@ -1650,7 +2103,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/analytics/event', (req, res) => {
+  app.post('/api/analytics/event', async (req: AuthedRequest, res) => {
     const { event, contentId, episodeId, title, isGuest } = req.body || {};
     const store = loadStore();
     if (event === 'guest_session') {
@@ -1658,22 +2111,45 @@ async function startServer() {
       saveStore(store);
       return res.json({ ok: true });
     }
-    if (event === 'play' && typeof contentId === 'string') {
+    if (event === 'play' && typeof contentId === 'string' && contentId.trim()) {
+      const cleanContentId = contentId.trim();
+      const cleanEpisodeId =
+        typeof episodeId === 'string' && episodeId.trim() ? episodeId.trim() : undefined;
+
+      const authUser = await resolveUserAuth(req).catch(() => null);
+      const rawViewerId = authUser?.uid
+        ? `u:${authUser.uid}`
+        : `a:${req.ip || 'unknown'}:${String(req.headers['user-agent'] || '').slice(0, 80)}`;
+      const viewerKey = crypto.createHash('sha256').update(rawViewerId).digest('hex').slice(0, 16);
+      const dedupeKey = `${viewerKey}:${cleanContentId}:${cleanEpisodeId || ''}`;
+      const nowMs = Date.now();
+      const lastMs = playDedupMap.get(dedupeKey);
+      if (lastMs && nowMs - lastMs < PLAY_DEDUPE_WINDOW_MS) {
+        return res.json({ ok: true, deduplicated: true });
+      }
+      playDedupMap.set(dedupeKey, nowMs);
+      if (playDedupMap.size > 5000) {
+        for (const [k, t] of playDedupMap.entries()) {
+          if (nowMs - t > PLAY_DEDUPE_WINDOW_MS) playDedupMap.delete(k);
+        }
+      }
+
       store.analytics.totalPlays += 1;
-      const item = store.content.find((c) => c.id === contentId);
-      if (item) item.viewCount += 1;
-      if (typeof episodeId === 'string') {
-        const ep = store.episodes.find((e) => e.id === episodeId);
-        if (ep) ep.viewCount += 1;
+      const item = store.content.find((c) => c.id === cleanContentId);
+      if (item) item.viewCount = (item.viewCount || 0) + 1;
+      if (cleanEpisodeId) {
+        const ep = store.episodes.find((e) => e.id === cleanEpisodeId);
+        if (ep) ep.viewCount = (ep.viewCount || 0) + 1;
       }
       store.analytics.recentPlayEvents.unshift({
-        contentId,
-        episodeId: typeof episodeId === 'string' ? episodeId : undefined,
+        contentId: cleanContentId,
+        episodeId: cleanEpisodeId,
         title: typeof title === 'string' ? title.slice(0, 120) : 'Playback',
         isGuest: Boolean(isGuest),
-        timestamp: new Date().toISOString(),
+        viewerKey,
+        timestamp: new Date(nowMs).toISOString(),
       });
-      store.analytics.recentPlayEvents = store.analytics.recentPlayEvents.slice(0, 100);
+      store.analytics.recentPlayEvents = store.analytics.recentPlayEvents.slice(0, 2000);
       saveStore(store);
       return res.json({ ok: true });
     }
@@ -2229,6 +2705,10 @@ async function startServer() {
         user.displayName = 'Member';
         user.customUsernameSet = false;
         dirty = true;
+      } else if (!user.customUsernameSet && hasCompletedCustomUsername(user)) {
+        // Safe backward-compatible migration for existing users who already saved a username
+        user.customUsernameSet = true;
+        dirty = true;
       }
       if (dirty) {
         user.updatedAt = new Date().toISOString();
@@ -2237,13 +2717,12 @@ async function startServer() {
       return user;
     });
 
-    const needsUsernameSetup =
-      !stored.customUsernameSet ||
-      !stored.displayName ||
-      stored.displayName.includes('@') ||
-      stored.displayName.trim().length > 10 ||
-      stored.displayName === 'Member' ||
-      stored.displayName === cleanEmail.split('@')[0];
+    const hasValidPermanentUsername = hasCompletedCustomUsername(stored);
+    const needsUsernameSetup = !hasValidPermanentUsername;
+    const cooldown = getUsernameCooldownState({
+      customUsernameSet: hasValidPermanentUsername,
+      lastUsernameChangedAt: stored.lastUsernameChangedAt,
+    });
 
     const isOwner = isAuthorizedOwnerEmail(cleanEmail, true);
     const userToken = signSessionToken({
@@ -2278,7 +2757,10 @@ async function startServer() {
         isOwner,
         role: isOwner ? 'owner' : 'user',
         authProvider: 'firebase_google',
-        customUsernameSet: !needsUsernameSetup,
+        customUsernameSet: hasValidPermanentUsername,
+        lastUsernameChangedAt: cooldown.lastUsernameChangedAt,
+        nextUsernameChangeAt: cooldown.nextUsernameChangeAt,
+        canChangeUsername: cooldown.canChangeUsername,
         preferences: stored.preferences,
       },
       watchlist: stored.watchlist,
@@ -2300,26 +2782,32 @@ async function startServer() {
     const store = loadStore();
     const stored = ensureStoredUserForAuth(store, authUser);
     const isOwner = isAuthorizedOwnerEmail(stored.email || authUser.email, stored.emailVerified);
+    const isCustomSet =
+      authUser.authProvider === 'firebase_google'
+        ? hasCompletedCustomUsername(stored)
+        : Boolean(stored.customUsernameSet ?? true);
+    const cooldown = getUsernameCooldownState({
+      customUsernameSet: isCustomSet,
+      lastUsernameChangedAt: stored.lastUsernameChangedAt,
+    });
+    const safeDisplayName =
+      stored.displayName && stored.displayName.includes('@') ? 'Member' : stored.displayName;
     return res.json({
       authenticated: true,
+      needsUsernameSetup: authUser.authProvider === 'firebase_google' ? !isCustomSet : false,
       user: {
         mode: 'registered',
         uid: stored.uid,
         email: stored.email,
-        displayName: stored.displayName,
+        displayName: safeDisplayName,
         emailVerified: stored.emailVerified,
         isOwner,
         role: isOwner ? 'owner' : 'user',
         authProvider: authUser.authProvider,
-        customUsernameSet:
-          authUser.authProvider === 'firebase_google'
-            ? Boolean(
-                stored.customUsernameSet &&
-                  stored.displayName &&
-                  !stored.displayName.includes('@') &&
-                  stored.displayName.length <= 10
-              )
-            : true,
+        customUsernameSet: isCustomSet,
+        lastUsernameChangedAt: cooldown.lastUsernameChangedAt,
+        nextUsernameChangeAt: cooldown.nextUsernameChangeAt,
+        canChangeUsername: cooldown.canChangeUsername,
         preferences: stored.preferences,
       },
       watchlist: stored.watchlist,
@@ -2347,34 +2835,82 @@ async function startServer() {
     const result = await withStoreLock(() => {
       const store = loadStore();
       const user = ensureStoredUserForAuth(store, req.userSession!);
+      const alreadyCompleted = hasCompletedCustomUsername(user);
+      const existingCooldown = getUsernameCooldownState({
+        customUsernameSet: alreadyCompleted,
+        lastUsernameChangedAt: user.lastUsernameChangedAt,
+      });
+      const unchanged = (user.displayName || '').trim() === raw;
+      // 7-day cooldown applies strictly to OPTIONAL changes AFTER initial setup is completed.
+      if (alreadyCompleted && !unchanged && !existingCooldown.canChangeUsername) {
+        const nextLabel = existingCooldown.nextUsernameChangeAt
+          ? new Date(existingCooldown.nextUsernameChangeAt).toLocaleString()
+          : 'in 7 days';
+        return {
+          status: 429 as const,
+          error: `You can change your username once every 7 days. Next eligible change: ${nextLabel}.`,
+          nextUsernameChangeAt: existingCooldown.nextUsernameChangeAt,
+        };
+      }
       const normalized = raw.toLowerCase();
       const duplicate = store.users.find(
         (u) => u.uid !== user.uid && (u.displayName || '').trim().toLowerCase() === normalized
       );
       if (duplicate) {
-        return { error: 'That username is already taken. Try another one.' } as const;
+        return {
+          status: 409 as const,
+          error: 'That username is already taken. Try another one.',
+        };
       }
+      const nowIso = new Date().toISOString();
+      const clientLastIso =
+        typeof req.body?.lastUsernameChangedAt === 'string' &&
+        Number.isFinite(Date.parse(req.body.lastUsernameChangedAt))
+          ? req.body.lastUsernameChangedAt
+          : undefined;
       user.displayName = raw;
       user.customUsernameSet = true;
-      user.updatedAt = new Date().toISOString();
+      if (!alreadyCompleted || !unchanged || !user.lastUsernameChangedAt) {
+        // Preserve authoritative timestamp when syncing an already-completed Firestore username
+        user.lastUsernameChangedAt = !alreadyCompleted && clientLastIso ? clientLastIso : nowIso;
+      }
+      user.updatedAt = nowIso;
       saveStore(store);
+      const nextCooldown = getUsernameCooldownState({
+        customUsernameSet: true,
+        lastUsernameChangedAt: user.lastUsernameChangedAt,
+      });
       return {
         displayName: user.displayName,
         customUsernameSet: true,
-      } as const;
+        lastUsernameChangedAt: nextCooldown.lastUsernameChangedAt,
+        nextUsernameChangeAt: nextCooldown.nextUsernameChangeAt,
+        canChangeUsername: nextCooldown.canChangeUsername,
+      };
     });
 
     if ('error' in result) {
-      return res.status(409).json({ error: result.error });
+      return res.status(result.status ?? 400).json({
+        error: result.error,
+        ...(result.nextUsernameChangeAt
+          ? { nextUsernameChangeAt: result.nextUsernameChangeAt }
+          : {}),
+      });
     }
-    return res.json({ ok: true, displayName: result.displayName, customUsernameSet: true });
+    return res.json({ ok: true, ...result });
   });
 
   app.put('/api/user/preferences', requireUser, (req: AuthedRequest, res) => {
     const store = loadStore();
     const user = ensureStoredUserForAuth(store, req.userSession!);
     const { displayName, preferences } = req.body || {};
-    if (typeof displayName === 'string' && displayName.trim()) {
+    // Prevent bypassing the 7-day username cooldown & uniqueness check through preferences
+    if (
+      typeof displayName === 'string' &&
+      displayName.trim() &&
+      !user.customUsernameSet &&
+      user.authProvider !== 'firebase_google'
+    ) {
       user.displayName = displayName.trim().slice(0, 80);
     }
     if (preferences && typeof preferences === 'object') {
@@ -2412,8 +2948,13 @@ async function startServer() {
           typeof preferences.notifyPromos === 'boolean'
             ? preferences.notifyPromos
             : user.preferences.notifyPromos,
+        notifyInactivity:
+          typeof preferences.notifyInactivity === 'boolean'
+            ? preferences.notifyInactivity
+            : user.preferences.notifyInactivity !== false,
       };
     }
+    user.lastActiveAt = new Date().toISOString();
     user.updatedAt = new Date().toISOString();
     saveStore(store);
     res.json({ ok: true, preferences: user.preferences, displayName: user.displayName });
@@ -2451,6 +2992,392 @@ async function startServer() {
     saveStore(store);
     clearSessionCookie(req, res, 'dm_user_session');
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // CORE SYSTEMS: RECOMMENDATIONS, CONTINUE WATCHING, LIBRARY, NOTIFICATIONS,
+  // ADVANCED SEARCH, SMART COLLECTIONS, CAST & CREW, RELEASE CALENDAR, HEALTH
+  // =========================================================================
+
+  app.get('/api/recommendations', async (req: AuthedRequest, res) => {
+    const store = loadStoreReadOnly();
+    const userAuth = await resolveUserAuth(req);
+    const user = userAuth ? store.users.find((u) => u.uid === userAuth.uid) || null : null;
+    const contentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : undefined;
+    const limit = Math.min(24, Math.max(4, Number.parseInt(String(req.query.limit || '12'), 10) || 12));
+    res.json(getPersonalizedRecommendations(store, user, { contentId, limit }));
+  });
+
+  app.get('/api/user/continue-watching', requireUser, (req: AuthedRequest, res) => {
+    const store = loadStoreReadOnly();
+    const user = store.users.find((u) => u.uid === req.userSession!.uid);
+    if (!user) return res.json({ continueWatching: [], completed: [] });
+    res.json(buildUserContinueWatching(store, user));
+  });
+
+  app.post('/api/user/progress', requireUser, async (req: AuthedRequest, res) => {
+    const { contentId, episodeId, progressSeconds, durationSeconds, completed, clientUpdatedAt } =
+      req.body || {};
+    if (typeof contentId !== 'string' || !contentId.trim()) {
+      return res.status(400).json({ error: 'contentId is required.' });
+    }
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const user = ensureStoredUserForAuth(store, req.userSession!);
+      const record = upsertUserWatchProgress(user, {
+        contentId: contentId.trim(),
+        episodeId: typeof episodeId === 'string' && episodeId.trim() ? episodeId.trim() : undefined,
+        progressSeconds: Number(progressSeconds) || 0,
+        durationSeconds: Number(durationSeconds) || 0,
+        completed: Boolean(completed),
+        clientUpdatedAt: typeof clientUpdatedAt === 'string' ? clientUpdatedAt : undefined,
+      });
+      saveStore(store, { skipAutoBackupHook: true });
+      return { record, summary: buildUserContinueWatching(store, user) };
+    });
+    res.json({ ok: true, ...result });
+  });
+
+  app.delete('/api/user/progress/:contentId', requireUser, async (req: AuthedRequest, res) => {
+    const targetContentId = String(req.params.contentId || '').trim();
+    if (!targetContentId) return res.status(400).json({ error: 'contentId is required.' });
+    const summary = await withStoreLock(() => {
+      const store = loadStore();
+      const user = ensureStoredUserForAuth(store, req.userSession!);
+      user.history = (user.history || []).filter((h) => h.contentId !== targetContentId);
+      user.updatedAt = new Date().toISOString();
+      saveStore(store, { skipAutoBackupHook: true });
+      return buildUserContinueWatching(store, user);
+    });
+    res.json({ ok: true, ...summary });
+  });
+
+  app.put('/api/user/ratings', requireUser, async (req: AuthedRequest, res) => {
+    const { contentId, rating } = req.body || {};
+    const num = Number(rating);
+    if (typeof contentId !== 'string' || !contentId.trim() || !Number.isFinite(num) || num < 1 || num > 5) {
+      return res.status(400).json({ error: 'Provide a valid contentId and rating between 1 and 5.' });
+    }
+    const ratings = await withStoreLock(() => {
+      const store = loadStore();
+      const user = ensureStoredUserForAuth(store, req.userSession!);
+      if (!Array.isArray(user.ratings)) user.ratings = [];
+      const nowIso = new Date().toISOString();
+      const idx = user.ratings.findIndex((r) => r.contentId === contentId.trim());
+      if (idx >= 0) {
+        user.ratings[idx] = { contentId: contentId.trim(), rating: Math.round(num), updatedAt: nowIso };
+      } else {
+        user.ratings.unshift({ contentId: contentId.trim(), rating: Math.round(num), updatedAt: nowIso });
+      }
+      user.lastActiveAt = nowIso;
+      user.updatedAt = nowIso;
+      saveStore(store, { skipAutoBackupHook: true });
+      return user.ratings;
+    });
+    res.json({ ok: true, ratings });
+  });
+
+  app.get('/api/user/notifications', requireUser, (req: AuthedRequest, res) => {
+    const store = loadStoreReadOnly();
+    const user = store.users.find((u) => u.uid === req.userSession!.uid);
+    const items = user?.userNotifications || [];
+    const unreadCount = items.filter((n) => !n.read).length;
+    res.json({ ok: true, items, unreadCount });
+  });
+
+  app.post('/api/user/notifications/read', requireUser, async (req: AuthedRequest, res) => {
+    const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : null;
+    const markAll = Boolean(req.body?.markAll);
+    const unreadCount = await withStoreLock(() => {
+      const store = loadStore();
+      const user = ensureStoredUserForAuth(store, req.userSession!);
+      if (!Array.isArray(user.userNotifications)) user.userNotifications = [];
+      for (const n of user.userNotifications) {
+        if (markAll || (ids && ids.includes(n.id))) n.read = true;
+      }
+      user.lastActiveAt = new Date().toISOString();
+      user.updatedAt = new Date().toISOString();
+      saveStore(store, { skipAutoBackupHook: true });
+      return user.userNotifications.filter((n) => !n.read).length;
+    });
+    res.json({ ok: true, unreadCount });
+  });
+
+  app.get('/api/user/library', requireUser, (req: AuthedRequest, res) => {
+    const store = loadStoreReadOnly();
+    const user = store.users.find((u) => u.uid === req.userSession!.uid);
+    if (!user) {
+      return res.json({
+        watchlist: [],
+        continueWatching: [],
+        completed: [],
+        recentlyWatched: [],
+        ratings: [],
+        recommendations: getPersonalizedRecommendations(store, null),
+        unreadNotifications: 0,
+      });
+    }
+    const cw = buildUserContinueWatching(store, user);
+    const recentlyWatched = [...(user.history || [])]
+      .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 30);
+    res.json({
+      displayName: user.displayName,
+      preferences: user.preferences,
+      watchlist: user.watchlist || [],
+      continueWatching: cw.continueWatching,
+      completed: cw.completed,
+      recentlyWatched,
+      ratings: user.ratings || [],
+      recommendations: getPersonalizedRecommendations(store, user),
+      unreadNotifications: (user.userNotifications || []).filter((n) => !n.read).length,
+    });
+  });
+
+  app.get('/api/search/advanced', (req, res) => {
+    const store = loadStoreReadOnly();
+    const result = runAdvancedSearch(store, {
+      q: typeof req.query.q === 'string' ? req.query.q : '',
+      type: typeof req.query.type === 'string' ? req.query.type : 'all',
+      genre: typeof req.query.genre === 'string' ? req.query.genre : '',
+      channel: typeof req.query.channel === 'string' ? req.query.channel : '',
+      year: typeof req.query.year === 'string' ? req.query.year : '',
+      status: typeof req.query.status === 'string' ? req.query.status : '',
+      sort: typeof req.query.sort === 'string' ? req.query.sort : 'relevance',
+      page: Number.parseInt(String(req.query.page || '1'), 10) || 1,
+      limit: Number.parseInt(String(req.query.limit || '24'), 10) || 24,
+    });
+    res.json(result);
+  });
+
+  app.get('/api/collections', (_req, res) => {
+    const store = loadStoreReadOnly();
+    res.json({ ok: true, collections: buildSmartCollections(store) });
+  });
+
+  app.post('/api/admin/collections', requireAdmin, async (req: AuthedRequest, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 80) : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 220) : '';
+    const contentIds: string[] = Array.isArray(req.body?.contentIds)
+      ? Array.from(
+          new Set(
+            (req.body.contentIds as unknown[]).filter((id): id is string => typeof id === 'string')
+          )
+        )
+      : [];
+    if (!title) return res.status(400).json({ error: 'Collection title is required.' });
+    const created = await withStoreLock(() => {
+      const store = loadStore();
+      if (!Array.isArray(store.collections)) store.collections = [];
+      const nowIso = new Date().toISOString();
+      const item = {
+        id: `col_${crypto.randomBytes(6).toString('hex')}`,
+        title,
+        description,
+        kind: 'curated' as const,
+        contentIds,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      store.collections.unshift(item);
+      addAuditLog(store, req.adminSession!.email, 'create_collection', 'system', item.id, title, `Created curated collection (${contentIds.length} titles).`);
+      saveStore(store);
+      return item;
+    });
+    broadcastCatalogUpdate('collection_created');
+    res.json({ ok: true, collection: created });
+  });
+
+  app.put('/api/admin/collections/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const targetId = String(req.params.id || '').trim();
+    const updated = await withStoreLock(() => {
+      const store = loadStore();
+      if (!Array.isArray(store.collections)) return null;
+      const col = store.collections.find((c) => c.id === targetId);
+      if (!col) return null;
+      if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+        col.title = req.body.title.trim().slice(0, 80);
+      }
+      if (typeof req.body?.description === 'string') {
+        col.description = req.body.description.trim().slice(0, 220);
+      }
+      if (Array.isArray(req.body?.contentIds)) {
+        col.contentIds = Array.from(
+          new Set(req.body.contentIds.filter((id: unknown): id is string => typeof id === 'string'))
+        );
+      }
+      col.updatedAt = new Date().toISOString();
+      saveStore(store);
+      return col;
+    });
+    if (!updated) return res.status(404).json({ error: 'Collection not found.' });
+    broadcastCatalogUpdate('collection_updated');
+    res.json({ ok: true, collection: updated });
+  });
+
+  app.delete('/api/admin/collections/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const targetId = String(req.params.id || '').trim();
+    const removed = await withStoreLock(() => {
+      const store = loadStore();
+      if (!Array.isArray(store.collections)) return false;
+      const before = store.collections.length;
+      store.collections = store.collections.filter((c) => c.id !== targetId);
+      if (store.collections.length === before) return false;
+      saveStore(store);
+      return true;
+    });
+    if (!removed) return res.status(404).json({ error: 'Collection not found.' });
+    broadcastCatalogUpdate('collection_deleted');
+    res.json({ ok: true });
+  });
+
+  app.get('/api/people', (req, res) => {
+    const store = loadStoreReadOnly();
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const letter = typeof req.query.letter === 'string' ? req.query.letter : undefined;
+    res.json({ ok: true, items: listPeopleDirectory(store, q, letter) });
+  });
+
+  app.get('/api/people/:name', (req, res) => {
+    const store = loadStoreReadOnly();
+    const profile = getPersonProfile(store, decodeURIComponent(req.params.name || ''));
+    if (!profile) return res.status(404).json({ error: 'Person not found in verified credits.' });
+    res.json({ ok: true, ...profile });
+  });
+
+  app.get('/api/calendar', async (req: AuthedRequest, res) => {
+    const store = loadStoreReadOnly();
+    const userAuth = await resolveUserAuth(req);
+    const user = userAuth ? store.users.find((u) => u.uid === userAuth.uid) || null : null;
+    const savedIds = new Set((user?.watchlist || []).map((w) => w.contentId));
+    res.json({ ok: true, ...buildReleaseCalendar(store, savedIds) });
+  });
+
+  app.get('/api/admin/analytics/health', requireAdmin, (_req, res) => {
+    const store = loadStoreReadOnly();
+    res.json({ ok: true, ...buildOwnerAnalyticsAndHealth(store), urlHealth: getUrlHealthSummary(store) });
+  });
+
+  app.get('/api/admin/health/urls', requireAdmin, (_req, res) => {
+    const store = loadStoreReadOnly();
+    res.json({ ok: true, ...getUrlHealthSummary(store) });
+  });
+
+  app.post('/api/admin/health/verify-r2', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const result = await verifyR2StorageConnection();
+      await withStoreLock(() => {
+        const store = loadStore();
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'verify_r2_storage',
+          'system',
+          'r2_storage',
+          'Cloudflare R2 Verification',
+          result.verified
+            ? 'Live R2 PUT/GET/DELETE probe verified.'
+            : `R2 verification did not pass: ${result.error || 'unconfigured or failed'}`
+        );
+        saveStore(store, { skipAutoBackupHook: true });
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to verify R2 connection.',
+      });
+    }
+  });
+
+  app.post('/api/admin/media-cache/cleanup', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const dryRun = Boolean(req.body?.dryRun);
+      const report = await withStoreLock(() => {
+        const store = loadStore();
+        const result = cleanupLocalMediaCache(store, { dryRun });
+        if (!dryRun) {
+          addAuditLog(
+            store,
+            req.adminSession!.email,
+            'media_cache_cleanup',
+            'system',
+            'media_cache',
+            'Local Media Cache Cleanup',
+            `Freed ${result.mbFreed} MB (${result.removedTempFiles} temp, ${result.removedDuplicateFiles} dup, ${result.removedOrphanFiles} orphan, ${result.removedVariantFiles} variant files). Now ${result.mbAfter} MB / ${result.capMb} MB. Zero content/episode records affected.`
+          );
+          saveStore(store, { skipAutoBackupHook: true });
+        }
+        return result;
+      });
+      res.json({ ok: true, report });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to clean local media cache.',
+      });
+    }
+  });
+
+  app.post('/api/admin/health/check-urls', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const scope =
+        req.body?.scope === 'episodes' || req.body?.scope === 'playlists' ? req.body.scope : 'all';
+      const limit = Math.min(40, Math.max(1, Number(req.body?.limit) || 20));
+      const rawRetry = req.body?.retryTarget;
+      const retryTarget =
+        rawRetry &&
+        (rawRetry.targetType === 'episode' || rawRetry.targetType === 'promo_playlist') &&
+        typeof rawRetry.targetId === 'string' &&
+        rawRetry.targetId.trim().length > 0 &&
+        rawRetry.targetId.length <= 160
+          ? { targetType: rawRetry.targetType, targetId: rawRetry.targetId.trim() }
+          : undefined;
+      const summary = await withStoreLock(async () => {
+        const store = loadStore();
+        const result = await runUrlHealthChecks(store, { scope, limit, retryTarget });
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'url_health_check',
+          'system',
+          'url_health',
+          'URL Health Checker',
+          retryTarget
+            ? `Retried URL health check for ${retryTarget.targetType}:${retryTarget.targetId}.`
+            : `Checked ${limit} URL(s) (scope: ${scope}) — ${result.counts.working} working, ${result.counts.broken} broken, ${result.counts.unavailable} unavailable, ${result.counts.needs_review} needs review.`
+        );
+        saveStore(store, { skipAutoBackupHook: true });
+        return result;
+      });
+      return res.json({ ok: true, ...summary });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'URL health check failed.',
+      });
+    }
+  });
+
+  app.post('/api/admin/notifications/run-inactivity', requireAdmin, async (req: AuthedRequest, res) => {
+    const inactiveDays = Math.min(90, Math.max(1, Number(req.body?.inactiveDays) || 7));
+    const cooldownDays = Math.min(90, Math.max(1, Number(req.body?.cooldownDays) || 7));
+    const outcome = await withStoreLock(() => {
+      const store = loadStore();
+      const result = evaluateInactivityReminders(store, { inactiveDays, cooldownDays });
+      if (result.sentCount > 0) {
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'inactivity_reminders',
+          'system',
+          'notifications',
+          '7-Day Inactivity Reminders',
+          `Dispatched ${result.sentCount} inactivity reminder(s) (${result.skippedCount} skipped due to activity, cooldown, or opt-out).`
+        );
+        saveStore(store, { skipAutoBackupHook: true });
+      }
+      return result;
+    });
+    res.json({ ok: true, ...outcome });
   });
 
   // --- Private Admin Authentication & RBAC ---
@@ -2832,15 +3759,36 @@ async function startServer() {
   });
 
   // --- Protected Admin Catalog, Verification, Upload, Import & Analytics ---
-  app.get('/api/admin/catalog', requireAdmin, (_req, res) => {
-    const store = loadStore();
+  app.get('/api/admin/catalog', requireAdmin, (req, res) => {
+    const store = loadStoreReadOnly();
+    const summaryOnly = String(req.query.summary || '') === '1' || String(req.query.summary || '') === 'true';
+
     const epDatesByContent = new Map<string, string[]>();
+    const episodeCountsByContentId: Record<string, number> = {};
+    const maxEpisodeByContentId: Record<string, { season: number; episode: number }> = {};
+    let publishedEpisodesCount = 0;
+    let pendingEpisodesCount = 0;
+
     for (const ep of store.episodes) {
-      if (!ep.releaseDate) continue;
-      const arr = epDatesByContent.get(ep.contentId);
-      if (arr) arr.push(ep.releaseDate);
-      else epDatesByContent.set(ep.contentId, [ep.releaseDate]);
+      episodeCountsByContentId[ep.contentId] = (episodeCountsByContentId[ep.contentId] || 0) + 1;
+      if (ep.isPublished) publishedEpisodesCount += 1;
+      if (ep.verificationStatus === 'pending_verification') pendingEpisodesCount += 1;
+      const curMax = maxEpisodeByContentId[ep.contentId];
+      const epSeason = ep.seasonNumber || 1;
+      const epNum = ep.episodeNumber || 0;
+      if (!curMax || epSeason > curMax.season || (epSeason === curMax.season && epNum > curMax.episode)) {
+        maxEpisodeByContentId[ep.contentId] = {
+          season: Math.max(curMax?.season || 1, epSeason),
+          episode: epSeason >= (curMax?.season || 1) ? Math.max(curMax?.episode || 0, epNum) : curMax.episode,
+        };
+      }
+      if (ep.releaseDate) {
+        const arr = epDatesByContent.get(ep.contentId);
+        if (arr) arr.push(ep.releaseDate);
+        else epDatesByContent.set(ep.contentId, [ep.releaseDate]);
+      }
     }
+
     const annotatedContent = store.content.map((c) => {
       if (c.type !== 'drama' || c.releaseStatus !== 'on_air' || c.statusReviewFlag === null) {
         return {
@@ -2881,9 +3829,21 @@ async function startServer() {
       .sort((a, b) => b.viewCount - a.viewCount)
       .slice(0, 10);
 
+    const responseEpisodes = summaryOnly
+      ? [...store.episodes]
+          .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+          .slice(0, 80)
+      : store.episodes;
+
     res.json({
+      isSummaryPayload: summaryOnly,
+      totalEpisodesCount: store.episodes.length,
+      publishedEpisodesCount,
+      pendingEpisodesCount,
+      episodeCountsByContentId,
+      maxEpisodeByContentId,
       content: annotatedContent,
-      episodes: store.episodes,
+      episodes: responseEpisodes,
       promos: store.promos,
       promoPlaylistSources: store.promoPlaylistSources || [],
       channels: store.channels,
@@ -2914,6 +3874,718 @@ async function startServer() {
     });
   });
 
+  // Indexed & cursor-paginated Admin Episodes listing (scales to 100K–150K+ episodes)
+  app.get('/api/admin/episodes', requireAdmin, (req, res) => {
+    const store = loadStoreReadOnly();
+    const contentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : undefined;
+    const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(200, Math.max(1, Number.parseInt(String(req.query.limit || '50'), 10) || 50));
+
+    const contentMetaById = new Map<string, { title: string; channel: string }>();
+    for (const c of store.content) {
+      contentMetaById.set(c.id, { title: c.title, channel: c.channelOrStudio || '' });
+    }
+
+    const allowedStatuses = new Set([
+      'all',
+      'published',
+      'draft',
+      'saved',
+      'pending',
+      'pending_publication',
+      'unpublished',
+    ]);
+    const normalizedStatus = (
+      rawStatus === 'pending_publication'
+        ? 'pending'
+        : allowedStatuses.has(rawStatus)
+          ? rawStatus
+          : 'all'
+    ) as 'all' | 'published' | 'draft' | 'saved' | 'pending' | 'unpublished';
+
+    const result = queryEpisodesIndexed(store.episodes, {
+      contentId: contentId || undefined,
+      status: normalizedStatus,
+      q: q || undefined,
+      page,
+      limit,
+      cursor,
+      contentTitleById: contentMetaById,
+    });
+
+    res.json({
+      items: result.items.map((ep) => ({
+        ...ep,
+        publicationStatus: resolvePublicationStatus(ep),
+      })),
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      totalPages: result.totalPages,
+      nextCursor: result.nextCursor,
+      hasMore: result.hasMore,
+      queryTimeMs: result.queryTimeMs,
+    });
+  });
+
+  // Persistent batch-save with checkpoints, O(1) dedupe & partial-failure reporting (NEVER requires publishing)
+  app.post('/api/admin/episodes/batch-save', requireAdmin, async (req: AuthedRequest, res) => {
+    const b = req.body || {};
+    const incoming = Array.isArray(b.episodes) ? b.episodes : [];
+    if (incoming.length === 0) {
+      return res.status(400).json({ error: 'Provide a non-empty episodes array.' });
+    }
+    if (incoming.length > 5000) {
+      return res.status(400).json({
+        error: 'Submit at most 5,000 episodes per batch chunk; split larger imports into checkpointed chunks.',
+      });
+    }
+
+    const batchId =
+      typeof b.batchId === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(b.batchId.trim())
+        ? b.batchId.trim()
+        : `batch_${crypto.randomBytes(6).toString('hex')}`;
+    const defaultContentId =
+      typeof b.contentId === 'string' ? b.contentId.trim() : '';
+    const label =
+      typeof b.label === 'string' && b.label.trim()
+        ? b.label.trim().slice(0, 140)
+        : `Batch save (${incoming.length} items)`;
+    const chunkIndex = Math.max(0, Number.parseInt(String(b.chunkIndex ?? '0'), 10) || 0);
+    const totalChunks = Math.max(1, Number.parseInt(String(b.totalChunks ?? '1'), 10) || 1);
+    const mode = parseSaveMode(b, false);
+    const now = new Date().toISOString();
+
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const contentIds = new Set(store.content.map((c) => c.id));
+      const idxSnapshot = getEpisodeIndex(store.episodes);
+      const seenKeys = new Map<string, string>(idxSnapshot.byVideoKey);
+
+      let savedCount = 0;
+      let updatedCount = 0;
+      let skippedDuplicates = 0;
+      const savedEpisodeIdsSample: string[] = [];
+      const failedItems: { index: number; title?: string; error: string }[] = [];
+      const affectedContentIds = new Set<string>();
+
+      for (let i = 0; i < incoming.length; i++) {
+        const raw = incoming[i] as Record<string, unknown>;
+        if (!raw || typeof raw !== 'object') {
+          failedItems.push({ index: i, error: 'Invalid episode object.' });
+          continue;
+        }
+        const cid =
+          typeof raw.contentId === 'string' && raw.contentId.trim()
+            ? raw.contentId.trim()
+            : defaultContentId;
+        const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 200) : '';
+        if (!cid || !contentIds.has(cid)) {
+          failedItems.push({ index: i, title, error: 'Parent drama/content ID not found.' });
+          continue;
+        }
+        if (!title) {
+          failedItems.push({ index: i, error: 'Episode title is required.' });
+          continue;
+        }
+        const sourceRef =
+          typeof raw.sourceReference === 'string' && raw.sourceReference.trim()
+            ? raw.sourceReference.trim().slice(0, 1000)
+            : typeof (raw.source as MediaSourceConfig | undefined)?.url === 'string'
+              ? String((raw.source as MediaSourceConfig).url).slice(0, 1000)
+              : 'batch_save';
+
+        const epSource: MediaSourceConfig =
+          raw.source && typeof raw.source === 'object'
+            ? (raw.source as MediaSourceConfig)
+            : {
+                kind: 'none',
+                url: '',
+                availableQualities: [],
+                subtitles: [],
+                audioTracks: [],
+              };
+
+        if (mode.publishImmediately && !hasPlayableVideoSource(epSource)) {
+          failedItems.push({
+            index: i,
+            title,
+            error: 'Cannot publish without a playable video source; save as draft instead.',
+          });
+          continue;
+        }
+
+        const dedupeKey = extractStableVideoKey({
+          source: epSource,
+          sourceReference: sourceRef,
+        });
+        if (dedupeKey && seenKeys.has(dedupeKey)) {
+          if (b.updateExisting === true) {
+            const existingId = seenKeys.get(dedupeKey)!;
+            const existingEp = idxSnapshot.byId.get(existingId);
+            if (existingEp) {
+              existingEp.title = title;
+              existingEp.description =
+                typeof raw.description === 'string' ? raw.description.slice(0, 2000) : existingEp.description;
+              existingEp.thumbnailUrl =
+                raw.thumbnailUrl !== undefined
+                  ? sanitizeMediaUrl(raw.thumbnailUrl)
+                  : existingEp.thumbnailUrl;
+              existingEp.updatedAt = now;
+              updatedCount += 1;
+              affectedContentIds.add(existingEp.contentId);
+              if (savedEpisodeIdsSample.length < 20) savedEpisodeIdsSample.push(existingEp.id);
+              continue;
+            }
+          }
+          skippedDuplicates += 1;
+          continue;
+        }
+
+        const releaseDateConfirmed = Boolean(raw.releaseDateConfirmed && raw.releaseDate);
+        const ep: Episode = {
+          id: `ep_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+          contentId: cid,
+          seasonNumber: Math.max(1, Number(raw.seasonNumber || 1) || 1),
+          episodeNumber: Math.max(1, Number(raw.episodeNumber || i + 1) || i + 1),
+          episodeNumberConfirmed: raw.episodeNumberConfirmed !== false,
+          title,
+          titleConfirmed: raw.titleConfirmed !== false,
+          description: typeof raw.description === 'string' ? raw.description.slice(0, 2000) : '',
+          thumbnailUrl: sanitizeMediaUrl(raw.thumbnailUrl),
+          durationMinutes:
+            raw.durationConfirmed && raw.durationMinutes ? Number(raw.durationMinutes) : undefined,
+          durationConfirmed: Boolean(raw.durationConfirmed && raw.durationMinutes),
+          releaseDate: releaseDateConfirmed ? String(raw.releaseDate).slice(0, 20) : undefined,
+          releaseDateConfirmed,
+          releaseStatus: computeAutomaticReleaseStatus(
+            (typeof raw.releaseStatus === 'string' ? raw.releaseStatus : 'released') as ReleaseStatus,
+            typeof raw.releaseDate === 'string' ? raw.releaseDate : undefined,
+            releaseDateConfirmed
+          ),
+          source: epSource,
+          verificationStatus: mode.verificationStatus,
+          isPublished: mode.publishImmediately,
+          publicationStatus: mode.publicationStatus,
+          savedAt: now,
+          publishedAt: mode.publishImmediately ? now : undefined,
+          sourceReference: sourceRef,
+          viewCount: 0,
+          updatedAt: now,
+        };
+        store.episodes.push(ep);
+        if (dedupeKey) seenKeys.set(dedupeKey, ep.id);
+        savedCount += 1;
+        affectedContentIds.add(cid);
+        if (savedEpisodeIdsSample.length < 20) savedEpisodeIdsSample.push(ep.id);
+      }
+
+      if (savedCount > 0 || updatedCount > 0) {
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          mode.publishImmediately ? 'batch_save_publish' : 'batch_save_draft',
+          'episode',
+          batchId,
+          label,
+          `Saved ${savedCount}, updated ${updatedCount}, skipped ${skippedDuplicates} duplicates, failed ${failedItems.length} (status: ${mode.publicationStatus}).`
+        );
+        saveStore(store);
+        invalidateEpisodeIndex();
+        if (b.writeShards === true) {
+          const freshIdx = getEpisodeIndex(store.episodes);
+          for (const cid of affectedContentIds) {
+            const list = freshIdx.byContentId.get(cid);
+            if (list && list.length > 0) {
+              writeContentEpisodeShard(cid, list);
+            }
+          }
+        }
+      }
+
+      // Update persistent batch checkpoint
+      const existingCheckpoints = loadImportCheckpoints();
+      const prev = existingCheckpoints.find((cp) => cp.batchId === batchId);
+      const checkpoint: ImportBatchCheckpoint = {
+        batchId,
+        contentId: defaultContentId || prev?.contentId,
+        label: prev?.label || label,
+        status:
+          failedItems.length > 0 && savedCount === 0 && updatedCount === 0 && skippedDuplicates === 0
+            ? 'failed'
+            : failedItems.length > 0
+              ? 'partial_error'
+              : chunkIndex + 1 >= totalChunks
+                ? 'completed'
+                : 'in_progress',
+        totalSubmitted: (prev?.totalSubmitted || 0) + incoming.length,
+        savedCount: (prev?.savedCount || 0) + savedCount,
+        updatedCount: (prev?.updatedCount || 0) + updatedCount,
+        skippedDuplicates: (prev?.skippedDuplicates || 0) + skippedDuplicates,
+        failedCount: (prev?.failedCount || 0) + failedItems.length,
+        lastChunkIndex: chunkIndex,
+        totalChunks,
+        savedEpisodeIdsSample: [...(prev?.savedEpisodeIdsSample || []), ...savedEpisodeIdsSample].slice(0, 40),
+        failedItems: [...(prev?.failedItems || []), ...failedItems].slice(0, 100),
+        createdAt: prev?.createdAt || now,
+        updatedAt: now,
+      };
+      saveImportCheckpoint(checkpoint);
+
+      return {
+        ok: failedItems.length === 0 || savedCount > 0 || updatedCount > 0 || skippedDuplicates > 0,
+        persisted: true,
+        persistedAt: now,
+        publicationStatus: mode.publicationStatus,
+        batchId,
+        savedCount,
+        updatedCount,
+        skippedDuplicates,
+        failedItems: failedItems.slice(0, 50),
+        checkpoint,
+      };
+    });
+
+    res.status(200).json(result);
+  });
+
+  app.get('/api/admin/import-checkpoints', requireAdmin, (_req, res) => {
+    res.json({ checkpoints: loadImportCheckpoints() });
+  });
+
+  app.get('/api/admin/import-checkpoints/:batchId', requireAdmin, (req, res) => {
+    const target = loadImportCheckpoints().find((cp) => cp.batchId === req.params.batchId);
+    if (!target) return res.status(404).json({ error: 'Import checkpoint not found.' });
+    res.json({ checkpoint: target });
+  });
+
+  // Explicit Publish / Unpublish routes (strictly separate from Save and Delete)
+  app.post('/api/admin/content/:id/publish', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const item = store.content.find((c) => c.id === req.params.id);
+      if (!item) return { errorStatus: 404, error: 'Content item not found.' } as const;
+      if (
+        item.type === 'movie' &&
+        isPlayableStatus(item.releaseStatus) &&
+        !hasPlayableVideoSource(item.source)
+      ) {
+        return {
+          errorStatus: 400,
+          error: 'Cannot publish an active movie without a playable video source. Edit and add a source first.',
+        } as const;
+      }
+      const now = new Date().toISOString();
+      item.verificationStatus = 'approved';
+      item.isPublished = true;
+      item.publicationStatus = 'published';
+      item.publishedAt = now;
+      item.unpublishedAt = undefined;
+      item.updatedAt = now;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'publish_content',
+        'content',
+        item.id,
+        item.title,
+        `Published ${item.type} live from saved database record.`
+      );
+      saveStore(store);
+      return { item, persistedAt: now } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({ ok: true, persisted: true, persistedAt: result.persistedAt, item: result.item });
+  });
+
+  app.post('/api/admin/content/:id/unpublish', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const item = store.content.find((c) => c.id === req.params.id);
+      if (!item) return { errorStatus: 404, error: 'Content item not found.' } as const;
+      const now = new Date().toISOString();
+      item.isPublished = false;
+      item.publicationStatus = 'unpublished';
+      item.unpublishedAt = now;
+      item.updatedAt = now;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'unpublish_content',
+        'content',
+        item.id,
+        item.title,
+        `Removed ${item.type} from public app listing while preserving record, metadata, and media.`
+      );
+      saveStore(store);
+      return { item, persistedAt: now } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({ ok: true, persisted: true, persistedAt: result.persistedAt, item: result.item });
+  });
+
+  app.post('/api/admin/content/:id/episodes/publish-all', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const parent = store.content.find((c) => c.id === req.params.id);
+      if (!parent) return { errorStatus: 404, error: 'Parent drama not found.' } as const;
+      const now = new Date().toISOString();
+      let publishedCount = 0;
+      let skippedNoSource = 0;
+      for (const ep of store.episodes) {
+        if (ep.contentId !== parent.id) continue;
+        if (ep.isPublished && ep.verificationStatus === 'approved' && ep.publicationStatus === 'published') {
+          continue;
+        }
+        if (isPlayableStatus(ep.releaseStatus) && !hasPlayableVideoSource(ep.source)) {
+          skippedNoSource += 1;
+          continue;
+        }
+        ep.isPublished = true;
+        ep.verificationStatus = 'approved';
+        ep.publicationStatus = 'published';
+        ep.publishedAt = now;
+        ep.unpublishedAt = undefined;
+        ep.updatedAt = now;
+        evaluateNewEpisodeNotifications(store, ep);
+        publishedCount += 1;
+      }
+      if (publishedCount > 0) {
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'publish_all_episodes',
+          'content',
+          parent.id,
+          parent.title,
+          `Published ${publishedCount} saved episode(s) live${skippedNoSource ? ` (${skippedNoSource} skipped: missing playable source)` : ''}.`
+        );
+        saveStore(store);
+        invalidateEpisodeIndex();
+      }
+      return { publishedCount, skippedNoSource, persistedAt: now } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({
+      ok: true,
+      persisted: true,
+      persistedAt: result.persistedAt,
+      publishedCount: result.publishedCount,
+      skippedNoSource: result.skippedNoSource,
+    });
+  });
+
+  app.post('/api/admin/episodes/:id/publish', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const ep = store.episodes.find((e) => e.id === req.params.id);
+      if (!ep) return { errorStatus: 404, error: 'Episode not found.' } as const;
+      if (isPlayableStatus(ep.releaseStatus) && !hasPlayableVideoSource(ep.source)) {
+        return {
+          errorStatus: 400,
+          error: 'Cannot publish an active episode without a playable video source.',
+        } as const;
+      }
+      const now = new Date().toISOString();
+      ep.verificationStatus = 'approved';
+      ep.isPublished = true;
+      ep.publicationStatus = 'published';
+      ep.publishedAt = now;
+      ep.unpublishedAt = undefined;
+      ep.updatedAt = now;
+      const notifyRes = evaluateNewEpisodeNotifications(store, ep);
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'publish_episode',
+        'episode',
+        ep.id,
+        ep.title,
+        `Published Episode S${ep.seasonNumber}E${ep.episodeNumber} live (${notifyRes.createdCount} eligible user notification(s)).`
+      );
+      saveStore(store);
+      invalidateEpisodeIndex();
+      return { item: ep, persistedAt: now, notificationsSent: notifyRes.createdCount } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({ ok: true, persisted: true, persistedAt: result.persistedAt, item: result.item });
+  });
+
+  app.post('/api/admin/episodes/:id/unpublish', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const ep = store.episodes.find((e) => e.id === req.params.id);
+      if (!ep) return { errorStatus: 404, error: 'Episode not found.' } as const;
+      const now = new Date().toISOString();
+      ep.isPublished = false;
+      ep.publicationStatus = 'unpublished';
+      ep.unpublishedAt = now;
+      ep.updatedAt = now;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'unpublish_episode',
+        'episode',
+        ep.id,
+        ep.title,
+        `Removed Episode S${ep.seasonNumber}E${ep.episodeNumber} from public app listing while preserving record.`
+      );
+      saveStore(store);
+      invalidateEpisodeIndex();
+      return { item: ep, persistedAt: now } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({ ok: true, persisted: true, persistedAt: result.persistedAt, item: result.item });
+  });
+
+  app.post('/api/admin/promos/:id/publish', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const promo = store.promos.find((p) => p.id === req.params.id);
+      if (!promo) return { errorStatus: 404, error: 'Promo not found.' } as const;
+      const now = new Date().toISOString();
+      promo.verificationStatus = 'approved';
+      promo.isPublished = true;
+      promo.publicationStatus = 'published';
+      promo.publishedAt = promo.publishedAt || now.slice(0, 10);
+      promo.unpublishedAt = undefined;
+      promo.updatedAt = now;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'publish_promo',
+        'promo',
+        promo.id,
+        promo.title,
+        'Published promo live from saved record.'
+      );
+      saveStore(store);
+      return { item: promo, persistedAt: now } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({ ok: true, persisted: true, persistedAt: result.persistedAt, item: result.item });
+  });
+
+  app.post('/api/admin/promos/:id/unpublish', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const promo = store.promos.find((p) => p.id === req.params.id);
+      if (!promo) return { errorStatus: 404, error: 'Promo not found.' } as const;
+      const now = new Date().toISOString();
+      promo.isPublished = false;
+      promo.publicationStatus = 'unpublished';
+      promo.unpublishedAt = now;
+      promo.updatedAt = now;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'unpublish_promo',
+        'promo',
+        promo.id,
+        promo.title,
+        'Removed promo from public app listing while preserving record.'
+      );
+      saveStore(store);
+      return { item: promo, persistedAt: now } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({ ok: true, persisted: true, persistedAt: result.persistedAt, item: result.item });
+  });
+
+  app.post('/api/admin/channels/:id/publish', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const ch = store.channels.find((c) => c.id === req.params.id);
+      if (!ch) return { errorStatus: 404, error: 'Channel not found.' } as const;
+      const now = new Date().toISOString();
+      ch.verificationStatus = 'approved';
+      ch.isPublished = true;
+      ch.publicationStatus = 'published';
+      ch.publishedAt = now;
+      ch.unpublishedAt = undefined;
+      ch.updatedAt = now;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'publish_channel',
+        'channel',
+        ch.id,
+        ch.name,
+        'Published live channel from saved record.'
+      );
+      saveStore(store);
+      return { item: ch, persistedAt: now } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({ ok: true, persisted: true, persistedAt: result.persistedAt, item: result.item });
+  });
+
+  app.post('/api/admin/channels/:id/unpublish', requireAdmin, async (req: AuthedRequest, res) => {
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const ch = store.channels.find((c) => c.id === req.params.id);
+      if (!ch) return { errorStatus: 404, error: 'Channel not found.' } as const;
+      const now = new Date().toISOString();
+      ch.isPublished = false;
+      ch.publicationStatus = 'unpublished';
+      ch.unpublishedAt = now;
+      ch.updatedAt = now;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'unpublish_channel',
+        'channel',
+        ch.id,
+        ch.name,
+        'Removed live channel from public listing while preserving record.'
+      );
+      saveStore(store);
+      return { item: ch, persistedAt: now } as const;
+    });
+    if ('error' in result) return res.status(result.errorStatus ?? 400).json({ error: result.error });
+    res.json({ ok: true, persisted: true, persistedAt: result.persistedAt, item: result.item });
+  });
+
+  // Scalability diagnostics & isolated sandbox benchmark (NEVER touches production database)
+  app.get('/api/admin/scale/diagnostics', requireAdmin, (_req, res) => {
+    const store = loadStoreReadOnly();
+    const idx = getEpisodeIndex(store.episodes);
+    const fileStats = getStoreFileStats();
+    const shards = getShardsInfo();
+    const mem = process.memoryUsage();
+    const bytesPerEpisode =
+      store.episodes.length > 0 && fileStats
+        ? Math.round((fileStats.sizeBytes * 0.72) / store.episodes.length)
+        : 450;
+    const est150kMb = Number(((150000 * bytesPerEpisode) / (1024 * 1024)).toFixed(1));
+
+    res.json({
+      storeSizeBytes: fileStats?.sizeBytes || 0,
+      storeSizeMb: Number(((fileStats?.sizeBytes || 0) / (1024 * 1024)).toFixed(2)),
+      episodeCount: idx.total,
+      contentCount: store.content.length,
+      indexStats: {
+        published: idx.publishedCount,
+        drafts: idx.draftCount,
+        pending: idx.pendingCount,
+        unpublished: idx.unpublishedCount,
+        indexedContentBuckets: idx.byContentId.size,
+        indexedVideoKeys: idx.byVideoKey.size,
+      },
+      shards,
+      checkpointsCount: loadImportCheckpoints().length,
+      memory: {
+        rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+        heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+        heapTotalMb: Number((mem.heapTotal / (1024 * 1024)).toFixed(1)),
+      },
+      estimatedJsonMbAt150k: est150kMb,
+      capacityNotes: [
+        'In-memory read cache + O(1) Map/Set episode index + cursor pagination are active.',
+        `At current ~${bytesPerEpisode} bytes/episode, 150,000 episodes ≈ ${est150kMb} MB raw JSON.`,
+        'Single-file JSON storage is safe up to ~25K–40K episodes (~20–35 MB). Above 30K–50K episodes, migrate primary storage to PostgreSQL (Cloud SQL) and store backup archives in Cloudflare R2.',
+        'Firebase Firestore free-tier daily quota (40K write units/day) cannot absorb full 100K–150K episode backups in one shot.',
+      ],
+    });
+  });
+
+  app.post('/api/admin/scale/benchmark', requireAdmin, (req, res) => {
+    const rawSizes = Array.isArray(req.body?.sizes) ? req.body.sizes : [25000, 100000, 150000];
+    const safeSizes = rawSizes
+      .map((n: unknown) => Number(n))
+      .filter((n: number) => Number.isFinite(n) && n >= 1000 && n <= 160000)
+      .slice(0, 4);
+    const result = runIsolatedScaleBenchmark(safeSizes.length > 0 ? safeSizes : [25000, 100000, 150000]);
+    res.json({
+      ok: true,
+      ...result,
+    });
+  });
+
+  // Read-only classification diagnostic (never deletes or mutates production data)
+  app.get('/api/admin/content/classification-audit', requireAdmin, (_req, res) => {
+    const store = loadStore();
+    const contentById = new Map(store.content.map((c) => [c.id, c]));
+    const countByContent = new Map<string, number>();
+    const suspiciousEpisodesByContent = new Map<
+      string,
+      { count: number; samples: { id: string; title: string; durationMinutes?: number; reason: string }[] }
+    >();
+
+    const nonEpPattern =
+      /\b(?:upcoming\s+episode|next\s+episode|promo|teaser|trailer|recap|summary|highlights?|best\s+moments?|best\s+scenes?|top\s+moments?|memorable\s+scenes?|funny\s+scenes?|emotional\s+scenes?|deleted\s+scenes?|behind\s+the\s+scenes|bts\b|making\s+of|interview|shorts?\b)\b/i;
+    const nonDramaTitlePattern =
+      /\b(?:ramzan\s+transmission|ramazan\s+transmission|ramadan\s+transmission|naat\b|hamd\b|qawwali|tilawat|qirat|bayan\b|muharram|majlis|noha\b|eid\s+special|morning\s+show|game\s+show|talk\s+show|news\s+bulletin)\b/i;
+
+    for (const ep of store.episodes) {
+      countByContent.set(ep.contentId, (countByContent.get(ep.contentId) || 0) + 1);
+      const parent = contentById.get(ep.contentId);
+      if (!parent || parent.type !== 'drama') continue;
+
+      let reason = '';
+      if (nonEpPattern.test(ep.title || '')) {
+        reason = 'Title contains promo/teaser/recap/highlight/non-episode keyword';
+      } else if (typeof ep.durationMinutes === 'number' && ep.durationMinutes > 0 && ep.durationMinutes < 15) {
+        reason = `Short duration (${ep.durationMinutes}m — typical drama episodes are 25–50m)`;
+      }
+
+      if (reason) {
+        const bucket = suspiciousEpisodesByContent.get(ep.contentId) || { count: 0, samples: [] };
+        bucket.count += 1;
+        if (bucket.samples.length < 5) {
+          bucket.samples.push({
+            id: ep.id,
+            title: ep.title,
+            durationMinutes: ep.durationMinutes,
+            reason,
+          });
+        }
+        suspiciousEpisodesByContent.set(ep.contentId, bucket);
+      }
+    }
+
+    const flaggedDramas = store.content
+      .filter((c) => c.type === 'drama')
+      .map((c) => {
+        const epCount = countByContent.get(c.id) || 0;
+        const susp = suspiciousEpisodesByContent.get(c.id);
+        const reasons: string[] = [];
+        if (nonDramaTitlePattern.test(c.title || '')) {
+          reasons.push('Non-drama transmission/religious/show title');
+        }
+        if (epCount >= 120) {
+          reasons.push(`Unusually high episode count (${epCount})`);
+        }
+        if (susp && susp.count > 0) {
+          reasons.push(`${susp.count} episode(s) look like promo/recap/highlight/short clips`);
+        }
+        if (reasons.length === 0) return null;
+        return {
+          id: c.id,
+          title: c.title,
+          channelOrStudio: c.channelOrStudio,
+          episodeCount: epCount,
+          suspiciousEpisodeCount: susp?.count || 0,
+          reasons,
+          samples: susp?.samples || [],
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => b.suspiciousEpisodeCount - a.suspiciousEpisodeCount || b.episodeCount - a.episodeCount);
+
+    res.json({
+      readOnly: true,
+      note: 'Diagnostic report only. No existing production records were modified or deleted.',
+      totalDramas: store.content.filter((c) => c.type === 'drama').length,
+      totalEpisodes: store.episodes.length,
+      flaggedDramaCount: flaggedDramas.length,
+      flaggedDramas,
+    });
+  });
+
   app.post('/api/admin/content', requireAdmin, async (req: AuthedRequest, res) => {
     const b = req.body || {};
     if (
@@ -2940,8 +4612,9 @@ async function startServer() {
     );
     const allowSchedule = nextStatus === 'on_air';
 
-    // YouTube-style Upload & Go: auto-publish live by default unless explicitly drafted
-    const publishImmediately = b.publishImmediately !== false;
+    // Independent Save vs Publish: defaults to persistent saved draft unless saveMode:'publish' or publishImmediately:true
+    const saveModeMeta = parseSaveMode(b, false);
+    const publishImmediately = saveModeMeta.publishImmediately;
     const parsedSource = b.source && typeof b.source === 'object' ? (b.source as MediaSourceConfig) : undefined;
     if (
       publishImmediately &&
@@ -3007,8 +4680,11 @@ async function startServer() {
         typeof b.linkedPlaylistUrl === 'string' && b.linkedPlaylistUrl.trim()
           ? sanitizeMediaUrl(b.linkedPlaylistUrl)
           : undefined,
-      verificationStatus: publishImmediately ? 'approved' : 'pending_verification',
+      verificationStatus: saveModeMeta.verificationStatus,
       isPublished: publishImmediately,
+      publicationStatus: saveModeMeta.publicationStatus,
+      savedAt: now,
+      publishedAt: publishImmediately ? now : undefined,
       scheduledPublishAt:
         typeof b.scheduledPublishAt === 'string' && b.scheduledPublishAt
           ? b.scheduledPublishAt
@@ -3059,7 +4735,12 @@ async function startServer() {
       );
       saveStore(store);
     });
-    res.status(201).json({ item: newItem });
+    res.status(201).json({
+      item: newItem,
+      persisted: true,
+      persistedAt: now,
+      publicationStatus: newItem.publicationStatus,
+    });
   });
 
   app.put('/api/admin/content/:id', requireAdmin, async (req: AuthedRequest, res) => {
@@ -3462,13 +5143,15 @@ async function startServer() {
       subtitles: [],
       audioTracks: [],
     };
-    const publishImmediately = b.publishImmediately !== false;
+    const epSaveMode = parseSaveMode(b, false);
+    const publishImmediately = epSaveMode.publishImmediately;
     if (publishImmediately && isPlayableStatus(nextEpStatus) && !hasPlayableVideoSource(epSource)) {
       return res.status(400).json({
         error:
           'Cannot publish an active episode without a valid playable video source (Cloudflare Stream, HLS, MP4, or permitted embed).',
       });
     }
+    const epNow = new Date().toISOString();
 
     const ep: Episode = {
       id: `ep_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
@@ -3492,11 +5175,14 @@ async function startServer() {
         ? { introEndSeconds: Math.floor(b.introEndSeconds) }
         : {}),
       source: epSource,
-      verificationStatus: publishImmediately ? 'approved' : 'pending_verification',
+      verificationStatus: epSaveMode.verificationStatus,
       isPublished: publishImmediately,
+      publicationStatus: epSaveMode.publicationStatus,
+      savedAt: epNow,
+      publishedAt: publishImmediately ? epNow : undefined,
       sourceReference: b.sourceReference.trim().slice(0, 1000),
       viewCount: 0,
-      updatedAt: new Date().toISOString(),
+      updatedAt: epNow,
     };
     await persistEpisodeThumbnail(ep);
 
@@ -3527,7 +5213,13 @@ async function startServer() {
       return true;
     });
     if (!created) return res.status(404).json({ error: 'Parent drama not found.' });
-    res.status(201).json({ item: ep });
+    invalidateEpisodeIndex();
+    res.status(201).json({
+      item: ep,
+      persisted: true,
+      persistedAt: epNow,
+      publicationStatus: ep.publicationStatus,
+    });
   });
 
   app.put('/api/admin/episodes/:id', requireAdmin, async (req: AuthedRequest, res) => {
@@ -3635,7 +5327,9 @@ async function startServer() {
     ) {
       return res.status(400).json({ error: 'Promo title and sourceReference are required.' });
     }
-    const publishImmediately = b.publishImmediately !== false;
+    const promoSaveMode = parseSaveMode(b, false);
+    const publishImmediately = promoSaveMode.publishImmediately;
+    const promoNow = new Date().toISOString();
     const result = await withStoreLock(() => {
       const store = loadStore();
       const drama =
@@ -3685,10 +5379,12 @@ async function startServer() {
           releaseDateConfirmed
         ),
         linkedEpisodeId: typeof b.linkedEpisodeId === 'string' ? b.linkedEpisodeId : undefined,
-        verificationStatus: publishImmediately ? 'approved' : 'pending_verification',
+        verificationStatus: promoSaveMode.verificationStatus,
         isPublished: publishImmediately,
+        publicationStatus: promoSaveMode.publicationStatus,
+        savedAt: promoNow,
         sourceReference: b.sourceReference.trim().slice(0, 1000),
-        updatedAt: new Date().toISOString(),
+        updatedAt: promoNow,
       };
       store.promos.unshift(promo);
       if (publishImmediately) {
@@ -3717,7 +5413,12 @@ async function startServer() {
     if ('error' in result) {
       return res.status(result.errorStatus ?? 404).json({ error: result.error });
     }
-    res.status(201).json({ item: result.promo });
+    res.status(201).json({
+      item: result.promo,
+      persisted: true,
+      persistedAt: promoNow,
+      publicationStatus: result.promo.publicationStatus,
+    });
   });
 
   app.put('/api/admin/promos/:id', requireAdmin, (req: AuthedRequest, res) => {
@@ -3979,6 +5680,13 @@ async function startServer() {
           skippedCount += 1;
           continue;
         }
+        // Strict Dec 15, 2026 inclusive cutoff: exclude verified old promos; undated -> needs review
+        const verifiedDate = extractVerifiedIsoDate(item.publishedAt);
+        if (verifiedDate && verifiedDate < PROMO_INITIAL_CUTOFF_DATE) {
+          skippedCount += 1;
+          continue;
+        }
+        const hasVerifiedDate = Boolean(verifiedDate);
         const existingPromo = store.promos.find(
           (p) =>
             (item.videoId && p.teaserSource?.url?.includes(item.videoId)) ||
@@ -4039,7 +5747,12 @@ async function startServer() {
           needsReviewCount += 1;
         }
 
-        const shouldApprove = source.autoApprove !== false && !classificationUncertain;
+        if (!hasVerifiedDate) {
+          classificationUncertain = true;
+          classificationReason = `No verified original publication date — queued for Owner review (cutoff: ${PROMO_INITIAL_CUTOFF_DATE}).`;
+          needsReviewCount += 1;
+        }
+        const shouldApprove = hasVerifiedDate && source.autoApprove !== false && !classificationUncertain;
         const promo: UpcomingPromo = {
           id: `prm_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
           contentId: matchedDrama?.id || '',
@@ -4049,7 +5762,7 @@ async function startServer() {
             detectCanonicalPakistaniChannel(plResult.channelTitle || resolvedTarget.channelTitle || '') ||
             'Official Channel'
           ).slice(0, 120),
-          publishedAt: item.publishedAt ? item.publishedAt.slice(0, 10) : nowIso.slice(0, 10),
+          publishedAt: verifiedDate || undefined,
           promoCategory: finalCategory,
           episodeNumber: item.parsedEpisodeNumber,
           episodeNumberConfirmed: hasStrongEpisodeNumber,
@@ -4070,6 +5783,7 @@ async function startServer() {
             ? { classificationUncertain: true, classificationReason }
             : {}),
           verificationStatus: shouldApprove ? 'approved' : 'pending_verification',
+          publicationStatus: shouldApprove ? 'published' : 'pending_publication',
           isPublished: shouldApprove,
           sourceReference: item.watchUrl || source.playlistUrl,
           updatedAt: nowIso,
@@ -4335,7 +6049,9 @@ async function startServer() {
       return res.status(400).json({ error: 'Channel name and sourceReference are required.' });
     }
     const store = loadStore();
-    const publishImmediately = b.publishImmediately !== false;
+    const chSaveMode = parseSaveMode(b, false);
+    const publishImmediately = chSaveMode.publishImmediately;
+    const chNow = new Date().toISOString();
     const ch: LiveChannel = {
       id: `ch_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
       name: b.name.trim().slice(0, 120),
@@ -4349,10 +6065,13 @@ async function startServer() {
         subtitles: [],
         audioTracks: [],
       },
-      verificationStatus: publishImmediately ? 'approved' : 'pending_verification',
+      verificationStatus: chSaveMode.verificationStatus,
       isPublished: publishImmediately,
+      publicationStatus: chSaveMode.publicationStatus,
+      savedAt: chNow,
+      publishedAt: publishImmediately ? chNow : undefined,
       sourceReference: b.sourceReference.trim().slice(0, 1000),
-      updatedAt: new Date().toISOString(),
+      updatedAt: chNow,
     };
     store.channels.unshift(ch);
     addAuditLog(
@@ -4367,7 +6086,12 @@ async function startServer() {
         : `Submitted live channel to Pending Verification.`
     );
     saveStore(store);
-    res.status(201).json({ item: ch });
+    res.status(201).json({
+      item: ch,
+      persisted: true,
+      persistedAt: chNow,
+      publicationStatus: ch.publicationStatus,
+    });
   });
 
   app.put('/api/admin/channels/:id', requireAdmin, (req: AuthedRequest, res) => {
@@ -5909,6 +7633,44 @@ async function startServer() {
     }
   });
 
+  app.get('/api/admin/recovery/scan', requireAdmin, (_req, res) => {
+    try {
+      const report = scanAllRecoverySources();
+      return res.json({ ok: true, report });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Recovery scan failed.',
+      });
+    }
+  });
+
+  app.post('/api/admin/backups/restore-merge', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const backupId = typeof req.body?.backupId === 'string' ? req.body.backupId.trim() : undefined;
+      const includeDemoPlaceholders = Boolean(req.body?.includeDemoPlaceholders);
+      const result = await restoreMissingFromBackupMerge(backupId, req.adminSession!.email, {
+        includeDemoPlaceholders,
+      });
+      const fbToken = await extractVerifiedOwnerFirebaseToken(req);
+      if (
+        result.recoveredContent > 0 ||
+        result.recoveredEpisodes > 0 ||
+        result.recoveredPromos > 0 ||
+        result.recoveredChannels > 0
+      ) {
+        broadcastCatalogUpdate('safe_merge_restore');
+      }
+      return res.json({
+        ...result,
+        status: getBackupDashboardStatus(fbToken),
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Non-destructive merge restore failed.',
+      });
+    }
+  });
+
   app.post('/api/admin/backups/create', requireAdmin, async (req: AuthedRequest, res) => {
     try {
       const fbToken = await extractVerifiedOwnerFirebaseToken(req);
@@ -6859,10 +8621,9 @@ async function startServer() {
         if (!validated.ok || !validated.data) {
           throw new Error(`Invalid snapshot payload: ${validated.errors.join(' ')}`);
         }
-        const restored = validated.data;
-        restored.users = liveStore.users;
-        restored.adminCredential = liveStore.adminCredential;
-        restored.promoPlaylistSources = liveStore.promoPlaylistSources;
+        // SAFE NON-DESTRUCTIVE MERGE: preserve existing live content/episodes/channels & merge missing snapshot records
+        const mergeResult = mergeStoreRecordsSafe(liveStore, validated.data);
+        const restored = mergeResult.merged;
         addAuditLog(
           restored,
           req.adminSession!.email,
@@ -6870,9 +8631,9 @@ async function startServer() {
           'system',
           'backup',
           'Database Snapshot',
-          `Safely restored ${restored.content.length} catalog items and ${restored.episodes.length} episodes (pre-restore backup captured, user accounts & credentials preserved).`
+          `Safely merged snapshot (+${mergeResult.addedContent} titles, +${mergeResult.addedEpisodes} episodes, +${mergeResult.addedPromos} promos; ${mergeResult.preservedNewerLive} newer live records preserved; pre-restore backup captured).`
         );
-        saveStore(restored, { allowCatalogDrop: true, allowEmpty: true });
+        saveStore(restored, { skipAutoBackupHook: true });
       });
       res.json({ ok: true });
     } catch (err) {
@@ -6967,12 +8728,15 @@ self.addEventListener('activate', (event) => {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Dastaan M+ server listening on http://0.0.0.0:${PORT}`);
 
-    // Non-blocking background pass to heal missing local media & upgrade posters/backdrops to /data/media/
+    // Non-blocking background pass to heal missing local media while respecting the local cache cap
     setTimeout(() => {
       void (async () => {
         try {
           const snapshot = loadStore();
-          const healRes = await recoverMissingLocalMediaFromStore(snapshot, { maxItems: 60 });
+          if (isLocalMediaCacheAtCap()) {
+            return;
+          }
+          const healRes = await recoverMissingLocalMediaFromStore(snapshot, { maxItems: 40 });
           if (healRes.recoveredPosters + healRes.recoveredBackdrops + healRes.recoveredCast > 0) {
             await withStoreLock(() => {
               const latest = loadStore();
