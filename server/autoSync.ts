@@ -43,6 +43,7 @@ import {
 } from './store';
 
 export const PROMO_INITIAL_CUTOFF_DATE = '2026-12-15';
+export const UPCOMING_EPISODE_PROMO_CUTOFF_DATE = '2026-12-24';
 export const ON_AIR_RECENCY_DAYS = 30;
 const RECENT_EP_CACHE_BATCH_SIZE = 6;
 const DISCOVERY_CONCURRENCY = 5;
@@ -290,14 +291,21 @@ export function extractVerifiedIsoDate(publishedAt?: string): string | null {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-export function isPromoPublishedAfterCutoff(publishedAt?: string): boolean {
+export function isPromoPublishedAfterCutoff(
+  publishedAt?: string,
+  promoCategory?: PromoCategory
+): boolean {
   const isoDay = extractVerifiedIsoDate(publishedAt);
   if (!isoDay) return false;
-  // Inclusive cutoff: eligible only on or after December 15, 2026
+  // Upcoming Episode Promos strictly require publication AFTER 24 December 2026
+  if (promoCategory === 'upcoming_episode') {
+    return isoDay > UPCOMING_EPISODE_PROMO_CUTOFF_DATE;
+  }
+  // Other promos (e.g. upcoming dramas) remain eligible on or after 15 December 2026
   return isoDay >= PROMO_INITIAL_CUTOFF_DATE;
 }
 
-// Keep alias export enforcing inclusive >= 2026-12-15 cutoff
+// Keep alias export enforcing cutoff rules
 export const isPromoPublishedOnOrAfterCutoff = isPromoPublishedAfterCutoff;
 
 export function getLatestEpisodeDate(episodeDates?: string[]): string | undefined {
@@ -526,6 +534,7 @@ function buildEpisodeFromPlaylistItem(
       parentContent.verificationStatus === 'approved' ? 'approved' : 'pending_verification',
     isPublished: Boolean(parentContent.verificationStatus === 'approved' && parentContent.isPublished),
     sourceReference: item.watchUrl,
+    addedVia: 'full_playlist',
     viewCount: 0,
     updatedAt: now,
   };
@@ -1010,8 +1019,14 @@ async function runAutoSyncJobLoop(
               await withStoreLock(() => {
                 const store = loadStore();
                 for (const item of cleanItems) {
+                  const detectedCat = classifyPromoCategory(
+                    item.title,
+                    item.description || '',
+                    undefined,
+                    item.parsedEpisodeNumber
+                  );
                   const verifiedDate = extractVerifiedIsoDate(item.publishedAt);
-                  if (verifiedDate && verifiedDate < PROMO_INITIAL_CUTOFF_DATE) {
+                  if (verifiedDate && !isPromoPublishedAfterCutoff(verifiedDate, detectedCat)) {
                     skippedOldCount += 1;
                     continue;
                   }
@@ -1044,12 +1059,7 @@ async function runAutoSyncJobLoop(
                     dramaTitle: matchedDrama?.title || guessedDramaName.slice(0, 160),
                     channelName,
                     publishedAt: item.publishedAt ? item.publishedAt.slice(0, 10) : undefined,
-                    promoCategory: classifyPromoCategory(
-                      item.title,
-                      item.description || '',
-                      undefined,
-                      item.parsedEpisodeNumber
-                    ),
+                    promoCategory: detectedCat,
                     episodeNumber: item.parsedEpisodeNumber,
                     episodeNumberConfirmed: Boolean(
                       item.episodeNumberConfirmed && item.parsedEpisodeNumber

@@ -39,9 +39,18 @@ interface OwnerHealthPayload {
   contentAnalytics: {
     totalDramas: number;
     totalMovies: number;
+    totalActiveMovies?: number;
+    totalExcludedMovies?: number;
     totalOsts: number;
+    totalOstTracks?: number;
     totalEpisodes: number;
     totalPromos: number;
+    totalChannels?: number;
+    databaseRecordCount?: number;
+    totalImagesCount?: number;
+    localImageCount?: number;
+    remoteImageCount?: number;
+    missingImageCount?: number;
     publishedContent: number;
     unpublishedContent: number;
     publishedEpisodes: number;
@@ -66,9 +75,18 @@ interface OwnerHealthPayload {
     totalHistoryItems: number;
   };
   systemHealth: {
+    backendStoreStatus?: string;
+    backendStoreLabel?: string;
     storeSizeMb: number;
+    shadowStoreSizeMb?: number;
     shardsSizeMb?: number;
     shardCount?: number;
+    backupsSizeMb?: number;
+    androidSizeMb?: number;
+    workspaceTotalMb?: number;
+    workspaceWithin250MbLimit?: boolean;
+    totalLocalStorageMb?: number;
+    totalCloudStorageMb?: number;
     distSizeMb: number;
     distWithin250MbLimit: boolean;
     deployablePackageMb?: number;
@@ -424,15 +442,15 @@ export const OwnerHealthPanel: React.FC<OwnerHealthPanelProps> = ({
                 </div>
               )}
 
-              {/* Separated 5-Part Storage Breakdown */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              {/* 13-Item Accurate Storage & Catalog Breakdown */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-3 space-y-0.5">
-                  <p className="text-[10px] text-[#8295AD] flex items-center gap-1"><Database className="h-3 w-3" />1. Permanent Backend DB</p>
-                  <p className="text-sm font-display font-bold tabular-nums text-white">
-                    {data.systemHealth.storeSizeMb} MB
+                  <p className="text-[10px] text-[#8295AD] flex items-center gap-1"><Database className="h-3 w-3 text-emerald-400" />1. Permanent Backend DB</p>
+                  <p className="text-sm font-display font-bold tabular-nums text-emerald-300">
+                    {data.systemHealth.backendStoreLabel || (data.systemHealth.storeWritable ? 'Local JSON Store (Active)' : 'Active')}
                   </p>
                   <p className="text-[10px] text-[#8295AD] tabular-nums">
-                    Shards: {data.systemHealth.shardCount ?? 0} ({data.systemHealth.shardsSizeMb ?? 0} MB)
+                    {data.systemHealth.storeSizeMb} MB live · {data.systemHealth.shadowStoreSizeMb ?? 0} MB shadow · {data.systemHealth.shardsSizeMb ?? 0} MB shards
                   </p>
                 </div>
                 <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-3 space-y-1">
@@ -481,8 +499,35 @@ export const OwnerHealthPanel: React.FC<OwnerHealthPanelProps> = ({
                   <p className={`text-sm font-display font-bold tabular-nums ${(data.systemHealth.deployableWithin250MbLimit ?? true) ? 'text-emerald-300' : 'text-red-300'}`}>
                     {data.systemHealth.deployablePackageMb ?? '—'} MB / 250 MB
                   </p>
-                  <p className={`text-[10px] tabular-nums ${data.systemHealth.distWithin250MbLimit ? 'text-[#8295AD]' : 'text-red-300'}`}>
-                    dist/: {data.systemHealth.distSizeMb} MB
+                  <p className="text-[10px] text-[#8295AD] tabular-nums">
+                    dist/: {data.systemHealth.distSizeMb} MB (excl. data/media &amp; backups)
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-3 space-y-0.5">
+                  <p className="text-[10px] text-[#8295AD]">6. Total Cloud Storage</p>
+                  <p className="text-sm font-display font-bold tabular-nums text-white">
+                    {data.systemHealth.totalCloudStorageMb ?? 0} MB
+                  </p>
+                  <p className="text-[10px] text-[#8295AD]">
+                    {data.systemHealth.r2Verified ? 'Cloudflare R2 active' : 'No external bucket connected'}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-3 space-y-0.5">
+                  <p className="text-[10px] text-[#8295AD]">7. Total Local Storage</p>
+                  <p className="text-sm font-display font-bold tabular-nums text-white">
+                    {data.systemHealth.totalLocalStorageMb ?? '—'} MB
+                  </p>
+                  <p className="text-[10px] text-[#8295AD] tabular-nums">
+                    Backups: {data.systemHealth.backupsSizeMb ?? 0} MB · Android: {data.systemHealth.androidSizeMb ?? 0} MB
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-3 space-y-0.5">
+                  <p className="text-[10px] text-[#8295AD]">Workspace Total (Excl. node_modules)</p>
+                  <p className={`text-sm font-display font-bold tabular-nums ${(data.systemHealth.workspaceWithin250MbLimit ?? true) ? 'text-emerald-300' : 'text-amber-300'}`}>
+                    {data.systemHealth.workspaceTotalMb ?? '—'} MB
+                  </p>
+                  <p className="text-[10px] text-[#8295AD]">
+                    Includes local data/media + backups/ + android/
                   </p>
                 </div>
               </div>
@@ -507,15 +552,15 @@ export const OwnerHealthPanel: React.FC<OwnerHealthPanelProps> = ({
                 </div>
               )}
 
-              {/* Catalog & User Metrics */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-center">
+              {/* Catalog & Media Record Counts (Items 8–13) */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-center">
                 {[
-                  { label: 'Dramas', value: data.contentAnalytics.totalDramas },
-                  { label: 'Episodes', value: data.contentAnalytics.totalEpisodes.toLocaleString() },
-                  { label: 'Movies', value: data.contentAnalytics.totalMovies },
-                  { label: 'OSTs / Promos', value: `${data.contentAnalytics.totalOsts} / ${data.contentAnalytics.totalPromos}` },
-                  { label: 'Users (7d Active)', value: `${data.userAnalytics.totalRegisteredUsers} (${data.userAnalytics.activeUsers7d})` },
-                  { label: 'Total Plays', value: data.contentAnalytics.totalPlays.toLocaleString() },
+                  { label: '8. DB Records', value: (data.contentAnalytics.databaseRecordCount ?? (data.contentAnalytics.totalDramas + data.contentAnalytics.totalMovies + data.contentAnalytics.totalOsts + data.contentAnalytics.totalEpisodes + data.contentAnalytics.totalPromos)).toLocaleString() },
+                  { label: '9. Total Dramas', value: data.contentAnalytics.totalDramas.toLocaleString() },
+                  { label: '10. Total Episodes', value: data.contentAnalytics.totalEpisodes.toLocaleString() },
+                  { label: '11. Movies (Act/Excl)', value: `${data.contentAnalytics.totalActiveMovies ?? data.contentAnalytics.totalMovies} / ${data.contentAnalytics.totalExcludedMovies ?? 0}` },
+                  { label: '12. OSTs (Tracks)', value: `${data.contentAnalytics.totalOsts} (${data.contentAnalytics.totalOstTracks ?? 0})` },
+                  { label: '13. Posters & Images', value: `${data.contentAnalytics.totalImagesCount ?? 0} (${data.contentAnalytics.missingImageCount ?? data.systemHealth.missingMediaCount ?? 0} miss)` },
                 ].map((m) => (
                   <div key={m.label} className="rounded-xl bg-[#0B172E]/85 border border-white/10 px-2.5 py-2">
                     <p className="text-[10px] text-[#8295AD]">{m.label}</p>

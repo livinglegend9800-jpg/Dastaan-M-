@@ -136,7 +136,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [heroPosterAspectMap, setHeroPosterAspectMap] = useState<Record<string, 'landscape' | 'portrait'>>({});
   const [personalRecs, setPersonalRecs] = useState<MediaContent[]>([]);
 
+  const NON_DRAMA_BANNER_RE =
+    /\b(?:recaps?|redcap|flashbacks?|highlights?|promos?|promotions?|teasers?|trailers?|best\s+moments?|short\s+clips?|coming\s+soon)\b/i;
+
   const featuredList = useMemo(() => {
+    const isEligibleHero = (c: MediaContent) =>
+      (c.type === 'drama' || c.type === 'movie') && !NON_DRAMA_BANNER_RE.test(c.title || '');
     if (Array.isArray(bannerDramaIds) && bannerDramaIds.length > 0) {
       const byId = new Map(content.map((c) => [c.id, c]));
       const seen = new Set<string>();
@@ -145,13 +150,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         if (!id || seen.has(id)) continue;
         seen.add(id);
         const match = byId.get(id);
-        if (match) out.push(match);
+        if (match && isEligibleHero(match)) out.push(match);
       }
       if (out.length > 0) return out;
     }
-    const explicitlyFeatured = content.filter((c) => c.isFeatured === true);
+    const explicitlyFeatured = content.filter((c) => c.isFeatured === true && isEligibleHero(c));
     if (explicitlyFeatured.length > 0) return explicitlyFeatured;
-    return content.filter((c) => c.type === 'drama' || c.type === 'movie').slice(0, 5);
+    return content
+      .filter(isEligibleHero)
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 5);
   }, [content, bannerDramaIds]);
 
   useEffect(() => {
@@ -249,18 +257,59 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       .slice(0, 15);
   }, [moviesAndDramas]);
 
-  // 5. Geo Classics (verified Geo TV / Geo Entertainment dramas only)
-  const geoClassics = useMemo(() => {
+  // 3. On Air (currently airing/ongoing genuine dramas only)
+  const onAirDramas = useMemo(() => {
     return dramas
-      .filter((d) => /\bgeo\b|harpal\s*geo/i.test(d.channelOrStudio || ''))
+      .filter(
+        (d) =>
+          (d.releaseStatus === 'on_air' || d.releaseStatus === 'releasing_today') &&
+          !NON_DRAMA_BANNER_RE.test(d.title || '')
+      )
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 15);
+  }, [dramas]);
+
+  // 4–7. Channel Classic Rows (10–15 genuine dramas per channel; Hum/ARY auto-hide when 0 in DB)
+  const geoClassic = useMemo(() => {
+    return dramas
+      .filter(
+        (d) =>
+          /\bgeo\b|harpal\s*geo/i.test(d.channelOrStudio || '') &&
+          !NON_DRAMA_BANNER_RE.test(d.title || '')
+      )
       .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.releaseYear || 0) - (a.releaseYear || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
       .slice(0, 15);
   }, [dramas]);
 
-  // 6. Green TV Specials (verified Green Entertainment dramas only)
-  const greenSpecials = useMemo(() => {
+  const greenClassic = useMemo(() => {
     return dramas
-      .filter((d) => /\bgreen\b/i.test(d.channelOrStudio || ''))
+      .filter(
+        (d) =>
+          /\bgreen\b/i.test(d.channelOrStudio || '') &&
+          !NON_DRAMA_BANNER_RE.test(d.title || '')
+      )
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 15);
+  }, [dramas]);
+
+  const humClassic = useMemo(() => {
+    return dramas
+      .filter(
+        (d) =>
+          /\bhum\s*tv\b|\bhum\b/i.test(d.channelOrStudio || '') &&
+          !NON_DRAMA_BANNER_RE.test(d.title || '')
+      )
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 15);
+  }, [dramas]);
+
+  const aryClassic = useMemo(() => {
+    return dramas
+      .filter(
+        (d) =>
+          /\bary\b/i.test(d.channelOrStudio || '') &&
+          !NON_DRAMA_BANNER_RE.test(d.title || '')
+      )
       .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
       .slice(0, 15);
   }, [dramas]);
@@ -275,36 +324,71 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       .slice(0, 15);
   }, [movies]);
 
-  // 10. Split Promo Sections (Upcoming Drama Promos vs Upcoming Episode Promos, >= 2026-12-15 inclusive)
-  const PROMO_CUTOFF = '2026-12-15';
-  const eligiblePromos = useMemo(
-    () =>
-      promos.filter((p) => {
-        const d = typeof p.publishedAt === 'string' ? p.publishedAt.trim().slice(0, 10) : '';
-        return /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= PROMO_CUTOFF;
-      }),
-    [promos]
-  );
+  // 10. Split Promo Sections:
+  // - Upcoming Drama Promos: >= 2026-12-15
+  // - Upcoming Episode Promos: strictly > 2026-12-24
+  const DRAMA_PROMO_CUTOFF = '2026-12-15';
+  const EPISODE_PROMO_CUTOFF = '2026-12-24';
 
   const upcomingDramaPromos = useMemo(() => {
-    return [...eligiblePromos]
-      .filter((p) => p.promoCategory === 'upcoming_drama')
+    return promos
+      .filter((p) => {
+        if (p.promoCategory !== 'upcoming_drama') return false;
+        const d = typeof p.publishedAt === 'string' ? p.publishedAt.trim().slice(0, 10) : '';
+        return /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= DRAMA_PROMO_CUTOFF;
+      })
       .sort((a, b) =>
         (b.publishedAt || b.updatedAt || '').localeCompare(a.publishedAt || a.updatedAt || '')
       )
       .slice(0, 12);
-  }, [eligiblePromos]);
+  }, [promos]);
 
   const upcomingEpisodePromos = useMemo(() => {
-    return [...eligiblePromos]
-      .filter((p) => p.promoCategory !== 'upcoming_drama')
+    return promos
+      .filter((p) => {
+        if (p.promoCategory === 'upcoming_drama') return false;
+        const d = typeof p.publishedAt === 'string' ? p.publishedAt.trim().slice(0, 10) : '';
+        return /^\d{4}-\d{2}-\d{2}$/.test(d) && d > EPISODE_PROMO_CUTOFF;
+      })
       .sort((a, b) =>
         (b.publishedAt || b.updatedAt || '').localeCompare(a.publishedAt || a.updatedAt || '')
       )
       .slice(0, 12);
-  }, [eligiblePromos]);
+  }, [promos]);
 
-  // 11. OST Channels + Filtered OST Playlists
+  // 11. OSTs grouped by channel (for clean horizontal Drama-style rows on Home)
+  const ostGroupsByChannel = useMemo(() => {
+    const groups = new Map<string, MediaContent[]>();
+    for (const o of osts) {
+      const ch = (o.channelOrStudio || 'Official OSTs').trim();
+      const label = /geo/i.test(ch)
+        ? 'Geo TV OSTs'
+        : /green/i.test(ch)
+          ? 'Green Entertainment OSTs'
+          : /hum/i.test(ch)
+            ? 'Hum TV OSTs'
+            : /ary/i.test(ch)
+              ? 'ARY Digital OSTs'
+              : `${ch} OSTs`;
+      const arr = groups.get(label);
+      if (arr) arr.push(o);
+      else groups.set(label, [o]);
+    }
+    return Array.from(groups.entries());
+  }, [osts]);
+
+  // 12. Newly Added (ONLY individually added episodes — bulk full-playlist imports MUST NOT flood this row)
+  const newlyAddedEpisodes = useMemo(() => {
+    return [...episodes]
+      .filter(
+        (ep) =>
+          (ep.addedVia === 'individual_episode' || ep.addedVia === 'manual_single') &&
+          contentById.has(ep.contentId)
+      )
+      .sort((a, b) => (b.publishedAt || b.updatedAt || '').localeCompare(a.publishedAt || a.updatedAt || ''))
+      .slice(0, 15);
+  }, [episodes, contentById]);
+
   const ostChannels = useMemo(() => {
     const set = new Set<string>();
     for (const o of osts) {
@@ -662,15 +746,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {/* 3. Trending Now (only shown when genuine recent viewing/trending activity exists) */}
-      {trendingNow.length > 0 && (
+      {/* 3. On Air (directly below Continue Watching — currently airing genuine dramas only) */}
+      {onAirDramas.length > 0 && (
         <SectionRow
-          title="Trending Now"
+          title="On Air"
           seeAllLabel={t.actions.seeAll}
           onSeeAll={() => onNavigate('dramas')}
         >
           <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {trendingNow.map((item, idx) => (
+            {onAirDramas.map((item, idx) => (
               <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
                 <ContentCard
                   item={item}
@@ -687,7 +771,127 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {/* 4. Most Viewed (only shown when genuine actual viewCount > 0 exists) */}
+      {/* 4. Geo Classic (10–15 genuine Geo Entertainment dramas) */}
+      {geoClassic.length > 0 && (
+        <SectionRow
+          title="Geo Classic"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {geoClassic.map((item, idx) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                  priority={onAirDramas.length === 0 && idx < 4}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 5. Green Classic (10–15 genuine Green Entertainment dramas) */}
+      {greenClassic.length > 0 && (
+        <SectionRow
+          title="Green Classic"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {greenClassic.map((item) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 6. Hum Classic (hidden cleanly when 0 Hum TV dramas in DB) */}
+      {humClassic.length > 0 && (
+        <SectionRow
+          title="Hum Classic"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {humClassic.map((item) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 7. ARY Classic (hidden cleanly when 0 ARY Digital dramas in DB) */}
+      {aryClassic.length > 0 && (
+        <SectionRow
+          title="ARY Classic"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {aryClassic.map((item) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* Optional Trending & Most Viewed (ONLY shown when genuine viewing activity exists) */}
+      {trendingNow.length > 0 && (
+        <SectionRow
+          title="Trending Now"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {trendingNow.map((item) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
       {mostViewed.length > 0 && (
         <SectionRow title="Most Viewed">
           <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
@@ -700,56 +904,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   onPlay={onPlayContent}
                   onDetails={onDetails}
                   onToggleSave={onToggleSave}
-                />
-              </div>
-            ))}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 5. Geo Classics (verified Geo TV / Geo Entertainment dramas only) */}
-      {geoClassics.length > 0 && (
-        <SectionRow
-          title="Geo Classics"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('dramas')}
-        >
-          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {geoClassics.map((item, idx) => (
-              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
-                <ContentCard
-                  item={item}
-                  t={t}
-                  isSaved={savedIds.has(item.id)}
-                  onPlay={onPlayContent}
-                  onDetails={onDetails}
-                  onToggleSave={onToggleSave}
-                  priority={idx < 4}
-                />
-              </div>
-            ))}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 6. Green TV Specials (verified Green Entertainment dramas only) */}
-      {greenSpecials.length > 0 && (
-        <SectionRow
-          title="Green TV Specials"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('dramas')}
-        >
-          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {greenSpecials.map((item, idx) => (
-              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
-                <ContentCard
-                  item={item}
-                  t={t}
-                  isSaved={savedIds.has(item.id)}
-                  onPlay={onPlayContent}
-                  onDetails={onDetails}
-                  onToggleSave={onToggleSave}
-                  priority={geoClassics.length === 0 && idx < 4}
                 />
               </div>
             ))}
@@ -907,45 +1061,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {/* 11. OST Collection (preserved intact below Promos) */}
-      {osts.length > 0 && (
+      {/* 11. OST Horizontal Rows Grouped per Channel */}
+      {ostGroupsByChannel.map(([channelTitle, items]) => (
         <SectionRow
-          title={t.sections.ostSection}
+          key={channelTitle}
+          title={channelTitle}
           seeAllLabel={t.actions.seeAll}
           onSeeAll={() => onNavigate('osts')}
         >
-          {ostChannels.length > 0 && (
-            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
-              <button
-                type="button"
-                onClick={() => setSelectedOstChannel('all')}
-                className={`min-h-[38px] px-4 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-all ${
-                  selectedOstChannel === 'all'
-                    ? 'dm-pill-cta'
-                    : 'dm-row-btn text-[#C0C7C4] hover:text-white'
-                }`}
-              >
-                {t.labels.allChannels}
-              </button>
-              {ostChannels.map((ch) => (
-                <button
-                  key={ch}
-                  type="button"
-                  onClick={() => setSelectedOstChannel(ch)}
-                  className={`min-h-[38px] px-4 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-all ${
-                    selectedOstChannel === ch
-                      ? 'dm-pill-cta'
-                      : 'dm-row-btn text-[#C0C7C4] hover:text-white'
-                  }`}
-                >
-                  {ch}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-            {filteredOsts.slice(0, 6).map((ost) => {
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {items.map((ost) => {
               const trackCount = epCountsByContentId.get(ost.id) || 0;
               return (
                 <div
@@ -954,46 +1079,22 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   tabIndex={0}
                   data-tv-focusable="true"
                   onClick={() => onPlayContent(ost)}
-                  className="group p-3.5 rounded-2xl dm-card dm-card-hover flex items-center justify-between gap-3.5 cursor-pointer"
+                  className="group w-[220px] sm:w-[250px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
                 >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="h-16 w-16 rounded-xl bg-[#101F38] border border-white/10 overflow-hidden shrink-0 flex items-center justify-center">
-                      {ost.posterUrl || ost.backdropUrl ? (
-                        <img
-                          src={ost.posterUrl || ost.backdropUrl}
-                          alt={ost.title}
-                          loading="lazy"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-contain"
-                        />
-                      ) : (
-                        <Music className="h-6 w-6 text-[#19BDF2]" />
-                      )}
-                    </div>
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-1.5 text-[11px] text-[#19BDF2] font-semibold">
-                        <span className="truncate">{ost.channelOrStudio || 'Official OST'}</span>
-                        {trackCount > 0 && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="tabular-nums shrink-0">{trackCount} tracks</span>
-                          </>
-                        )}
-                      </div>
-                      <h3 className="font-display font-bold text-sm text-[#DCEBFA] truncate group-hover:text-[#19BDF2] transition-colors">
-                        {ost.title}
-                      </h3>
-                      {(ost.singer || ost.linkedDramaTitle) && (
-                        <p className="text-[11px] text-[#8295AD] truncate">
-                          {ost.singer ? ost.singer : ''}
-                          {ost.singer && ost.linkedDramaTitle ? ' · ' : ''}
-                          {ost.linkedDramaTitle ? ost.linkedDramaTitle : ''}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="aspect-video bg-[#101F38] relative overflow-hidden flex items-center justify-center">
+                    {ost.posterUrl || ost.backdropUrl ? (
+                      <img
+                        src={buildResponsiveMediaUrl(ost.posterUrl || ost.backdropUrl, 480)}
+                        alt={ost.title}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
+                    ) : (
+                      <Music className="h-7 w-7 text-[#19BDF2]" />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#071426]/70 via-transparent to-transparent pointer-events-none" />
                     <button
                       type="button"
                       onClick={(e) => {
@@ -1001,13 +1102,73 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         onDetails(ost);
                       }}
                       aria-label={t.actions.details}
-                      className="h-9 w-9 rounded-full border border-[#8295AD]/35 text-[#8295AD] hover:border-[#19BDF2] hover:text-[#DCEBFA] inline-flex items-center justify-center cursor-pointer"
+                      className="absolute top-2.5 right-2.5 h-8 w-8 rounded-full bg-[#071426]/80 border border-white/20 text-[#DCEBFA] hover:border-[#19BDF2] inline-flex items-center justify-center cursor-pointer"
                     >
                       <Info className="h-3.5 w-3.5" />
                     </button>
-                    <span className="h-9 w-9 rounded-full dm-pill-cta flex items-center justify-center">
+                    <span className="absolute bottom-2.5 right-2.5 h-9 w-9 rounded-full dm-pill-cta flex items-center justify-center">
+                      <Play className="h-4 w-4 fill-current ml-0.5" />
+                    </span>
+                  </div>
+                  <div className="p-3 space-y-0.5">
+                    <p className="text-[11px] font-semibold text-[#19BDF2] truncate tabular-nums">
+                      {trackCount > 0 ? `${trackCount} tracks` : ost.channelOrStudio || 'Official OST'}
+                    </p>
+                    <h3 className="font-display font-bold text-sm text-[#DCEBFA] line-clamp-1 group-hover:text-[#19BDF2] transition-colors">
+                      {ost.title}
+                    </h3>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </SectionRow>
+      ))}
+
+      {/* 12. Newly Added (strictly individual episodes — excludes bulk full-playlist imports) */}
+      {newlyAddedEpisodes.length > 0 && (
+        <SectionRow
+          title="Newly Added"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('all_episodes')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {newlyAddedEpisodes.map((ep) => {
+              const parent = contentById.get(ep.contentId);
+              if (!parent) return null;
+              return (
+                <div
+                  key={ep.id}
+                  role="button"
+                  tabIndex={0}
+                  data-tv-focusable="true"
+                  onClick={() => onDetails(parent)}
+                  className="group w-[220px] sm:w-[250px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
+                >
+                  <div className="aspect-video bg-[#101F38] relative overflow-hidden">
+                    {ep.thumbnailUrl || parent.backdropUrl || parent.posterUrl ? (
+                      <img
+                        src={buildResponsiveMediaUrl(ep.thumbnailUrl || parent.backdropUrl || parent.posterUrl, 480)}
+                        alt={ep.title}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                      />
+                    ) : (
+                      <div className="h-full w-full flex items-center justify-center">
+                        <Film className="h-6 w-6 text-[#19BDF2]" />
+                      </div>
+                    )}
+                    <span className="absolute bottom-2.5 right-2.5 h-8 w-8 rounded-full dm-pill-cta flex items-center justify-center">
                       <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
                     </span>
+                  </div>
+                  <div className="p-3 space-y-0.5">
+                    <p className="text-[11px] font-semibold text-[#19BDF2] truncate tabular-nums">
+                      {parent.title} · Ep {ep.episodeNumber}
+                    </p>
+                    <p className="text-xs font-bold text-[#DCEBFA] line-clamp-1">{ep.title}</p>
                   </div>
                 </div>
               );
@@ -1406,29 +1567,31 @@ const HomeCastRow: React.FC<{
               </button>
             </div>
 
-            {/* Clean independently scrollable body with bio (if verified) + associated dramas & movies */}
-            <div className="p-5 sm:p-6 overflow-y-auto space-y-5 flex-1">
+            {/* Compact actor details + associated projects visible immediately above the fold */}
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-3.5 flex-1">
               {activeProfile.person.bio && (
-                <p className="text-sm text-[#DCEBFA]/90 leading-relaxed">
+                <p className="text-xs sm:text-sm text-[#DCEBFA]/90 leading-relaxed line-clamp-3">
                   {activeProfile.person.bio}
                 </p>
               )}
 
-              <div className="space-y-3">
-                <h4 className="text-xs font-semibold text-[#8295AD]">
-                  Associated Dramas &amp; Movies
-                </h4>
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-[#38BDF8]">
+                    Associated Dramas &amp; Movies ({activeProfile.credits.length})
+                  </h4>
+                </div>
                 {profileLoading ? (
-                  <div className="py-10 flex items-center justify-center gap-2 text-sm text-[#8295AD]">
+                  <div className="py-6 flex items-center justify-center gap-2 text-sm text-[#8295AD]">
                     <Loader2 className="h-4 w-4 animate-spin text-[#38BDF8]" />
                     <span>Loading projects...</span>
                   </div>
                 ) : activeProfile.credits.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-[#8295AD]">
+                  <p className="py-4 text-center text-xs text-[#8295AD]">
                     No public dramas or movies are linked to this profile yet.
                   </p>
                 ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
                     {activeProfile.credits.map((item) => (
                       <button
                         key={item.id}
@@ -1437,7 +1600,7 @@ const HomeCastRow: React.FC<{
                           setActiveProfile(null);
                           onDetails(item);
                         }}
-                        className="group rounded-2xl bg-[#060D1A]/70 border border-white/10 hover:border-[#19BDF2]/50 overflow-hidden text-left transition-colors cursor-pointer"
+                        className="group rounded-xl bg-[#060D1A]/70 border border-white/10 hover:border-[#19BDF2]/50 overflow-hidden text-left transition-colors cursor-pointer"
                       >
                         <div className="aspect-[2/3] w-full bg-[#0A1628] overflow-hidden">
                           {item.posterUrl ? (
@@ -1450,12 +1613,12 @@ const HomeCastRow: React.FC<{
                             />
                           ) : (
                             <div className="w-full h-full flex items-center justify-center text-[#8295AD]">
-                              <Film className="h-6 w-6" />
+                              <Film className="h-5 w-5" />
                             </div>
                           )}
                         </div>
-                        <div className="p-2.5 space-y-0.5">
-                          <p className="text-xs font-semibold text-white group-hover:text-[#38BDF8] truncate">
+                        <div className="p-2 space-y-0.5">
+                          <p className="text-[11px] font-semibold text-white group-hover:text-[#38BDF8] truncate">
                             {item.title}
                           </p>
                           <p className="text-[10px] text-[#8295AD] truncate">
@@ -2230,7 +2393,7 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
             </p>
           ) : (
             <div className="space-y-3">
-              {seasonEpisodes.slice(0, visibleEpCount).map((ep) => {
+              {seasonEpisodes.map((ep) => {
                 const epProg = history.find((h) => h.episodeId === ep.id && !h.completed);
                 const epPct =
                   epProg && epProg.durationSeconds > 0
@@ -2294,17 +2457,6 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
                   </div>
                 );
               })}
-              {seasonEpisodes.length > visibleEpCount && (
-                <div className="pt-2 flex justify-center">
-                  <button
-                    type="button"
-                    onClick={() => setVisibleEpCount((prev) => prev + 30)}
-                    className="min-h-[44px] px-6 rounded-full dm-row-btn text-xs font-semibold text-[#38BDF8] cursor-pointer"
-                  >
-                    Show More ({seasonEpisodes.length - visibleEpCount} remaining)
-                  </button>
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -2902,124 +3054,129 @@ export const OstScreen: React.FC<{
           description="Approved OST playlists and official drama soundtracks will appear here organized by TV channel."
         />
       ) : (
-        <div className="space-y-4">
-          {filtered.map((ost) => {
-            const tracks = episodes
-              .filter((e) => e.contentId === ost.id)
-              .sort((a, b) => a.episodeNumber - b.episodeNumber);
-            const isExpanded = expandedOstId === ost.id;
-            const isSaved = savedSet.has(ost.id);
-
-            return (
-              <div key={ost.id} className="rounded-3xl dm-card overflow-hidden">
-                <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    data-tv-focusable="true"
-                    onClick={() => onDetails(ost)}
-                    className="flex items-center gap-4 min-w-0 cursor-pointer flex-1 rounded-2xl"
-                  >
-                    <div className="h-20 w-20 rounded-2xl bg-[#101F38] border border-white/10 overflow-hidden shrink-0 flex items-center justify-center">
-                      {ost.posterUrl || ost.backdropUrl ? (
-                        <img
-                          src={ost.posterUrl || ost.backdropUrl}
-                          alt={ost.title}
-                          loading="lazy"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-contain"
-                        />
-                      ) : (
-                        <Music className="h-7 w-7 text-[#19BDF2]" />
-                      )}
-                    </div>
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#8295AD]">
-                        <span className="text-[#19BDF2] font-bold uppercase tracking-wider">
-                          {t.labels.ost}
-                        </span>
-                        {ost.channelOrStudio && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-[#DCEBFA] font-medium">{ost.channelOrStudio}</span>
-                          </>
-                        )}
-                        {ost.singer && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-[#DCEBFA]">{ost.singer}</span>
-                          </>
-                        )}
-                        {ost.linkedDramaTitle && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-[#19BDF2] font-medium">
-                              {ost.linkedDramaTitle}
-                            </span>
-                          </>
-                        )}
-                        {tracks.length > 0 && (
-                          <span className="tabular-nums">· {tracks.length} tracks</span>
-                        )}
-                      </div>
-                      <h2 className="font-display font-bold text-base sm:text-lg text-[#DCEBFA] truncate">
-                        {ost.title}
-                      </h2>
-                      {ost.description && (
-                        <p className="text-xs text-[#8295AD] line-clamp-1">{ost.description}</p>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onPlayContent(ost)}
-                      className="min-h-[40px] px-5 rounded-full dm-pill-cta font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+        <div className="space-y-8">
+          {Array.from(
+            filtered.reduce((map, ost) => {
+              const raw = (ost.channelOrStudio || 'Official OSTs').trim();
+              const label = /geo/i.test(raw)
+                ? 'Geo TV OSTs'
+                : /green/i.test(raw)
+                  ? 'Green Entertainment OSTs'
+                  : /hum/i.test(raw)
+                    ? 'Hum TV OSTs'
+                    : /ary/i.test(raw)
+                      ? 'ARY Digital OSTs'
+                      : `${raw} OSTs`;
+              const arr = map.get(label);
+              if (arr) arr.push(ost);
+              else map.set(label, [ost]);
+              return map;
+            }, new Map<string, MediaContent[]>())
+          ).map(([groupTitle, groupItems]) => (
+            <SectionRow key={groupTitle} title={groupTitle}>
+              <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+                {groupItems.map((ost) => {
+                  const tracks = episodes
+                    .filter((e) => e.contentId === ost.id)
+                    .sort((a, b) => a.episodeNumber - b.episodeNumber);
+                  const isSaved = savedSet.has(ost.id);
+                  const isExpanded = expandedOstId === ost.id;
+                  return (
+                    <div
+                      key={ost.id}
+                      className="w-[240px] sm:w-[270px] shrink-0 rounded-2xl dm-card overflow-hidden flex flex-col"
                     >
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                      <span>{t.actions.play}</span>
-                    </button>
-                    {!isSaved && (
-                      <button
-                        type="button"
-                        onClick={() => onToggleSave(ost)}
-                        aria-label={t.actions.saveForLater}
-                        className="min-h-[40px] min-w-[40px] rounded-full border border-white/20 text-[#8295AD] hover:border-[#19BDF2] hover:text-[#DCEBFA] flex items-center justify-center cursor-pointer"
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        data-tv-focusable="true"
+                        onClick={() => onPlayContent(ost)}
+                        className="group aspect-video bg-[#101F38] relative overflow-hidden cursor-pointer flex items-center justify-center"
                       >
-                        <Bookmark className="h-4 w-4" />
-                      </button>
-                    )}
-                    {tracks.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setExpandedOstId(isExpanded ? null : ost.id)}
-                        className="min-h-[40px] px-4 rounded-full dm-row-btn text-xs font-semibold text-[#19BDF2] inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <span>{isExpanded ? 'Hide Tracks' : `Tracks (${tracks.length})`}</span>
-                        <ChevronDown
-                          className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
-                        />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {isExpanded && tracks.length > 0 && (
-                  <div className="p-4 sm:p-5 bg-[#071426]/45 border-t border-white/10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    {tracks.map((tr) => (
+                        {ost.posterUrl || ost.backdropUrl ? (
+                          <img
+                            src={buildResponsiveMediaUrl(ost.posterUrl || ost.backdropUrl, 480)}
+                            alt={ost.title}
+                            loading="lazy"
+                            decoding="async"
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                          />
+                        ) : (
+                          <Music className="h-7 w-7 text-[#19BDF2]" />
+                        )}
+                        <div className="absolute inset-0 bg-gradient-to-t from-[#071426]/75 via-transparent to-transparent pointer-events-none" />
+                        <span className="absolute bottom-2.5 right-2.5 h-9 w-9 rounded-full dm-pill-cta flex items-center justify-center">
+                          <Play className="h-4 w-4 fill-current ml-0.5" />
+                        </span>
+                      </div>
+                      <div className="p-3.5 space-y-2.5 flex-1 flex flex-col justify-between">
+                        <div className="min-w-0 space-y-1">
+                          <p className="text-[11px] font-semibold text-[#19BDF2] tabular-nums truncate">
+                            {ost.channelOrStudio || 'Official OST'}
+                            {tracks.length > 0 ? ` · ${tracks.length} tracks` : ''}
+                          </p>
+                          <h2
+                            onClick={() => onDetails(ost)}
+                            className="font-display font-bold text-sm text-[#DCEBFA] hover:text-[#19BDF2] line-clamp-1 cursor-pointer"
+                          >
+                            {ost.title}
+                          </h2>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onDetails(ost)}
+                            className="min-h-[34px] flex-1 px-3 rounded-full dm-row-btn text-[11px] font-semibold text-[#DCEBFA] cursor-pointer"
+                          >
+                            {tracks.length > 0 ? `Open (${tracks.length})` : t.actions.details}
+                          </button>
+                          {!isSaved && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleSave(ost)}
+                              aria-label={t.actions.saveForLater}
+                              className="min-h-[34px] min-w-[34px] rounded-full border border-white/20 text-[#8295AD] hover:border-[#19BDF2] hover:text-[#DCEBFA] flex items-center justify-center cursor-pointer"
+                            >
+                              <Bookmark className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {tracks.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setExpandedOstId(isExpanded ? null : ost.id)}
+                              aria-label="Toggle tracks preview"
+                              className="min-h-[34px] min-w-[34px] rounded-full border border-white/20 text-[#19BDF2] hover:border-[#19BDF2] flex items-center justify-center cursor-pointer"
+                            >
+                              <ChevronDown
+                                className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+                              />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {expandedOstId && groupItems.some((o) => o.id === expandedOstId) && (() => {
+                const expOst = groupItems.find((o) => o.id === expandedOstId)!;
+                const expTracks = episodes
+                  .filter((e) => e.contentId === expOst.id)
+                  .sort((a, b) => a.episodeNumber - b.episodeNumber);
+                return expTracks.length > 0 ? (
+                  <div className="mt-3 p-4 rounded-2xl bg-[#071426]/65 border border-white/10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[420px] overflow-y-auto">
+                    {expTracks.map((tr) => (
                       <button
                         key={tr.id}
                         type="button"
-                        onClick={() => onPlayEpisode(tr, ost)}
-                        className="p-3 rounded-2xl dm-card dm-card-hover flex items-center justify-between gap-3 text-left cursor-pointer"
+                        onClick={() => onPlayEpisode(tr, expOst)}
+                        className="p-3 rounded-xl dm-card dm-card-hover flex items-center justify-between gap-3 text-left cursor-pointer"
                       >
                         <div className="min-w-0">
                           <p className="text-[11px] font-bold text-[#19BDF2] tabular-nums truncate">
                             Track {tr.episodeNumber}
                             {tr.singer ? ` · ${tr.singer}` : ''}
-                            {tr.linkedDramaTitle ? ` · ${tr.linkedDramaTitle}` : ''}
                           </p>
                           <p className="text-xs font-semibold text-[#DCEBFA] truncate">{tr.title}</p>
                         </div>
@@ -3029,10 +3186,10 @@ export const OstScreen: React.FC<{
                       </button>
                     ))}
                   </div>
-                )}
-              </div>
-            );
-          })}
+                ) : null;
+              })()}
+            </SectionRow>
+          ))}
         </div>
       )}
     </div>

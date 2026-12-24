@@ -3531,7 +3531,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <span>Complete Auto-Sync (Dramas, Movies, OSTs &amp; Promos)</span>
                   </div>
                   <p className="text-xs text-[#C0C7C4]">
-                    Retrieves complete Drama playlists, Movie playlists, OST playlists, and Episode Promos published on or after 2026-12-15 (excluding Shorts, recaps, and highlights; undated promos go to Needs Review), with 5-worker concurrency, resumable server checkpoints, verified cast portraits, and automatic ON AIR / FINISHED / UPCOMING status updates.
+                    Retrieves complete Drama playlists, Movie playlists, OST playlists, Upcoming Drama Promos (&gt;= 2026-12-15), and Upcoming Episode Promos (&gt; 2026-12-24) — strictly excluding Shorts, recaps, redcaps, flashbacks, promotions, and highlights; undated promos go to Needs Review — with 5-worker concurrency, resumable server checkpoints, verified cast portraits, and automatic ON AIR / FINISHED / UPCOMING status updates.
                   </p>
                 </div>
               </div>
@@ -7194,12 +7194,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 />
                 <span>Channel Currently Live</span>
               </label>
-              <div>
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="submit"
                   className="dm-pill-cta min-h-[40px] px-5 rounded-full font-semibold text-xs cursor-pointer"
                 >
                   {editingChannelId ? 'Save Channel Changes' : 'Add Live Channel'}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const resp = await apiFetch('/api/admin/channels/restore-from-backup', {
+                      method: 'POST',
+                      token: effectiveToken,
+                    });
+                    const parsed = await safeParseJson<{ message?: string; error?: string }>(resp);
+                    if (resp.ok && parsed.ok) {
+                      showNotice(parsed.data?.message || 'Checked latest backup for live channels.');
+                      await loadAdminCatalog();
+                      onCatalogUpdated();
+                    } else {
+                      setErrorMsg(parsed.data?.error || 'Could not restore channels from backup.');
+                    }
+                  }}
+                  className="min-h-[40px] px-4 rounded-full dm-row-btn text-xs font-semibold text-[#38BDF8] cursor-pointer"
+                >
+                  Restore Channels from Backup
                 </button>
               </div>
             </form>
@@ -7242,6 +7262,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       >
                         <Eye className="h-3.5 w-3.5 text-[#0EA5E9]" />
                         <span>Preview</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const resp = await apiFetch(`/api/admin/channels/${encodeURIComponent(ch.id)}/test`, {
+                            method: 'POST',
+                            token: effectiveToken,
+                          });
+                          const parsed = await safeParseJson<{
+                            reachable?: boolean;
+                            status?: number | null;
+                            latencyMs?: number;
+                            reason?: string;
+                          }>(resp);
+                          if (resp.ok && parsed.ok && parsed.data) {
+                            if (parsed.data.reachable) {
+                              showNotice(`${ch.name}: Stream reachable (${parsed.data.reason}, ${parsed.data.latencyMs} ms).`);
+                            } else {
+                              setErrorMsg(`${ch.name}: ${parsed.data.reason || 'Stream unreachable.'}`);
+                            }
+                          } else {
+                            setErrorMsg(`Failed to test connectivity for ${ch.name}.`);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-sky-400/30 text-xs text-[#38BDF8] hover:bg-sky-400/10 cursor-pointer"
+                      >
+                        Test
                       </button>
                       {ch.verificationStatus === 'approved' && (
                         <button
@@ -8266,7 +8313,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     {channelDirectory.promoPlaylists.length > 0 && (
                       <div className="space-y-2 pt-2 border-t border-slate-500/20">
                         <p className="text-xs font-bold uppercase tracking-wider text-[#38BDF8]">
-                          Promo Playlists ({channelDirectory.promoPlaylists.length} · Use Complete Auto-Sync for &gt;= 2026-12-15)
+                          Promo Playlists ({channelDirectory.promoPlaylists.length} · Episode Promos &gt; 2026-12-24)
                         </p>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-40 overflow-y-auto pr-1">
                           {channelDirectory.promoPlaylists.map((pl) => (

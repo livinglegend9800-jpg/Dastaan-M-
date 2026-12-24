@@ -27,6 +27,7 @@ import {
   listCompleteAutoSyncJobs,
   pauseCompleteAutoSyncJob,
   PROMO_INITIAL_CUTOFF_DATE,
+  UPCOMING_EPISODE_PROMO_CUTOFF_DATE,
   resumeCompleteAutoSyncJob,
   retryFailedCompleteAutoSyncTasks,
   startCompleteAutoSyncJob,
@@ -2030,7 +2031,7 @@ async function startServer() {
     const publicChannels = dedupeRecordsById(store.channels.filter((ch) => isPubliclyVisible(ch)));
     const publicPromos = dedupeRecordsById(
       store.promos.filter(
-        (p) => isPubliclyVisible(p) && isPromoPublishedAfterCutoff(p.publishedAt)
+        (p) => isPubliclyVisible(p) && isPromoPublishedAfterCutoff(p.publishedAt, p.promoCategory)
       )
     );
 
@@ -5181,6 +5182,7 @@ async function startServer() {
       savedAt: epNow,
       publishedAt: publishImmediately ? epNow : undefined,
       sourceReference: b.sourceReference.trim().slice(0, 1000),
+      addedVia: b.addedVia === 'full_playlist' ? 'full_playlist' : 'individual_episode',
       viewCount: 0,
       updatedAt: epNow,
     };
@@ -5680,9 +5682,15 @@ async function startServer() {
           skippedCount += 1;
           continue;
         }
-        // Strict Dec 15, 2026 inclusive cutoff: exclude verified old promos; undated -> needs review
+        // Cutoff enforcement: upcoming_episode strictly after Dec 24, 2026; upcoming_drama on/after Dec 15, 2026
         const verifiedDate = extractVerifiedIsoDate(item.publishedAt);
-        if (verifiedDate && verifiedDate < PROMO_INITIAL_CUTOFF_DATE) {
+        const initialDetectedCat = classifyPromoCategory(
+          item.title,
+          item.description || '',
+          source.category,
+          item.parsedEpisodeNumber
+        );
+        if (verifiedDate && !isPromoPublishedAfterCutoff(verifiedDate, initialDetectedCat)) {
           skippedCount += 1;
           continue;
         }
@@ -6163,6 +6171,128 @@ async function startServer() {
       saveStore(store, { allowCatalogDrop: true });
     });
     res.json({ ok: true });
+  });
+
+  // Owner-only live channel connectivity probe (SSRF-safe, never fabricates streams)
+  app.post('/api/admin/channels/:id/test', requireAdmin, async (req: AuthedRequest, res) => {
+    const store = loadStore();
+    const ch = store.channels.find((c) => c.id === req.params.id);
+    if (!ch) return res.status(404).json({ error: 'Channel not found.' });
+    const streamUrl = (ch.streamSource?.url || '').trim();
+    if (!streamUrl) {
+      return res.json({
+        ok: false,
+        reachable: false,
+        status: null,
+        latencyMs: 0,
+        reason: 'No stream URL configured for this channel.',
+      });
+    }
+    const safeCheck = validateSafeExternalUrl(streamUrl);
+    if (!safeCheck.valid || !safeCheck.url) {
+      return res.json({
+        ok: false,
+        reachable: false,
+        status: null,
+        latencyMs: 0,
+        reason: safeCheck.reason || 'Stream URL blocked by safety policy.',
+      });
+    }
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      let resp = await fetch(safeCheck.url.toString(), {
+        method: 'HEAD',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: { 'User-Agent': 'DastaanMPlus-ChannelCheck/1.0' },
+      });
+      if (resp.status === 405 || resp.status === 403) {
+        resp = await fetch(safeCheck.url.toString(), {
+          method: 'GET',
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: { 'User-Agent': 'DastaanMPlus-ChannelCheck/1.0', Range: 'bytes=0-0' },
+        });
+      }
+      const latencyMs = Date.now() - startedAt;
+      const reachable = resp.ok || resp.status === 206 || (resp.status >= 300 && resp.status < 400);
+      return res.json({
+        ok: reachable,
+        reachable,
+        status: resp.status,
+        latencyMs,
+        reason: reachable ? `HTTP ${resp.status} OK` : `HTTP ${resp.status}`,
+      });
+    } catch (err) {
+      return res.json({
+        ok: false,
+        reachable: false,
+        status: null,
+        latencyMs: Date.now() - startedAt,
+        reason: err instanceof Error ? err.message.slice(0, 140) : 'Connection failed.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // Owner-only non-destructive live channel recovery from verified local backup
+  app.post('/api/admin/channels/restore-from-backup', requireAdmin, async (req: AuthedRequest, res) => {
+    const backupFile = path.resolve(process.cwd(), 'backups', 'latest-complete-backup.json');
+    if (!fs.existsSync(backupFile)) {
+      return res.status(404).json({ error: 'No latest verified backup file found.' });
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(backupFile, 'utf8'));
+      const backupChannels: LiveChannel[] = Array.isArray(raw?.data?.channels)
+        ? raw.data.channels
+        : Array.isArray(raw?.channels)
+          ? raw.channels
+          : [];
+      let restoredCount = 0;
+      await withStoreLock(() => {
+        const store = loadStore();
+        const existingIds = new Set(store.channels.map((c) => c.id));
+        const existingNames = new Set(store.channels.map((c) => c.name.trim().toLowerCase()));
+        for (const ch of backupChannels) {
+          if (!ch || !ch.id || !ch.name) continue;
+          if (existingIds.has(ch.id) || existingNames.has(ch.name.trim().toLowerCase())) continue;
+          store.channels.push(ch);
+          existingIds.add(ch.id);
+          existingNames.add(ch.name.trim().toLowerCase());
+          restoredCount += 1;
+        }
+        if (restoredCount > 0) {
+          addAuditLog(
+            store,
+            req.adminSession!.email,
+            'restore_channels_backup',
+            'channel',
+            'channels_batch',
+            `${restoredCount} channel(s)`,
+            `Non-destructively restored ${restoredCount} live channel(s) from latest verified backup.`
+          );
+          saveStore(store);
+        }
+      });
+      return res.json({
+        ok: true,
+        backupChannelCount: backupChannels.length,
+        restoredCount,
+        message:
+          backupChannels.length === 0
+            ? 'Verified backup contains 0 live channels.'
+            : restoredCount > 0
+              ? `Restored ${restoredCount} live channel(s) from backup.`
+              : 'All live channels from backup are already present.',
+      });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to read backup file.',
+      });
+    }
   });
 
   // --- Smart Link Import, Bulk Import, Channel Sync & Duplicate Detection ---
@@ -7485,6 +7615,7 @@ async function startServer() {
     res.json({
       jobs: listCompleteAutoSyncJobs(),
       promoCutoffDate: PROMO_INITIAL_CUTOFF_DATE,
+      episodePromoCutoffDate: UPCOMING_EPISODE_PROMO_CUTOFF_DATE,
     });
   });
 

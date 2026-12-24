@@ -148,6 +148,7 @@ export interface Episode {
   unpublishedAt?: string;
   isPublished: boolean;
   sourceReference: string;
+  addedVia?: 'full_playlist' | 'individual_episode' | 'manual_single';
   viewCount: number;
   recentViews7d?: number;
   trendingScore?: number;

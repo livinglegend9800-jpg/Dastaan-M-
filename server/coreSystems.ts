@@ -1183,15 +1183,46 @@ function computeDeployablePackageBytes(): number {
   return walk(root, '');
 }
 
-let deployableBytesCache: { bytes: number; measuredAt: number } | null = null;
-function getDeployablePackageBytesCached(): number {
+function computeWorkspaceTotalBytes(): number {
+  const root = process.cwd();
+  const excludedTop = new Set(['node_modules', '.git']);
+  const walk = (dir: string, isRoot: boolean): number => {
+    let total = 0;
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (isRoot && excludedTop.has(entry.name)) continue;
+        const fp = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          total += walk(fp, false);
+        } else if (entry.isFile()) {
+          try {
+            total += fs.statSync(fp).size;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return total;
+  };
+  return walk(root, true);
+}
+
+let deployableBytesCache: { bytes: number; workspaceBytes: number; measuredAt: number } | null = null;
+function getPackageSizesCached(): { deployableBytes: number; workspaceBytes: number } {
   const now = Date.now();
   if (deployableBytesCache && now - deployableBytesCache.measuredAt < 60_000) {
-    return deployableBytesCache.bytes;
+    return {
+      deployableBytes: deployableBytesCache.bytes,
+      workspaceBytes: deployableBytesCache.workspaceBytes,
+    };
   }
   const bytes = computeDeployablePackageBytes();
-  deployableBytesCache = { bytes, measuredAt: now };
-  return bytes;
+  const workspaceBytes = computeWorkspaceTotalBytes();
+  deployableBytesCache = { bytes, workspaceBytes, measuredAt: now };
+  return { deployableBytes: bytes, workspaceBytes };
 }
 
 export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
@@ -1266,7 +1297,16 @@ export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
   const storeStats = getStoreFileStats();
   const shardsInfo = getShardsInfo();
   const distBytes = getDirSizeBytesSafe(path.resolve(process.cwd(), 'dist'));
-  const deployableBytes = getDeployablePackageBytesCached();
+  const backupsDirBytes = getDirSizeBytesSafe(path.resolve(process.cwd(), 'backups'));
+  const androidDirBytes = getDirSizeBytesSafe(path.resolve(process.cwd(), 'android'));
+  const shadowPath = path.join(getDataDirPath(), 'dastaan-store.shadow.json');
+  let shadowBytes = 0;
+  try {
+    if (fs.existsSync(shadowPath)) shadowBytes = fs.statSync(shadowPath).size;
+  } catch {
+    shadowBytes = 0;
+  }
+  const { deployableBytes, workspaceBytes } = getPackageSizesCached();
   const mediaStats = getLocalMediaCacheStats();
   const mediaBytes = mediaStats.bytes;
   const mem = process.memoryUsage();
@@ -1293,7 +1333,38 @@ export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
     process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN
   );
 
-  const missingMediaCount = backupStatus.latestIntegrityReport?.localMediaMissingCount || 0;
+  // Accurate real image accounting (local vs remote vs missing on disk)
+  let localImageCount = 0;
+  let remoteImageCount = 0;
+  let missingImageCountLive = 0;
+  const mediaDir = getMediaDirPath();
+  const countImg = (url?: string) => {
+    if (!url || !url.trim()) return;
+    if (url.startsWith('/api/media/files/')) {
+      localImageCount += 1;
+      const fname = path.basename(url.split('?')[0]);
+      if (!fs.existsSync(path.join(mediaDir, fname))) {
+        missingImageCountLive += 1;
+      }
+    } else if (/^https?:\/\//i.test(url)) {
+      remoteImageCount += 1;
+    }
+  };
+  for (const c of content) {
+    countImg(c.posterUrl);
+    countImg(c.backdropUrl);
+    for (const cm of c.cast || []) {
+      countImg(cm.imageUrl);
+    }
+  }
+  const missingMediaCount = missingImageCountLive;
+  const totalActiveMovies = movies.filter((m) => isPublicContent(m)).length;
+  const totalExcludedMovies = movies.length - totalActiveMovies;
+  const ostIdSet = new Set(osts.map((o) => o.id));
+  const totalOstTracks = episodes.filter((e) => ostIdSet.has(e.contentId)).length;
+  const databaseRecordCount =
+    content.length + episodes.length + promos.length + (store.channels || []).length + store.users.length;
+
   const urlChecks = store.urlHealthChecks || [];
   const brokenUrlsCount = urlChecks.filter((c) => c.status === 'broken').length;
   const unavailableUrlsCount = urlChecks.filter((c) => c.status === 'unavailable').length;
@@ -1301,10 +1372,16 @@ export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
   const limitBytes = 250 * 1024 * 1024;
   const distMb = Number((distBytes / (1024 * 1024)).toFixed(2));
   const deployableMb = Number((deployableBytes / (1024 * 1024)).toFixed(2));
+  const workspaceTotalMb = Number((workspaceBytes / (1024 * 1024)).toFixed(2));
+  const backupsSizeMb = Number((backupsDirBytes / (1024 * 1024)).toFixed(2));
+  const androidSizeMb = Number((androidDirBytes / (1024 * 1024)).toFixed(2));
   const storeMb = Number(((storeStats?.sizeBytes || 0) / (1024 * 1024)).toFixed(2));
+  const shadowMb = Number((shadowBytes / (1024 * 1024)).toFixed(2));
   const shardsMb = Number((shardsInfo.totalShardBytes / (1024 * 1024)).toFixed(2));
   const mediaMb = Number((mediaBytes / (1024 * 1024)).toFixed(2));
   const mediaCapMb = Number((mediaStats.capBytes / (1024 * 1024)).toFixed(0));
+  const totalLocalStorageMb = Number((storeMb + shadowMb + shardsMb + mediaMb + backupsSizeMb).toFixed(2));
+  const totalCloudStorageMb = 0;
 
   const queryTimeMs = Number((performance.now() - started).toFixed(2));
   const alerts: { severity: 'warning' | 'critical' | 'info'; message: string; timestamp: string }[] = [];
@@ -1481,9 +1558,18 @@ export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
     contentAnalytics: {
       totalDramas: dramas.length,
       totalMovies: movies.length,
+      totalActiveMovies,
+      totalExcludedMovies,
       totalOsts: osts.length,
+      totalOstTracks,
       totalEpisodes: episodes.length,
       totalPromos: promos.length,
+      totalChannels: (store.channels || []).length,
+      databaseRecordCount,
+      totalImagesCount: localImageCount + remoteImageCount,
+      localImageCount,
+      remoteImageCount,
+      missingImageCount: missingMediaCount,
       publishedContent,
       unpublishedContent,
       publishedEpisodes,
@@ -1504,9 +1590,18 @@ export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
       totalHistoryItems,
     },
     systemHealth: {
+      backendStoreStatus: storeWritable ? 'configured' : 'error',
+      backendStoreLabel: storeWritable ? 'Local JSON Store (Active)' : 'Local JSON Store (Read-Only)',
       storeSizeMb: storeMb,
+      shadowStoreSizeMb: shadowMb,
       shardsSizeMb: shardsMb,
       shardCount: shardsInfo.shardCount,
+      backupsSizeMb,
+      androidSizeMb,
+      workspaceTotalMb,
+      workspaceWithin250MbLimit: workspaceBytes <= limitBytes,
+      totalLocalStorageMb,
+      totalCloudStorageMb,
       distSizeMb: distMb,
       distWithin250MbLimit: distBytes <= limitBytes,
       deployablePackageMb: deployableMb,

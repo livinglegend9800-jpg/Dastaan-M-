@@ -377,10 +377,10 @@ export function isShortOrNonEpisodeVideo(meta: {
       return true;
     }
   } else {
-    // STRICT: Always exclude promos, teasers, recaps, highlights, summaries, best moments, BTS, and interviews
-    // even if the title includes an episode number (e.g. "Drama Episode 45 Promo" or "Ep 12 Highlights")!
+    // STRICT: Always exclude promos, teasers, recaps, redcaps, flashbacks, highlights, summaries, best moments, BTS, and interviews
+    // even if the title includes an episode number (e.g. "Drama Episode 45 Promo", "Ep 12 Highlights", or "Khalish Ep 10 Flashback")!
     const hardNonEpisodeMarker =
-      /\b(?:upcoming\s+episode|next\s+episode|episode\s+promo|ep\.?\s*promo|promo\b|teaser\b|trailer\b|first\s+look|ost\b|title\s+song|soundtrack|behind\s+the\s+scenes|bts\b|making\s+of|interview|best\s+scenes?|best\s+moments?|top\s+moments?|memorable\s+scenes?|funny\s+scenes?|emotional\s+scenes?|deleted\s+scenes?|highlights?|recaps?|episode\s+summary|summary\b|short\s+clip|shorts?\b|dialogue\s+promo|special\s+clip|sneak\s+peek)\b/i.test(
+      /\b(?:upcoming\s+episode|next\s+episode|episode\s+promo|ep\.?\s*promo|promo\b|promotions?\b|coming\s+soon|teaser\b|trailer\b|first\s+look|ost\b|title\s+song|soundtrack|behind\s+the\s+scenes|bts\b|making\s+of|interview|best\s+scenes?|best\s+moments?|top\s+moments?|memorable\s+scenes?|funny\s+scenes?|funny\s+clips?|emotional\s+scenes?|heartbreak\s+scenes?|deleted\s+scenes?|highlights?|recaps?|redcap\b|flashbacks?|episode\s+summary|summary\b|short\s+clip|shorts?\b|dialogue\s+promo|special\s+clip|sneak\s+peek)\b/i.test(
         title
       );
     if (hardNonEpisodeMarker) {

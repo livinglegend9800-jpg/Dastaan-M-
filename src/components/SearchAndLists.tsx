@@ -341,7 +341,7 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
                 {t.actions.episodes} ({matchedEpisodes.length})
               </h2>
               <div className="space-y-2.5">
-                {matchedEpisodes.slice(0, epVisibleLimit).map((ep) => {
+                {matchedEpisodes.map((ep) => {
                   const parent = contentById.get(ep.contentId);
                   return (
                     <div
@@ -364,15 +364,6 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
                   );
                 })}
               </div>
-              {matchedEpisodes.length > epVisibleLimit && (
-                <button
-                  type="button"
-                  onClick={() => setEpVisibleLimit((prev) => prev + 30)}
-                  className="min-h-[40px] px-5 rounded-full dm-row-btn text-xs font-semibold text-[#38BDF8] cursor-pointer"
-                >
-                  Show More Episodes ({matchedEpisodes.length - epVisibleLimit} remaining)
-                </button>
-              )}
             </section>
           )}
 
