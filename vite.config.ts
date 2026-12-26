@@ -45,13 +45,41 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           navigateFallbackDenylist: [/^\/api\//, /^\/downloads\//],
-          globPatterns: ['**/*.{js,css,html,ico,svg,woff,woff2}'],
+          globPatterns: ['**/*.{ico,svg,woff,woff2}'],
           runtimeCaching: [
             {
               urlPattern: /^\/api\/.*/i,
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: ({ request }) => request.mode === 'navigate',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'dastaan-html-nav',
+                networkTimeoutSeconds: 5,
+                expiration: {
+                  maxEntries: 5,
+                  maxAgeSeconds: 60 * 60,
+                },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
+            {
+              urlPattern: /\.(?:js|css)$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'dastaan-assets-v3',
+                expiration: {
+                  maxEntries: 40,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: { statuses: [200] },
+              },
             },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

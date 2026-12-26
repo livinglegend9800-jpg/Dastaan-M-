@@ -12,8 +12,9 @@ import {
   X,
 } from 'lucide-react';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiFetch, exchangeGoogleSessionToken, isNativeAndroidApp, safeParseJson } from './api';
+import { apiFetch, exchangeGoogleSessionToken, isApiRateLimited, isNativeAndroidApp, safeParseJson } from './api';
 import { flushOfflineProgressQueue, syncWatchProgressNow } from './utils/progressSync';
+import { setStartupStage } from './utils/startupDiagnostics';
 
 const SmartCalendarScreen = React.lazy(() =>
   import('./components/SmartCalendarScreen').then((m) => ({ default: m.SmartCalendarScreen }))
@@ -45,7 +46,6 @@ import {
   fetchFirebaseHistory,
   fetchFirebaseUserProfile,
   fetchFirebaseWatchlist,
-  fetchPublishedCatalogOverlayFromFirestore,
   isFirebaseConfigured,
   removeFirebaseHistoryItem,
   removeFirebaseWatchlistItem,
@@ -53,7 +53,6 @@ import {
   subscribeToCatalogChangesFromFirestore,
   syncFirebaseUserProfile,
   syncOwnerAdminRecord,
-  testFirestoreConnection,
   upsertFirebaseHistoryItem,
   upsertFirebaseWatchlistItem,
 } from './firebase';
@@ -64,6 +63,7 @@ import type {
   AppScreen,
   CatalogRankings,
   Episode,
+  LiveBroadcastNowResponse,
   LiveChannel,
   MediaContent,
   NotificationItem,
@@ -77,7 +77,6 @@ import type {
 const GUEST_PREFS_KEY = 'dastaan_guest_prefs_v1';
 const GUEST_WATCHLIST_KEY = 'dastaan_guest_watchlist_v1';
 const GUEST_HISTORY_KEY = 'dastaan_guest_history_v1';
-const CACHED_CATALOG_KEY = 'st_dm_catalog_cache_v2';
 
 const DEFAULT_PREFS: UserPreferences = {
   language: 'en',
@@ -143,6 +142,10 @@ export default function App() {
   const [content, setContent] = useState<MediaContent[]>([]);
   const [bannerDramaIds, setBannerDramaIds] = useState<string[]>([]);
   const [episodes, setEpisodes] = useState<Episode[]>([]);
+  const [latestOnAirEpisodes, setLatestOnAirEpisodes] = useState<
+    Array<Episode & { dramaTitle?: string; dramaPosterUrl?: string; channelOrStudio?: string }>
+  >([]);
+  const [top10Suggested, setTop10Suggested] = useState<MediaContent[]>([]);
   const [promos, setPromos] = useState<UpcomingPromo[]>([]);
   const [channels, setChannels] = useState<LiveChannel[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -228,27 +231,112 @@ export default function App() {
   const lastCatalogVersionRef = useRef<number>(0);
   const lastCatalogSignatureRef = useRef<string>('');
   const lastCatalogSyncIsoRef = useRef<string>('');
-  const lastFirestoreVersionRef = useRef<number>(0);
+  const activeBuildIdRef = useRef<string>('');
   const detailsOriginRef = useRef<AppScreen>('home');
   const contentLoadedOnceRef = useRef<boolean>(false);
+  const lastLocalBannerUpdateRef = useRef<number>(0);
+  const catalogInFlightRef = useRef<Promise<{ status: 'updated' | 'unchanged' | 'error'; deltaCount?: number; heroUrl?: string }> | null>(null);
+  const lastCatalogFetchAtRef = useRef<number>(0);
 
-  const navigate = useCallback((next: AppScreen) => {
-    const prev = screenRef.current;
-    if (next !== prev) {
-      setPreviousScreen(prev);
-      setScreen(next);
-      try {
-        if (next.startsWith('admin_') && !isAdminRouteActive()) {
-          window.history.pushState(null, '', '/admin');
-        } else if (!next.startsWith('admin_') && isAdminRouteActive()) {
-          window.history.pushState(null, '', '/');
+  const selectedContentIdRef = useRef<string | null>(selectedContentId);
+  useEffect(() => {
+    selectedContentIdRef.current = selectedContentId;
+  }, [selectedContentId]);
+
+  const navStackRef = useRef<
+    Array<{ screen: AppScreen; selectedContentId: string | null; scrollY: number }>
+  >([]);
+  const scrollByScreenRef = useRef<Partial<Record<AppScreen, number>>>({});
+  const pendingScrollRestoreRef = useRef<number | null>(null);
+
+  // Restore saved scroll offset right after screen transition paints
+  useEffect(() => {
+    if (pendingScrollRestoreRef.current === null) return;
+    const targetY = pendingScrollRestoreRef.current;
+    pendingScrollRestoreRef.current = null;
+    const restore = () => {
+      window.scrollTo({ top: targetY, behavior: 'auto' });
+    };
+    requestAnimationFrame(() => {
+      restore();
+      // Second tick accounts for lazy-sized posters/images restoring document height
+      setTimeout(restore, 80);
+    });
+  }, [screen, selectedContentId]);
+
+  const navigate = useCallback(
+    (next: AppScreen, opts?: { isBack?: boolean; restoreScrollY?: number; selectedId?: string | null }) => {
+      const prev = screenRef.current;
+      const isBack = Boolean(opts?.isBack);
+      if (next !== prev) {
+        const currentY = window.scrollY || document.documentElement.scrollTop || 0;
+        scrollByScreenRef.current[prev] = currentY;
+        if (
+          !isBack &&
+          prev !== 'splash' &&
+          prev !== 'player' &&
+          !prev.startsWith('admin_') &&
+          next !== 'splash'
+        ) {
+          navStackRef.current.push({
+            screen: prev,
+            selectedContentId: selectedContentIdRef.current,
+            scrollY: currentY,
+          });
+          if (navStackRef.current.length > 30) {
+            navStackRef.current.shift();
+          }
         }
-      } catch {
-        // ignore history errors in restricted iframes
+        setPreviousScreen(prev);
+        if (opts && 'selectedId' in opts) {
+          setSelectedContentId(opts.selectedId ?? null);
+        }
+        setScreen(next);
+        try {
+          if (next.startsWith('admin_') && !isAdminRouteActive()) {
+            window.history.pushState(null, '', '/admin');
+          } else if (!next.startsWith('admin_') && isAdminRouteActive()) {
+            window.history.pushState(null, '', '/');
+          }
+        } catch {
+          // ignore history errors in restricted iframes
+        }
+        if (isBack) {
+          pendingScrollRestoreRef.current =
+            typeof opts?.restoreScrollY === 'number'
+              ? opts.restoreScrollY
+              : scrollByScreenRef.current[next] ?? 0;
+        } else {
+          pendingScrollRestoreRef.current = 0;
+        }
       }
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  }, []);
+    },
+    []
+  );
+
+  const navigateBack = useCallback(
+    (fallbackScreen?: AppScreen) => {
+      while (navStackRef.current.length > 0) {
+        const entry = navStackRef.current.pop()!;
+        if (entry.screen === 'splash' || entry.screen === 'player') continue;
+        navigate(entry.screen, {
+          isBack: true,
+          restoreScrollY: entry.scrollY,
+          selectedId: entry.selectedContentId,
+        });
+        return;
+      }
+      const target =
+        fallbackScreen && fallbackScreen !== 'player' && fallbackScreen !== 'splash'
+          ? fallbackScreen
+          : 'home';
+      navigate(target, {
+        isBack: true,
+        restoreScrollY: scrollByScreenRef.current[target] ?? 0,
+      });
+    },
+    [navigate]
+  );
 
   const desktopNavRef = useRef<HTMLElement>(null);
   const [desktopNavIndicator, setDesktopNavIndicator] = useState<{
@@ -288,17 +376,11 @@ export default function App() {
         return;
       }
       if (screen === 'drama_details' || screen === 'movie_details' || screen === 'all_episodes') {
-        const targetBack =
-          screen === 'all_episodes'
-            ? previousScreen === 'player' || previousScreen === 'splash'
-              ? 'home'
-              : previousScreen
-            : detailsOriginRef.current || 'home';
-        navigate(targetBack === 'player' || targetBack === 'splash' ? 'home' : targetBack);
+        navigateBack(detailsOriginRef.current || 'home');
         return;
       }
       if (screen !== 'home') {
-        navigate('home');
+        navigateBack('home');
       }
     },
   });
@@ -324,7 +406,26 @@ export default function App() {
         const baseTs = existing.updatedAt ? Date.parse(existing.updatedAt) : 0;
         const ovTs = ov.updatedAt ? Date.parse(ov.updatedAt) : 0;
         if (!Number.isFinite(baseTs) || (Number.isFinite(ovTs) && ovTs >= baseTs)) {
-          map.set(ov.id, { ...existing, ...ov });
+          const merged = { ...existing, ...ov } as Record<string, unknown>;
+          const exRec = existing as Record<string, unknown>;
+          const ovRec = ov as Record<string, unknown>;
+          for (const strKey of ['posterUrl', 'posterOriginalUrl', 'backdropUrl', 'backdropOriginalUrl', 'description', 'linkedPlaylistUrl', 'channelOrStudio']) {
+            if ((!ovRec[strKey] || ovRec[strKey] === '') && exRec[strKey]) {
+              merged[strKey] = exRec[strKey];
+            }
+          }
+          for (const arrKey of ['cast', 'genres']) {
+            if (Array.isArray(ovRec[arrKey]) && (ovRec[arrKey] as unknown[]).length === 0 && Array.isArray(exRec[arrKey]) && (exRec[arrKey] as unknown[]).length > 0) {
+              merged[arrKey] = exRec[arrKey];
+            }
+          }
+          if (typeof exRec.viewCount === 'number' && typeof ovRec.viewCount === 'number') {
+            merged.viewCount = Math.max(exRec.viewCount, ovRec.viewCount);
+          }
+          if (typeof exRec.episodeCount === 'number' && typeof ovRec.episodeCount !== 'number') {
+            merged.episodeCount = exRec.episodeCount;
+          }
+          map.set(ov.id, merged as T);
         }
       }
     }
@@ -335,249 +436,217 @@ export default function App() {
     async (options?: {
       forceFull?: boolean;
       manual?: boolean;
+      skipOverlay?: boolean;
+      maxRetries?: number;
     }): Promise<{ status: 'updated' | 'unchanged' | 'error'; deltaCount?: number; heroUrl?: string }> => {
-      const canIncremental =
-        !options?.forceFull &&
-        contentLoadedOnceRef.current &&
-        Boolean(lastCatalogSignatureRef.current);
-
-      try {
-        const qs = new URLSearchParams();
-        if (canIncremental) {
-          qs.set('signature', lastCatalogSignatureRef.current);
-          if (lastCatalogSyncIsoRef.current) {
-            qs.set('since', lastCatalogSyncIsoRef.current);
-          }
-        } else {
-          // Always use slim catalog on initial/full boot so even 150K+ episodes stay fast (< 500 KB)
-          qs.set('slim', '1');
-        }
-        const catalogPath = qs.toString() ? `/api/catalog?${qs.toString()}` : '/api/catalog?slim=1';
-
-        const [resp, overlay] = await Promise.all([
-          apiFetch(catalogPath, { cache: 'no-store' }),
-          isFirebaseConfigured
-            ? fetchPublishedCatalogOverlayFromFirestore(
-                options?.forceFull ? 0 : lastFirestoreVersionRef.current
-              ).catch(() => null)
-            : Promise.resolve(null),
-        ]);
-
-        if (resp.ok) {
-          const parsed = await safeParseJson<{
-            unchanged?: boolean;
-            incremental?: boolean;
-            catalogVersion?: number;
-            signature?: string;
-            serverTime?: string;
-            content?: unknown;
-            bannerDramaIds?: unknown;
-            episodes?: unknown[];
-            promos?: unknown;
-            channels?: unknown;
-            notifications?: unknown;
-            rankings?: CatalogRankings;
-          }>(resp);
-          const data = parsed.ok && parsed.data ? parsed.data : null;
-          if (data) {
-            if (typeof data.catalogVersion === 'number') {
-              lastCatalogVersionRef.current = Math.max(
-                lastCatalogVersionRef.current,
-                data.catalogVersion
-              );
-            }
-            if (typeof data.signature === 'string' && data.signature) {
-              lastCatalogSignatureRef.current = data.signature;
-            }
-            if (typeof data.serverTime === 'string' && data.serverTime) {
-              lastCatalogSyncIsoRef.current = data.serverTime;
-            }
-            if (overlay && typeof overlay.version === 'number' && overlay.version > 0) {
-              lastFirestoreVersionRef.current = Math.max(
-                lastFirestoreVersionRef.current,
-                overlay.version
-              );
-              lastCatalogVersionRef.current = Math.max(
-                lastCatalogVersionRef.current,
-                overlay.version
-              );
-            }
-            if (data.rankings) {
-              setRankings(data.rankings);
-            }
-            if (data.notifications) {
-              setNotifications(dedupeById<NotificationItem>(data.notifications));
-            }
-            if (Array.isArray(data.bannerDramaIds)) {
-              const rawBanners =
-                overlay && !overlay.unchanged && overlay.bannerDramaIds?.length
-                  ? overlay.bannerDramaIds
-                  : data.bannerDramaIds;
-              setBannerDramaIds(
-                Array.from(
-                  new Set(rawBanners.filter((id: unknown): id is string => typeof id === 'string'))
-                )
-              );
-            }
-
-            const hasOverlayDelta = Boolean(
-              overlay &&
-                !overlay.unchanged &&
-                ((overlay.content?.length || 0) > 0 ||
-                  (overlay.episodes?.length || 0) > 0 ||
-                  (overlay.promos?.length || 0) > 0 ||
-                  (overlay.channels?.length || 0) > 0 ||
-                  (overlay.deleted?.content?.length || 0) > 0 ||
-                  (overlay.deleted?.episodes?.length || 0) > 0)
-            );
-
-            // Fast path: backend & Firestore both unchanged → zero large downloads, rankings still fresh!
-            if (data.unchanged && !hasOverlayDelta) {
-              return { status: 'unchanged', deltaCount: 0 };
-            }
-
-            const incContent = dedupeById<MediaContent>(data.content);
-            const incEpisodes = dedupeById<Episode>(data.episodes);
-            const incPromos = dedupeById<UpcomingPromo>(data.promos);
-            const incChannels = dedupeById<LiveChannel>(data.channels);
-
-            const applyOverlay = <T extends { id: string; updatedAt?: string }>(
-              base: T[],
-              ovItems: T[] | undefined,
-              deleted: string[] | undefined
-            ) => (overlay && !overlay.unchanged ? mergeWithUpdatedAt(base, ovItems || [], deleted || []) : base);
-
-            if (data.incremental) {
-              const deltaCount =
-                incContent.length +
-                incEpisodes.length +
-                incPromos.length +
-                incChannels.length +
-                (hasOverlayDelta ? overlay!.content.length + overlay!.episodes.length : 0);
-
-              if (deltaCount > 0) {
-                setContent((prev) =>
-                  dedupeById<MediaContent>(
-                    applyOverlay(mergeWithUpdatedAt(prev, incContent, []), overlay?.content, overlay?.deleted?.content)
-                  )
-                );
-                setEpisodes((prev) =>
-                  dedupeById<Episode>(
-                    applyOverlay(mergeWithUpdatedAt(prev, incEpisodes, []), overlay?.episodes, overlay?.deleted?.episodes)
-                  )
-                );
-                setPromos((prev) =>
-                  dedupeById<UpcomingPromo>(
-                    applyOverlay(mergeWithUpdatedAt(prev, incPromos, []), overlay?.promos, overlay?.deleted?.promos)
-                  )
-                );
-                setChannels((prev) =>
-                  dedupeById<LiveChannel>(
-                    applyOverlay(mergeWithUpdatedAt(prev, incChannels, []), overlay?.channels, overlay?.deleted?.channels)
-                  )
-                );
-              }
-              return { status: deltaCount > 0 ? 'updated' : 'unchanged', deltaCount };
-            }
-
-            // Full catalog hydrate
-            const mergedContent = applyOverlay(incContent, overlay?.content, overlay?.deleted?.content);
-            const mergedEpisodes = applyOverlay(incEpisodes, overlay?.episodes, overlay?.deleted?.episodes);
-            const mergedPromos = applyOverlay(incPromos, overlay?.promos, overlay?.deleted?.promos);
-            const mergedChannels = applyOverlay(incChannels, overlay?.channels, overlay?.deleted?.channels);
-
-            const rawBanners =
-              overlay && !overlay.unchanged && overlay.bannerDramaIds?.length
-                ? overlay.bannerDramaIds
-                : data.bannerDramaIds;
-
-            const finalContent = dedupeById<MediaContent>(mergedContent);
-            const finalBanners = Array.isArray(rawBanners)
-              ? Array.from(
-                  new Set(rawBanners.filter((id: unknown): id is string => typeof id === 'string'))
-                )
-              : [];
-
-            contentLoadedOnceRef.current = true;
-            setContent(finalContent);
-            setBannerDramaIds(finalBanners);
-            // Merge slim episodes with any already on-demand loaded drama episodes
-            setEpisodes((prev) =>
-              dedupeById<Episode>(prev.length > 0 ? mergeWithUpdatedAt(prev, mergedEpisodes, []) : mergedEpisodes)
-            );
-            setPromos(dedupeById<UpcomingPromo>(mergedPromos));
-            setChannels(dedupeById<LiveChannel>(mergedChannels));
-
-            setTimeout(() => {
-              try {
-                const compactCache = {
-                  ...data,
-                  content: finalContent,
-                  episodes: mergedEpisodes.slice(0, 150),
-                  promos: mergedPromos,
-                  channels: mergedChannels,
-                };
-                localStorage.setItem(CACHED_CATALOG_KEY, JSON.stringify(compactCache));
-              } catch {
-                // ignore storage quota errors
-              }
-            }, 0);
-
-            const heroMatch =
-              finalContent.find((c) => finalBanners.includes(c.id)) ||
-              finalContent.find((c) => c.isFeatured) ||
-              finalContent.find((c) => c.type === 'drama' || c.type === 'movie');
-            return {
-              status: 'updated',
-              deltaCount: finalContent.length,
-              heroUrl: heroMatch?.posterUrl || heroMatch?.backdropUrl || '',
-            };
-          }
-        }
-      } catch {
-        // Fallback to offline cached catalog only when nothing loaded in memory yet
+      // Single-flight guard so concurrent boot/SSE/resume triggers never storm the backend
+      if (catalogInFlightRef.current) {
+        return catalogInFlightRef.current;
+      }
+      const now = Date.now();
+      const isAuto = !options?.forceFull && !options?.manual;
+      if (isAuto && isApiRateLimited()) {
+        return { status: 'error' };
+      }
+      if (isAuto && contentLoadedOnceRef.current && now - lastCatalogFetchAtRef.current < 5_000) {
+        return { status: 'unchanged', deltaCount: 0 };
       }
 
-      if (!contentLoadedOnceRef.current) {
+      const task = (async (): Promise<{ status: 'updated' | 'unchanged' | 'error'; deltaCount?: number; heroUrl?: string }> => {
+        lastCatalogFetchAtRef.current = Date.now();
+        const canIncremental =
+          !options?.forceFull &&
+          contentLoadedOnceRef.current &&
+          Boolean(lastCatalogSignatureRef.current);
+
         try {
-          const cached =
-            localStorage.getItem(CACHED_CATALOG_KEY) ||
-            localStorage.getItem('dastaan_cached_catalog_v1');
-          if (cached) {
-            const data = JSON.parse(cached);
-            setContent(dedupeById<MediaContent>(data.content));
-            setBannerDramaIds(
-              Array.isArray(data.bannerDramaIds)
+          const qs = new URLSearchParams();
+          if (canIncremental) {
+            qs.set('signature', lastCatalogSignatureRef.current);
+            if (lastCatalogSyncIsoRef.current) {
+              qs.set('since', lastCatalogSyncIsoRef.current);
+            }
+          } else {
+            qs.set('slim', '1');
+          }
+          const catalogPath = `/api/catalog?${qs.toString()}`;
+
+          const resp = await apiFetch(catalogPath, {
+            cache: 'no-store',
+            maxRetries: options?.maxRetries,
+            timeoutMs: 10_000,
+          });
+
+          if (resp.ok) {
+            const parsed = await safeParseJson<{
+              unchanged?: boolean;
+              incremental?: boolean;
+              buildId?: string;
+              catalogVersion?: number;
+              signature?: string;
+              serverTime?: string;
+              content?: unknown;
+              bannerDramaIds?: unknown;
+              episodes?: unknown[];
+              latestOnAirEpisodes?: unknown;
+              top10Suggested?: unknown;
+              promos?: unknown;
+              channels?: unknown;
+              notifications?: unknown;
+              rankings?: CatalogRankings;
+            }>(resp);
+            const data = parsed.ok && parsed.data ? parsed.data : null;
+            if (data) {
+              if (typeof data.buildId === 'string' && data.buildId) {
+                if (activeBuildIdRef.current && activeBuildIdRef.current !== data.buildId) {
+                  activeBuildIdRef.current = data.buildId;
+                  // Server bundle updated — fetch fresh full catalog cleanly without jarring reload loop
+                  if (canIncremental) {
+                    setTimeout(() => {
+                      void loadCatalog({ forceFull: true });
+                    }, 300);
+                    return { status: 'unchanged', deltaCount: 0 };
+                  }
+                } else {
+                  activeBuildIdRef.current = data.buildId;
+                }
+              }
+              if (typeof data.catalogVersion === 'number') {
+                lastCatalogVersionRef.current = Math.max(
+                  lastCatalogVersionRef.current,
+                  data.catalogVersion
+                );
+              }
+              if (typeof data.signature === 'string' && data.signature) {
+                lastCatalogSignatureRef.current = data.signature;
+              }
+              if (typeof data.serverTime === 'string' && data.serverTime) {
+                lastCatalogSyncIsoRef.current = data.serverTime;
+              }
+              if (data.rankings) {
+                setRankings(data.rankings);
+              }
+              if (Array.isArray(data.top10Suggested)) {
+                setTop10Suggested(dedupeById<MediaContent>(data.top10Suggested));
+              }
+              if (Array.isArray(data.latestOnAirEpisodes)) {
+                setLatestOnAirEpisodes(
+                  dedupeById<
+                    Episode & { dramaTitle?: string; dramaPosterUrl?: string; channelOrStudio?: string }
+                  >(data.latestOnAirEpisodes)
+                );
+              }
+              if (data.notifications) {
+                setNotifications(dedupeById<NotificationItem>(data.notifications));
+              }
+              if (
+                Array.isArray(data.bannerDramaIds) &&
+                Date.now() - lastLocalBannerUpdateRef.current > 8000
+              ) {
+                const serverBanners = Array.from(
+                  new Set(
+                    data.bannerDramaIds.filter((id: unknown): id is string => typeof id === 'string')
+                  )
+                );
+                setBannerDramaIds((prev) =>
+                  serverBanners.length > 0 || prev.length === 0 ? serverBanners : prev
+                );
+              }
+
+              if (data.unchanged) {
+                return { status: 'unchanged', deltaCount: 0 };
+              }
+
+              const incContent = dedupeById<MediaContent>(data.content);
+              const incEpisodes = dedupeById<Episode>(data.episodes);
+              const incChannels = dedupeById<LiveChannel>(data.channels);
+              setPromos([]);
+
+              if (data.incremental) {
+                const deltaCount = incContent.length + incEpisodes.length + incChannels.length;
+                if (deltaCount > 0) {
+                  setContent((prev) =>
+                    dedupeById<MediaContent>(mergeWithUpdatedAt(prev, incContent, []))
+                  );
+                  setEpisodes((prev) =>
+                    dedupeById<Episode>(mergeWithUpdatedAt(prev, incEpisodes, []))
+                  );
+                  setChannels((prev) =>
+                    dedupeById<LiveChannel>(mergeWithUpdatedAt(prev, incChannels, []))
+                  );
+                }
+                return { status: deltaCount > 0 ? 'updated' : 'unchanged', deltaCount };
+              }
+
+              const serverBanners = Array.isArray(data.bannerDramaIds)
                 ? Array.from(
                     new Set(
                       data.bannerDramaIds.filter((id: unknown): id is string => typeof id === 'string')
                     )
                   )
-                : []
-            );
-            setEpisodes(dedupeById<Episode>(data.episodes));
-            setPromos(dedupeById<UpcomingPromo>(data.promos));
-            setChannels(dedupeById<LiveChannel>(data.channels));
-            setNotifications(dedupeById<NotificationItem>(data.notifications));
-            if (data.rankings) setRankings(data.rankings as CatalogRankings);
-            contentLoadedOnceRef.current = true;
+                : [];
+
+              // Never wipe already-loaded valid catalog items with an unexpected empty payload
+              if (incContent.length > 0 || !contentLoadedOnceRef.current) {
+                contentLoadedOnceRef.current = incContent.length > 0 || contentLoadedOnceRef.current;
+                setContent(incContent);
+              }
+              if (Date.now() - lastLocalBannerUpdateRef.current > 8000) {
+                setBannerDramaIds((prev) =>
+                  serverBanners.length > 0 || prev.length === 0 ? serverBanners : prev
+                );
+              }
+              setEpisodes((prev) =>
+                dedupeById<Episode>(prev.length > 0 ? mergeWithUpdatedAt(prev, incEpisodes, []) : incEpisodes)
+              );
+              setChannels(incChannels);
+
+              // Remove any legacy stale offline catalog caches so only ONE authoritative source exists
+              try {
+                localStorage.removeItem('st_dm_catalog_cache_v2');
+                localStorage.removeItem('dastaan_cached_catalog_v1');
+              } catch {
+                // ignore storage errors
+              }
+
+              const heroMatch =
+                incContent.find((c) => serverBanners.includes(c.id)) ||
+                incContent.find((c) => c.isFeatured) ||
+                incContent.find((c) => c.type === 'drama' || c.type === 'movie');
+              return {
+                status: 'updated',
+                deltaCount: incContent.length,
+                heroUrl: heroMatch?.posterUrl || heroMatch?.backdropUrl || '',
+              };
+            }
           }
         } catch {
-          // ignore
+          // Keep the last confirmed in-memory state intact without switching to any alternate dataset
         }
+
+        return { status: 'error' };
+      })();
+      catalogInFlightRef.current = task;
+      try {
+        return await task;
+      } finally {
+        catalogInFlightRef.current = null;
       }
-      return { status: 'error' };
     },
     []
   );
 
   const refreshHealth = useCallback(async () => {
+    if (isApiRateLimited()) return;
     try {
       const r = await apiFetch('/api/health');
       if (!r.ok) return;
       const parsed = await safeParseJson<Record<string, unknown>>(r);
       const h = parsed.ok && parsed.data ? parsed.data : null;
       if (!h) return;
+      if (typeof h.buildId === 'string' && h.buildId) {
+        activeBuildIdRef.current = h.buildId;
+      }
       setIntegrations({
         firebaseConfigured: Boolean(h.firebaseConfigured),
         smtpConfigured: Boolean(h.smtpConfigured),
@@ -596,6 +665,7 @@ export default function App() {
   }, []);
 
   const refreshCatalogAndHealth = useCallback(async () => {
+    loadedContentEpisodesRef.current.clear();
     await Promise.all([loadCatalog({ forceFull: true }), refreshHealth()]);
   }, [loadCatalog, refreshHealth]);
 
@@ -617,7 +687,7 @@ export default function App() {
             : 'Catalog updated with latest releases'
         );
       } else {
-        showToast('Connection slow — showing cached catalog');
+        showToast('Reconnecting — keeping last loaded data');
       }
     } finally {
       setRefreshingCatalog(false);
@@ -631,19 +701,22 @@ export default function App() {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let sseReconnectAttempts = 0;
+    const MAX_SSE_RECONNECTS = 4;
 
-    const scheduleCatalogRefresh = (delayMs = 250) => {
-      if (disposed) return;
+    const scheduleCatalogRefresh = (delayMs = 400) => {
+      if (disposed || isApiRateLimited()) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        if (!disposed) {
-          loadCatalog();
+        if (!disposed && !isApiRateLimited()) {
+          void loadCatalog();
         }
       }, delayMs);
     };
 
     const connectStream = () => {
-      if (disposed || typeof EventSource === 'undefined') return;
+      if (disposed || typeof EventSource === 'undefined' || isApiRateLimited()) return;
+      if (sseReconnectAttempts >= MAX_SSE_RECONNECTS) return;
       try {
         const base = isNativeAndroidApp()
           ? (localStorage.getItem('dastaan_api_base_url')?.trim() ||
@@ -655,6 +728,9 @@ export default function App() {
           withCredentials: !isNativeAndroidApp(),
         });
         es = source;
+        source.onopen = () => {
+          sseReconnectAttempts = 0;
+        };
         source.addEventListener('hello', (evt) => {
           try {
             const payload = JSON.parse((evt as MessageEvent).data || '{}') as { version?: number };
@@ -663,23 +739,28 @@ export default function App() {
               lastCatalogVersionRef.current > 0 &&
               payload.version > lastCatalogVersionRef.current
             ) {
-              scheduleCatalogRefresh(120);
+              scheduleCatalogRefresh(400);
             }
           } catch {
             // ignore malformed hello payload
           }
         });
         source.addEventListener('catalog_updated', () => {
-          scheduleCatalogRefresh(180);
+          loadedContentEpisodesRef.current.clear();
+          scheduleCatalogRefresh(350);
         });
         source.onerror = () => {
           source.close();
           if (es === source) es = null;
-          if (!disposed && !reconnectTimer) {
+          if (!disposed && !reconnectTimer && sseReconnectAttempts < MAX_SSE_RECONNECTS) {
+            const delayMs = Math.min(80_000, 10_000 * Math.pow(2, sseReconnectAttempts));
+            sseReconnectAttempts += 1;
             reconnectTimer = setTimeout(() => {
               reconnectTimer = null;
-              connectStream();
-            }, 5000);
+              if (document.visibilityState === 'visible') {
+                connectStream();
+              }
+            }, delayMs);
           }
         };
       } catch {
@@ -687,58 +768,124 @@ export default function App() {
       }
     };
 
-    connectStream();
+    // Wait until Home has rendered & settled before opening persistent SSE/Firestore channels
+    let unsubFirestore = () => {};
+    const initialSseTimer = setTimeout(() => {
+      if (!disposed && document.visibilityState === 'visible' && !isApiRateLimited()) {
+        connectStream();
+      }
+    }, 5000);
 
-    const onVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') {
-        scheduleCatalogRefresh(300);
-        if (!es) {
-          connectStream();
+    const initialFirestoreTimer = setTimeout(() => {
+      if (!disposed && isFirebaseConfigured && !isApiRateLimited()) {
+        unsubFirestore = subscribeToCatalogChangesFromFirestore((version) => {
+          if (version > 0 && version > lastCatalogVersionRef.current) {
+            scheduleCatalogRefresh(400);
+          }
+        });
+      }
+    }, 6500);
+
+    let lastVisibilityCheckAt = Date.now();
+    let hiddenAt = 0;
+    const checkCatalogVersionBeforeRefresh = async () => {
+      if (disposed || isApiRateLimited()) return;
+      try {
+        const vr = await apiFetch('/api/catalog/version');
+        if (!vr.ok) return;
+        const parsed = await safeParseJson<{ version?: number; catalogSignature?: string }>(vr);
+        const ver = parsed.ok ? parsed.data?.version : undefined;
+        const sig = parsed.ok ? parsed.data?.catalogSignature : undefined;
+        if (
+          (typeof ver === 'number' && ver > lastCatalogVersionRef.current) ||
+          (sig && lastCatalogSignatureRef.current && sig !== lastCatalogSignatureRef.current)
+        ) {
+          scheduleCatalogRefresh(300);
         }
+      } catch {
+        // ignore version check error; keep last confirmed catalog state
       }
     };
 
-    const onNetworkOnline = () => {
-      scheduleCatalogRefresh(200);
-      if (!es) {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+        return;
+      }
+      const now = Date.now();
+      const hiddenDurationMs = hiddenAt > 0 ? now - hiddenAt : 0;
+      hiddenAt = 0;
+      const sseOpen = Boolean(es && es.readyState === EventSource.OPEN);
+      // Avoid burst requests when rapidly switching back from WhatsApp/notifications while SSE is healthy
+      if (sseOpen && hiddenDurationMs < 60_000) return;
+      if (now - lastVisibilityCheckAt < 25_000) return;
+      lastVisibilityCheckAt = now;
+      if (!sseOpen) {
+        void checkCatalogVersionBeforeRefresh();
+      } else {
+        scheduleCatalogRefresh(400);
+      }
+      if (!es && sseReconnectAttempts < MAX_SSE_RECONNECTS && !isApiRateLimited()) {
         connectStream();
       }
     };
 
-    // Safety fallback sync if SSE is disconnected while tab stays open
-    const fallbackTimer = setInterval(() => {
-      if (document.visibilityState === 'visible' && (!es || es.readyState !== EventSource.OPEN)) {
-        scheduleCatalogRefresh(100);
+    const onWindowFocusOrPageShow = (evt: Event) => {
+      if (evt.type === 'pageshow' && !(evt as PageTransitionEvent).persisted) return;
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      const sseOpen = Boolean(es && es.readyState === EventSource.OPEN);
+      if (sseOpen) return;
+      if (now - lastVisibilityCheckAt < 25_000) return;
+      lastVisibilityCheckAt = now;
+      void checkCatalogVersionBeforeRefresh();
+      if (!es && sseReconnectAttempts < MAX_SSE_RECONNECTS && !isApiRateLimited()) {
+        connectStream();
       }
-    }, 45000);
+    };
 
-    const unsubFirestore = isFirebaseConfigured
-      ? subscribeToCatalogChangesFromFirestore((version) => {
-          if (version > 0 && version !== lastCatalogVersionRef.current) {
-            scheduleCatalogRefresh(180);
-          }
-        })
-      : () => {};
+    const onNetworkOnline = () => {
+      sseReconnectAttempts = 0;
+      scheduleCatalogRefresh(500);
+      if (!es && !isApiRateLimited()) {
+        connectStream();
+      }
+    };
+
+    // Conservative fallback sync only when SSE is down, tab is visible, and not rate-limited
+    const fallbackTimer = setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        !isApiRateLimited() &&
+        (!es || es.readyState !== EventSource.OPEN)
+      ) {
+        scheduleCatalogRefresh(200);
+      }
+    }, 120_000);
 
     const flushOnOnline = () => {
       void flushOfflineProgressQueue(authToken);
     };
-    window.addEventListener('focus', onVisibilityOrFocus);
+    window.addEventListener('focus', onWindowFocusOrPageShow);
+    window.addEventListener('pageshow', onWindowFocusOrPageShow);
     window.addEventListener('online', onNetworkOnline);
     window.addEventListener('online', flushOnOnline);
-    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       disposed = true;
+      clearTimeout(initialSseTimer);
+      clearTimeout(initialFirestoreTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       clearInterval(fallbackTimer);
       if (es) es.close();
       unsubFirestore();
-      window.removeEventListener('focus', onVisibilityOrFocus);
+      window.removeEventListener('focus', onWindowFocusOrPageShow);
+      window.removeEventListener('pageshow', onWindowFocusOrPageShow);
       window.removeEventListener('online', onNetworkOnline);
       window.removeEventListener('online', flushOnOnline);
-      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [loadCatalog]);
 
@@ -775,18 +922,52 @@ export default function App() {
       setBootProgress(displayProgress);
     }, 85);
 
-    async function boot() {
-      if (isFirebaseConfigured) {
-        testFirestoreConnection().catch(() => {});
+    async function hydrateUserSession(): Promise<void> {
+      try {
+        const r = await apiFetch('/api/user/me', { maxRetries: 0, timeoutMs: 7000 });
+        if (!r.ok) return;
+        const parsed = await safeParseJson<{
+          authenticated?: boolean;
+          user?: UserSession;
+          watchlist?: WatchlistItem[];
+          history?: WatchHistoryItem[];
+        }>(r);
+        const me = parsed.ok ? parsed.data : null;
+        if (me?.authenticated && me.user && mounted) {
+          setUser(me.user);
+          setWatchlist(dedupeById<WatchlistItem>(me.watchlist));
+          setHistory(dedupeById<WatchHistoryItem>(me.history));
+          if (isAdminRouteActive() && me.user.isOwner) {
+            setScreen((curr) => (curr === 'admin_login' ? 'admin_dashboard' : curr));
+          } else if (!isAdminRouteActive() && needsGoogleCustomUsername(me.user)) {
+            setShowUsernameModal((curr) => (curr === 'none' ? 'required' : curr));
+          } else if (!needsGoogleCustomUsername(me.user)) {
+            setShowUsernameModal((curr) => (curr === 'required' ? 'none' : curr));
+          }
+        }
+      } catch {
+        // Non-blocking: guest viewing continues smoothly
+      } finally {
+        if (mounted) {
+          setAuthBooting(false);
+        }
       }
+    }
 
-      const healthPromise = apiFetch('/api/health')
-        .then(async (r) => {
-          if (!r.ok) return null;
+    async function boot() {
+      // Stage 1: App shell painted immediately (dark #071426 via index.html + splash)
+      setStartupStage('shell_mounted');
+
+      // Stage 2: Load essential config / single lightweight backend readiness check
+      setStartupStage('config_load');
+      if (mounted) setBootStatus('Checking live service...');
+      let healthOk = false;
+      try {
+        const r = await apiFetch('/api/health', { maxRetries: 0, timeoutMs: 6000 });
+        if (r.ok) {
+          healthOk = true;
           const parsed = await safeParseJson<Record<string, unknown>>(r);
-          return parsed.ok ? parsed.data : null;
-        })
-        .then((h) => {
+          const h = parsed.ok && parsed.data ? parsed.data : null;
           if (h && mounted) {
             setIntegrations({
               firebaseConfigured: Boolean(h.firebaseConfigured),
@@ -801,109 +982,74 @@ export default function App() {
               externalRedirect: Boolean(h.apkExternalRedirect),
             });
           }
-          targetProgress = Math.max(targetProgress, 34);
-          if (mounted) setBootStatus('Checking account & preferences...');
-        })
-        .catch(() => {});
+        }
+      } catch {
+        // Continue to cached/fallback boot even if health check fails
+      }
+      targetProgress = Math.max(targetProgress, 32);
+      setStartupStage('backend_check', healthOk ? 'ok' : 'health_degraded');
 
-      const mePromise = apiFetch('/api/user/me')
-        .then(async (r) => {
-          if (!r.ok) return null;
-          const parsed = await safeParseJson<{
-            authenticated?: boolean;
-            user?: UserSession;
-            watchlist?: WatchlistItem[];
-            history?: WatchHistoryItem[];
-          }>(r);
-          return parsed.ok ? parsed.data : null;
-        })
-        .then((me) => {
-          if (me?.authenticated && me.user && mounted) {
-            setUser(me.user);
-            setWatchlist(dedupeById<WatchlistItem>(me.watchlist));
-            setHistory(dedupeById<WatchHistoryItem>(me.history));
-            if (isAdminRouteActive() && me.user.isOwner) {
-              setScreen((curr) => (curr === 'admin_login' ? 'admin_dashboard' : curr));
-            } else if (!isAdminRouteActive() && needsGoogleCustomUsername(me.user)) {
-              setShowUsernameModal((curr) => (curr === 'none' ? 'required' : curr));
-            } else if (!needsGoogleCustomUsername(me.user)) {
-              setShowUsernameModal((curr) => (curr === 'required' ? 'none' : curr));
-            }
-          }
-          targetProgress = Math.max(targetProgress, 56);
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (mounted) {
-            setAuthBooting(false);
-          }
-        });
+      // On /admin routes hydrate owner session promptly; on viewer routes defer non-essential auth until after Home renders
+      if (isAdminRouteActive()) {
+        setStartupStage('auth_init', 'admin_route');
+        await hydrateUserSession();
+      }
 
-      const logoReadyPromise = new Promise<void>((resolve) => {
-        const preloadImg = new Image();
-        preloadImg.onload = () => resolve();
-        preloadImg.onerror = () => resolve();
-        preloadImg.src = OFFICIAL_LOGO_URL;
-        if (preloadImg.complete) resolve();
-        setTimeout(resolve, 900);
+      // Stage 3: Single slim catalog request (no parallel Firestore storm, no startup retry multiplication)
+      setStartupStage('catalog_load');
+      if (mounted) setBootStatus('Loading live catalog...');
+      const catalogRes = await loadCatalog({
+        forceFull: true,
+        skipOverlay: true,
+        maxRetries: 0,
       });
+      targetProgress = Math.max(targetProgress, 84);
 
-      const fontsReadyPromise =
-        typeof document !== 'undefined' && 'fonts' in document
-          ? Promise.race([document.fonts.ready.then(() => undefined), new Promise<void>((r) => setTimeout(r, 1200))])
-          : Promise.resolve();
+      if (catalogRes.status === 'error') {
+        setStartupStage('degraded', isApiRateLimited() ? 'rate_limited_fallback' : 'catalog_fallback');
+        if (mounted) setBootStatus('Showing saved catalog...');
+      }
 
-      setBootStatus('Loading live catalog & rankings...');
-      const catalogRes = await loadCatalog({ forceFull: true });
-      targetProgress = Math.max(targetProgress, 78);
-
-      // Preload featured hero poster so Home opens crisp without blank flash
-      const heroPreloadPromise = catalogRes.heroUrl
-        ? new Promise<void>((resolve) => {
-            const img = new Image();
-            img.onload = () => resolve();
-            img.onerror = () => resolve();
-            img.referrerPolicy = 'no-referrer';
-            img.src = catalogRes.heroUrl!;
-            if (img.complete) resolve();
-            setTimeout(resolve, 1400);
-          })
-        : Promise.resolve();
-
-      if (mounted) setBootStatus('Preparing cinema experience...');
-      await Promise.all([healthPromise, mePromise, logoReadyPromise, fontsReadyPromise, heroPreloadPromise]);
-      targetProgress = 96;
-
-      // Ensure a sleek minimum ~3.8s VIP presentation without slowing down slow connections
-      const minSplashMs = 3800;
+      // Keep splash snappy — never block Home on slow external images or fonts
+      const minSplashMs = 650;
       const remaining = Math.max(0, minSplashMs - (Date.now() - bootStartedAt));
       if (remaining > 0 && mounted && !isAdminRouteActive()) {
         await new Promise((r) => setTimeout(r, remaining));
       }
 
+      // Stage 4: Render Home immediately
       realTasksDone = true;
       if (mounted) {
         setBootDelayed(false);
         setBootStatus('Ready');
         setBootProgress(100);
+        if (!isAdminRouteActive()) {
+          setScreen((curr) => (curr === 'splash' ? 'home' : curr));
+        }
       }
+      setStartupStage('home_rendered', catalogRes.status);
+      setTimeout(() => clearInterval(progressTimer), 400);
 
-      if (!sessionStorage.getItem('dastaan_guest_counted')) {
-        sessionStorage.setItem('dastaan_guest_counted', '1');
-        apiFetch('/api/analytics/event', {
-          method: 'POST',
-          body: JSON.stringify({ event: 'guest_session' }),
-        }).catch(() => {});
-      }
-
-      if (mounted && !isAdminRouteActive()) {
+      // Stage 5: Progressively load non-essential services AFTER Home is already painted
+      setStartupStage('progressive_services');
+      if (!isAdminRouteActive()) {
         setTimeout(() => {
           if (mounted) {
-            setScreen((curr) => (curr === 'splash' ? 'home' : curr));
+            setStartupStage('auth_init', 'deferred_after_home');
+            void hydrateUserSession();
           }
-        }, 320);
+        }, 1200);
       }
-      setTimeout(() => clearInterval(progressTimer), 500);
+      setTimeout(() => {
+        if (mounted && !isApiRateLimited() && !sessionStorage.getItem('dastaan_guest_counted')) {
+          sessionStorage.setItem('dastaan_guest_counted', '1');
+          apiFetch('/api/analytics/event', {
+            method: 'POST',
+            maxRetries: 0,
+            body: JSON.stringify({ event: 'guest_session' }),
+          }).catch(() => {});
+        }
+      }, 2800);
     }
 
     boot();
@@ -1070,7 +1216,14 @@ export default function App() {
   }, []);
 
   const selectedContent = useMemo(
-    () => content.find((c) => c.id === selectedContentId) || null,
+    () =>
+      content.find(
+        (c) =>
+          c.id === selectedContentId ||
+          (selectedContentId !== null &&
+            Array.isArray(c.mergedFromIds) &&
+            c.mergedFromIds.includes(selectedContentId))
+      ) || null,
     [content, selectedContentId]
   );
 
@@ -1106,49 +1259,53 @@ export default function App() {
 
   const loadedContentEpisodesRef = useRef<Set<string>>(new Set());
 
-  const ensureContentEpisodesLoaded = useCallback(async (contentId: string): Promise<Episode[]> => {
-    if (!contentId || loadedContentEpisodesRef.current.has(contentId)) {
-      return [];
-    }
-    loadedContentEpisodesRef.current.add(contentId);
-    const collected: Episode[] = [];
-    try {
-      let cursor: string | null = null;
-      let pages = 0;
-      do {
-        const qs = new URLSearchParams({ limit: '100' });
-        if (cursor) qs.set('cursor', cursor);
-        const resp = await apiFetch(
-          `/api/content/${encodeURIComponent(contentId)}/episodes?${qs.toString()}`
-        );
-        if (!resp.ok) {
-          loadedContentEpisodesRef.current.delete(contentId);
-          break;
-        }
-        const parsed = await safeParseJson<{
-          items?: Episode[];
-          nextCursor?: string | null;
-          hasMore?: boolean;
-        }>(resp);
-        if (!parsed.ok || !parsed.data) {
-          loadedContentEpisodesRef.current.delete(contentId);
-          break;
-        }
-        if (Array.isArray(parsed.data.items)) {
-          collected.push(...parsed.data.items);
-        }
-        cursor = parsed.data.hasMore && parsed.data.nextCursor ? parsed.data.nextCursor : null;
-        pages += 1;
-      } while (cursor && pages < 50);
-
-      if (collected.length > 0) {
-        setEpisodes((prev) => dedupeById<Episode>([...prev, ...collected]));
+  const ensureContentEpisodesLoaded = useCallback(
+    async (contentId: string, options?: { force?: boolean }): Promise<Episode[]> => {
+      if (!contentId) return [];
+      if (!options?.force && loadedContentEpisodesRef.current.has(contentId)) {
+        return [];
       }
-    } catch {
-      loadedContentEpisodesRef.current.delete(contentId);
-    }
-    return collected;
-  }, []);
+      loadedContentEpisodesRef.current.add(contentId);
+      const collected: Episode[] = [];
+      try {
+        let cursor: string | null = null;
+        let pages = 0;
+        do {
+          const qs = new URLSearchParams({ limit: '100' });
+          if (cursor) qs.set('cursor', cursor);
+          const resp = await apiFetch(
+            `/api/content/${encodeURIComponent(contentId)}/episodes?${qs.toString()}`
+          );
+          if (!resp.ok) {
+            loadedContentEpisodesRef.current.delete(contentId);
+            break;
+          }
+          const parsed = await safeParseJson<{
+            items?: Episode[];
+            nextCursor?: string | null;
+            hasMore?: boolean;
+          }>(resp);
+          if (!parsed.ok || !parsed.data) {
+            loadedContentEpisodesRef.current.delete(contentId);
+            break;
+          }
+          if (Array.isArray(parsed.data.items)) {
+            collected.push(...parsed.data.items);
+          }
+          cursor = parsed.data.hasMore && parsed.data.nextCursor ? parsed.data.nextCursor : null;
+          pages += 1;
+        } while (cursor && pages < 50);
+
+        if (collected.length > 0) {
+          setEpisodes((prev) => dedupeById<Episode>([...prev, ...collected]));
+        }
+      } catch {
+        loadedContentEpisodesRef.current.delete(contentId);
+      }
+      return collected;
+    },
+    []
+  );
 
   useEffect(() => {
     if (screen === 'drama_details' && selectedContentId) {
@@ -1169,7 +1326,10 @@ export default function App() {
     }
     setSelectedContentId(item.id);
     if (item.type === 'drama' || item.type === 'ost') {
-      void ensureContentEpisodesLoaded(item.id);
+      const currentLoadedCount = episodes.filter((e) => e.contentId === item.id).length;
+      const shouldForce =
+        typeof item.episodeCount === 'number' && item.episodeCount > currentLoadedCount;
+      void ensureContentEpisodesLoaded(item.id, { force: shouldForce });
     }
     navigate(item.type === 'movie' ? 'movie_details' : 'drama_details');
   };
@@ -1261,8 +1421,111 @@ export default function App() {
     navigate('player');
   };
 
-  const handlePlayChannel = (ch: LiveChannel) => {
+  const applyLiveBroadcastTarget = (payload: Partial<LiveBroadcastNowResponse>) => {
+    const cur = payload.current;
+    if (!cur) {
+      showToast('DASTAAN M+ LIVE currently has no eligible episode queued.');
+      return false;
+    }
+    setPlayerTarget({
+      contentId: cur.contentId,
+      episodeId: cur.episodeId,
+      title: `${cur.dramaTitle} — Ep ${cur.episodeNumber}`,
+      subtitle: `${payload.channelName || 'DASTAAN M+ LIVE'} · ${cur.episodeTitle}`,
+      source: cur.source,
+      isLive: true,
+      isLiveBroadcast: true,
+      initialTimeSeconds: Math.max(0, Math.floor(cur.elapsedSeconds || 0)),
+      broadcastChannelName: payload.channelName || 'DASTAAN M+ LIVE',
+      broadcastLogoUrl: '/assets/aistudio/file_000000003230820b97ef748f246cda6c_6c3e0a5a.png',
+    });
+    return true;
+  };
+
+  const handleLiveBroadcastEnded = async (finishedEpisodeId?: string) => {
+    try {
+      const params = new URLSearchParams({ advance: '1' });
+      if (finishedEpisodeId) params.set('finishedEpisodeId', finishedEpisodeId);
+      const res = await apiFetch(`/api/live-broadcast/now?${params.toString()}`);
+      const parsed = await safeParseJson<LiveBroadcastNowResponse>(res);
+      const data = parsed.data;
+      if (data?.ok && data.current) {
+        applyLiveBroadcastTarget(data);
+      }
+    } catch {
+      // keep player alive without jarring exit
+    }
+  };
+
+  const handleLiveBroadcastError = async (failedEpisodeId?: string, failureReason?: string) => {
+    try {
+      const params = new URLSearchParams({ advance: '1' });
+      if (failedEpisodeId) params.set('failedEpisodeId', failedEpisodeId);
+      if (failureReason) params.set('failureReason', failureReason.slice(0, 180));
+      const res = await apiFetch(`/api/live-broadcast/now?${params.toString()}`);
+      const parsed = await safeParseJson<LiveBroadcastNowResponse>(res);
+      const data = parsed.data;
+      if (data?.ok && data.current && data.current.episodeId !== failedEpisodeId) {
+        showToast(`Skipped unavailable program → Now airing ${data.current.dramaTitle} Ep ${data.current.episodeNumber}`);
+        applyLiveBroadcastTarget(data);
+      }
+    } catch {
+      // keep player alive without jarring exit
+    }
+  };
+
+  // Keep active LIVE viewers synced to the shared backend broadcast timeline every 30s
+  useEffect(() => {
+    if (screen !== 'player' || !playerTarget?.isLiveBroadcast) return;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      try {
+        const res = await apiFetch('/api/live-broadcast/now', { skipCache: true });
+        const parsed = await safeParseJson<LiveBroadcastNowResponse>(res);
+        const live = parsed.data;
+        if (cancelled || !live?.ok || !live.current) return;
+        setPlayerTarget((prev) => {
+          if (!prev || !prev.isLiveBroadcast) return prev;
+          if (prev.episodeId === live.current!.episodeId) return prev;
+          return {
+            contentId: live.current!.contentId,
+            episodeId: live.current!.episodeId,
+            title: `${live.current!.dramaTitle} — Ep ${live.current!.episodeNumber}`,
+            subtitle: `${live.channelName || 'DASTAAN M+ LIVE'} · ${live.current!.episodeTitle}`,
+            source: live.current!.source,
+            isLive: true,
+            isLiveBroadcast: true,
+            initialTimeSeconds: Math.max(0, Math.floor(live.current!.elapsedSeconds || 0)),
+            broadcastChannelName: live.channelName || 'DASTAAN M+ LIVE',
+            broadcastLogoUrl: '/assets/aistudio/file_000000003230820b97ef748f246cda6c_6c3e0a5a.png',
+          };
+        });
+      } catch {
+        // non-fatal sync tick
+      }
+    }, 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [screen, playerTarget?.isLiveBroadcast]);
+
+  const handlePlayChannel = async (ch: LiveChannel) => {
     recordPlayAnalytics(ch.id, ch.name);
+    if (ch.id === 'ch_dastaan_live') {
+      try {
+        const res = await apiFetch('/api/live-broadcast/now');
+        const parsed = await safeParseJson<LiveBroadcastNowResponse>(res);
+        const data = parsed.data;
+        if (data?.ok && applyLiveBroadcastTarget(data)) {
+          navigate('player');
+          return;
+        }
+      } catch {
+        showToast('Could not tune into DASTAAN M+ LIVE right now.');
+      }
+      return;
+    }
     setPlayerTarget({
       contentId: ch.id,
       title: ch.name,
@@ -1347,9 +1610,8 @@ export default function App() {
   });
 
   const handlePlayerBack = useCallback(() => {
-    const prev = previousScreenRef.current;
-    navigate(prev === 'player' || prev === 'splash' ? 'home' : prev);
-  }, [navigate]);
+    navigateBack(previousScreenRef.current === 'player' || previousScreenRef.current === 'splash' ? 'home' : previousScreenRef.current);
+  }, [navigateBack]);
 
   const handlePlayerSelectEpisode = useCallback((ep: Episode) => {
     handlePlayEpisodeRef.current(ep);
@@ -1390,11 +1652,6 @@ export default function App() {
             },
             authToken
           );
-          apiFetch('/api/user/history', {
-            method: 'PUT',
-            token: authToken,
-            body: JSON.stringify({ history: next }),
-          }).catch(() => {});
           if (user.authProvider === 'firebase_google' && isFirebaseConfigured) {
             upsertFirebaseHistoryItem(user.uid, entry).catch(() => {});
           }
@@ -1536,6 +1793,7 @@ export default function App() {
     screen === 'admin_upload_import' ||
     screen === 'admin_verification' ||
     screen === 'admin_analytics' ||
+    screen === 'admin_live_broadcast' ||
     screen === 'admin_health'
   ) {
     return (
@@ -1547,6 +1805,34 @@ export default function App() {
           authBooting={authBooting}
           onNavigate={navigate}
           onCatalogUpdated={refreshCatalogAndHealth}
+          onBannersUpdated={(nextIds) => {
+            lastLocalBannerUpdateRef.current = Date.now();
+            const cleanIds = Array.from(new Set(nextIds));
+            const bannerSet = new Set(cleanIds);
+            setBannerDramaIds(cleanIds);
+            setContent((prev) =>
+              prev.map((c) => {
+                const shouldBe = bannerSet.has(c.id);
+                return c.isFeatured === shouldBe ? c : { ...c, isFeatured: shouldBe };
+              })
+            );
+          }}
+          onContentItemUpdated={(updatedItem) => {
+            loadedContentEpisodesRef.current.delete(updatedItem.id);
+            const isPublicItem =
+              Boolean(updatedItem.isPublished) &&
+              updatedItem.verificationStatus === 'approved' &&
+              (!updatedItem.publicationStatus || updatedItem.publicationStatus === 'published');
+            setContent((prev) => {
+              if (!isPublicItem) {
+                return prev.filter((c) => c.id !== updatedItem.id);
+              }
+              const exists = prev.some((c) => c.id === updatedItem.id);
+              return exists
+                ? prev.map((c) => (c.id === updatedItem.id ? updatedItem : c))
+                : [updatedItem, ...prev];
+            });
+          }}
         />
       </ErrorBoundary>
     );
@@ -1564,6 +1850,8 @@ export default function App() {
           onBack={handlePlayerBack}
           onProgress={handleProgressSave}
           onSelectEpisode={handlePlayerSelectEpisode}
+          onLiveBroadcastEnded={handleLiveBroadcastEnded}
+          onLiveBroadcastError={handleLiveBroadcastError}
         />
       </ErrorBoundary>
     );
@@ -1763,6 +2051,8 @@ export default function App() {
                 content={content}
                 bannerDramaIds={bannerDramaIds}
                 episodes={episodes}
+                latestOnAirEpisodes={latestOnAirEpisodes}
+                top10Suggested={top10Suggested}
                 promos={promos}
                 channels={channels}
                 watchlist={watchlist}
@@ -1822,14 +2112,7 @@ export default function App() {
                   c.genres.some((g) => selectedContent.genres.includes(g))
               )}
               isSaved={watchlist.some((w) => w.contentId === selectedContent.id)}
-              onBack={() => {
-                const origin = detailsOriginRef.current;
-                navigate(
-                  origin && origin !== 'drama_details' && origin !== 'movie_details' && origin !== 'player' && origin !== 'splash'
-                    ? origin
-                    : 'home'
-                );
-              }}
+              onBack={() => navigateBack(detailsOriginRef.current || 'home')}
               onPlayContent={handlePlayContent}
               onPlayEpisode={handlePlayEpisode}
               onPlayPromo={handlePlayPromo}
@@ -1859,7 +2142,7 @@ export default function App() {
               history={history}
               onPlayEpisode={handlePlayEpisode}
               onDetails={handleOpenDetails}
-              onBack={() => navigate('home')}
+              onBack={() => navigateBack('home')}
             />
           )}
 
@@ -1910,13 +2193,19 @@ export default function App() {
           )}
 
           {screen === 'upcoming_promos' && (
-            <UpcomingPromosScreen
-              t={t}
-              promos={promos}
-              content={content}
-              onPlayPromo={handlePlayPromo}
-              onDetails={handleOpenDetails}
-            />
+            <Suspense
+              fallback={
+                <div className="min-h-[40vh] flex items-center justify-center text-sm text-[#8295AD]">
+                  Loading Calendar...
+                </div>
+              }
+            >
+              <SmartCalendarScreen
+                content={content}
+                authToken={authToken}
+                onOpenContent={handleOpenDetails}
+              />
+            </Suspense>
           )}
 
           {screen === 'search' && (
@@ -2070,18 +2359,11 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-5">
               <button
                 type="button"
-                onClick={() => navigate('coming_soon')}
+                onClick={() => navigate('calendar')}
                 className="hover:text-[#19BDF2] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Calendar className="h-3.5 w-3.5 text-[#19BDF2]" />
-                <span>{t.nav.comingSoon}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate('upcoming_promos')}
-                className="hover:text-[#19BDF2] transition-colors cursor-pointer"
-              >
-                {t.nav.promos}
+                <span>Release Calendar</span>
               </button>
               {apkInfo.available && !isNativeAndroidApp() && (
                 <a
@@ -2145,10 +2427,10 @@ export default function App() {
           </div>
         </nav>
 
-        {/* Offline Banner */}
+        {/* Subtle Reconnecting Indicator — no alternate offline dataset switching */}
         {!isOnline && (
-          <div className="fixed bottom-20 lg:bottom-4 left-4 z-50 rounded-full bg-[#19BDF2] px-3.5 py-1.5 text-xs font-semibold text-[#071426] shadow-lg">
-            Offline Mode — Cached data active
+          <div className="fixed bottom-20 lg:bottom-4 left-4 z-50 rounded-full bg-[#0A1930]/95 backdrop-blur-md border border-[#19BDF2]/45 px-3.5 py-1.5 text-xs font-medium text-[#DCEBFA] shadow-lg">
+            Reconnecting — viewing last loaded data
           </div>
         )}
 

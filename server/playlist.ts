@@ -215,23 +215,24 @@ export function classifyYouTubePlaylistTitle(title: string): {
 
   // Strictly exclude channel branding/ideology/news/talk/game/morning/religious transmission shows & awards
   if (
-    /\b(?:ideology|philosophy|anthems?|news\b|bulletins?|headlines?|breaking\s+news|talk\s+shows?|morning\s+shows?|game\s+shows?|comedy\s+shows?|hasna\s+mana\s+hai|jeeto\s+pakistan|sahulat\s+bazaar|good\s+morning|ramzan\s+transmission|ramazan\s+transmission|ramadan\s+transmission|sehri|iftar\s+(?:transmission|special)|muharram|majlis|noha\b|naat\b|hamd\b|qawwali|tilawat|qirat|bayan\b|awards?|channel\s+id|station\s+id|promo\s+schedule|documentaries|documentary)\b/i.test(
+    /\b(?:ideology|philosophy|anthems?|news\b|bulletins?|headlines?|talk\s+shows?|morning\s+shows?|game\s+shows?|comedy\s+shows?|hasna\s+mana\s+hai|jeeto\s+pakistan|sahulat\s+bazaar|good\s+morning|ramzan|ramazan|ramadan|shan[\s-]*e[\s-]*ram[a]?zan|shan[\s-]*e[\s-]*iftar|sehri|iftari|iftar|loose\s+talk|sandeep\s+da\s+scene|muharram|majlis|noha\b|naat\b|hamd\b|qawwali|tilawat|qirat|bayan\b|awards?|channel\s+id|station\s+id|promo\s+schedule|documentaries|documentary)\b/i.test(
       clean
     )
   ) {
     return {
       category: 'exclude',
-      reason: 'News / Talk / Game / Religious / Morning show or Channel Branding non-drama playlist',
+      reason: 'News / Talk / Game / Religious / Ramadan / Channel Branding non-drama playlist',
     };
   }
 
-  // Strictly exclude non-series compilations, BTS, best scenes/moments, interviews, bloopers, memes
+  // Strictly exclude non-series compilations, episode scenes playlists, BTS, best scenes/moments, recaps, interviews, bloopers, memes
   if (
-    /\b(?:best\s+(?:scenes?|moments?|dialogues?)|top\s+moments?|unseen\s+moments?|memorable\s+scenes?|funny\s+scenes?|emotional\s+scenes?|highlights?|compilations?|clips?\b|bts\b|behind\s+the\s+scenes|making\s+of|interviews?|podcasts?|deleted\s+scenes?|bloopers?|memes?|reviews?|reactions?|fashion|makeup|vlog)\b/i.test(
+    /\b(?:(?:episode|epi|ep)\s*\d+\s*scenes?|six\s+scenes?|best\s+(?:scenes?|moments?|dialogues?)|top\s+moments?|unseen\s+moments?|memorable\s+scenes?|funny\s+scenes?|emotional\s+scenes?|highlights?|recaps?\b|compilations?|clips?\b|bts\b|behind\s+the\s+scenes|making\s+of|interviews?|podcasts?|deleted\s+scenes?|bloopers?|memes?|reviews?|reactions?|fashion|makeup|vlog)\b/i.test(
       clean
-    )
+    ) ||
+    /^(?:promotions?|recap|buzz|best\s+scenes?|best\s+moments?)$/i.test(clean)
   ) {
-    return { category: 'exclude', reason: 'Clips / Best Moments / BTS / non-drama playlist' };
+    return { category: 'exclude', reason: 'Scene clips / Best Moments / Recap / BTS / non-drama playlist' };
   }
 
   const hasExplicitCompleteSeriesMarker = /\b(?:full\s+episodes?|all\s+episodes?|complete\s+drama|drama\s+serial|full\s+movie|full\s+film|telefilm)\b/i.test(
@@ -291,14 +292,14 @@ export function isShortOrNonEpisodeVideo(meta: {
   const url = (meta.url || '').toLowerCase();
   if (url.includes('/shorts/')) return true;
 
-  const title = (meta.title || '').trim();
-  const desc = (meta.description || '').slice(0, 350);
-  const channel = (meta.channelTitle || '').trim();
+  const title = (meta.title || '').normalize('NFKD').trim();
+  const desc = (meta.description || '').normalize('NFKD').slice(0, 350);
+  const channel = (meta.channelTitle || '').normalize('NFKD').trim();
   const combined = `${title} ${desc} ${channel}`;
 
   // Strong Shorts markers (always excluded regardless of drama/movie/ost/promo)
   if (
-    /#\s*(?:shorts?|ytshorts?|youtubeshorts?|shortsfeed)\b/i.test(combined) ||
+    /#\s*(?:shorts?|sorts|ytshorts?|youtubeshorts?|shortsfeed)\b/i.test(combined) ||
     /\byoutube\s+shorts?\b/i.test(title) ||
     /\bshorts?\s*(?:clip|video|reel|status)\b/i.test(title) ||
     /\[\s*shorts?\s*\]|\(\s*shorts?\s*\)|\|\s*shorts?\s*$/i.test(title) ||
@@ -377,11 +378,12 @@ export function isShortOrNonEpisodeVideo(meta: {
       return true;
     }
   } else {
-    // STRICT: Always exclude promos, teasers, recaps, redcaps, flashbacks, highlights, summaries, best moments, BTS, and interviews
-    // even if the title includes an episode number (e.g. "Drama Episode 45 Promo", "Ep 12 Highlights", or "Khalish Ep 10 Flashback")!
+    // STRICT: Always exclude promos, teasers, recaps, redcaps, flashbacks, highlights, summaries, best moments/scenes, BTS, reactions, and interviews
+    // Normalize Unicode styled bold/italic letters (e.g. "𝐁𝐞𝐬𝐭 𝐒𝐜𝐞𝐧𝐞") so bypasses never slip through.
+    const normalizedMarkerTitle = title.normalize('NFKD');
     const hardNonEpisodeMarker =
-      /\b(?:upcoming\s+episode|next\s+episode|episode\s+promo|ep\.?\s*promo|promo\b|promotions?\b|coming\s+soon|teaser\b|trailer\b|first\s+look|ost\b|title\s+song|soundtrack|behind\s+the\s+scenes|bts\b|making\s+of|interview|best\s+scenes?|best\s+moments?|top\s+moments?|memorable\s+scenes?|funny\s+scenes?|funny\s+clips?|emotional\s+scenes?|heartbreak\s+scenes?|deleted\s+scenes?|highlights?|recaps?|redcap\b|flashbacks?|episode\s+summary|summary\b|short\s+clip|shorts?\b|dialogue\s+promo|special\s+clip|sneak\s+peek)\b/i.test(
-        title
+      /\b(?:upcoming\s+episode|next\s+episode|episode\s+promo|ep\.?\s*promo|promo\b|promotions?\b|coming\s+soon|starting\s+from\s+(?:tonight|tomorrow|this|\d)|daily\s+at\s+\d{1,2}[:.]\d{2}|(?:tonight|tomorrow|every\s+(?:mon|tue|wed|thu|fri|sat|sun)\w*)\s+at\s+\d{1,2}[:.]\d{2}|teaser\b|trailer\b|first\s+look|ost\b|title\s+song|soundtrack|behind\s+the\s+scenes|bts\b|making\s+of|interviews?|(?:best|comedy|horror|romantic|emotional|sad|funny|heartbreak|dramatic|viral|deleted|unseen|memorable|action|final|last|top)\s+(?:\w+\s+)?(?:scenes?|moments?|clips?)|reactions?|highlights?|recaps?|redcap\b|flashbacks?|episode\s+summary|summary\b|short\s+clip|shorts?\b|dialogue\s+promo|special\s+clip|sneak\s+peek)\b/i.test(
+        normalizedMarkerTitle
       );
     if (hardNonEpisodeMarker) {
       return true;

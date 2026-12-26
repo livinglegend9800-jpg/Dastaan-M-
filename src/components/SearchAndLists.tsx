@@ -49,6 +49,9 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
   const [filterType, setFilterType] = useState<
     'all' | 'drama' | 'movie' | 'ost' | 'episode' | 'promo' | 'channel'
   >('all');
+  const [filterChannel, setFilterChannel] = useState<string>('all');
+  const [filterStatus, setFilterStatus] = useState<string>('all');
+  const [filterYear, setFilterYear] = useState<string>('all');
   const [epVisibleLimit, setEpVisibleLimit] = useState(30);
   const [recentSearches, setRecentSearches] = useState<string[]>(() => {
     try {
@@ -85,13 +88,42 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
     }
   };
 
+  const channelOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of content) {
+      const ch = (item.channelOrStudio || '').trim();
+      if (ch) set.add(ch);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [content]);
+
+  const yearOptions = useMemo(() => {
+    const set = new Set<number>();
+    for (const item of content) {
+      if (item.releaseYear && Number.isFinite(item.releaseYear)) set.add(item.releaseYear);
+    }
+    return Array.from(set).sort((a, b) => b - a);
+  }, [content]);
+
+  const hasFacetFilter =
+    filterChannel !== 'all' || filterStatus !== 'all' || filterYear !== 'all';
+
+  const matchesMetadata = (item: MediaContent) => {
+    if (filterChannel !== 'all' && (item.channelOrStudio || '').trim() !== filterChannel) return false;
+    if (filterStatus !== 'all' && (item.releaseStatus || '') !== filterStatus) return false;
+    if (filterYear !== 'all' && String(item.releaseYear || '') !== filterYear) return false;
+    return true;
+  };
+
   const matchedContent = useMemo(() => {
-    if (!q) return [];
+    if (!q && !hasFacetFilter) return [];
     if (filterType === 'episode' || filterType === 'channel' || filterType === 'promo') return [];
     return content.filter((item) => {
       if (filterType === 'drama' && item.type !== 'drama') return false;
       if (filterType === 'movie' && item.type !== 'movie') return false;
       if (filterType === 'ost' && item.type !== 'ost') return false;
+      if (!matchesMetadata(item)) return false;
+      if (!q) return true;
       return (
         item.title.toLowerCase().includes(q) ||
         item.description.toLowerCase().includes(q) ||
@@ -100,31 +132,34 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
         item.cast.some((c) => c.name.toLowerCase().includes(q))
       );
     });
-  }, [content, filterType, q]);
+  }, [content, filterType, q, filterChannel, filterStatus, filterYear, hasFacetFilter]);
 
   const matchedEpisodes = useMemo(() => {
     if (!q || (filterType !== 'all' && filterType !== 'episode')) return [];
     return episodes.filter((ep) => {
       const parent = contentById.get(ep.contentId);
       if (parent && parent.type === 'ost') return false;
+      if (parent && !matchesMetadata(parent)) return false;
       return (
         ep.title.toLowerCase().includes(q) ||
         (ep.description && ep.description.toLowerCase().includes(q)) ||
         (parent && parent.title.toLowerCase().includes(q))
       );
     });
-  }, [episodes, contentById, filterType, q]);
+  }, [episodes, contentById, filterType, q, filterChannel, filterStatus, filterYear]);
 
   const matchedPromos = useMemo(() => {
     if (!q || (filterType !== 'all' && filterType !== 'promo')) return [];
-    return promos.filter(
-      (p) =>
+    return promos.filter((p) => {
+      if (filterChannel !== 'all' && (p.channelName || '').trim() !== filterChannel) return false;
+      return (
         p.title.toLowerCase().includes(q) ||
         p.dramaTitle.toLowerCase().includes(q) ||
         (p.channelName && p.channelName.toLowerCase().includes(q)) ||
         (p.description && p.description.toLowerCase().includes(q))
-    );
-  }, [promos, filterType, q]);
+      );
+    });
+  }, [promos, filterType, q, filterChannel]);
 
   const matchedChannels = useMemo(() => {
     if (!q || (filterType !== 'all' && filterType !== 'channel')) return [];
@@ -218,8 +253,63 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
         ))}
       </div>
 
+      {/* Metadata Filters (Channel, Status, Year — client-side, zero extra API calls) */}
+      <div className="flex flex-wrap items-center gap-2">
+        <select
+          aria-label="Filter by channel"
+          value={filterChannel}
+          onChange={(e) => setFilterChannel(e.target.value)}
+          className="h-9 px-3 rounded-full bg-[#0A1930]/85 border border-white/15 focus:border-[#19BDF2] text-xs text-[#DCEBFA] focus:outline-none cursor-pointer"
+        >
+          <option value="all">All Channels</option>
+          {channelOptions.map((ch) => (
+            <option key={ch} value={ch}>
+              {ch}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Filter by status"
+          value={filterStatus}
+          onChange={(e) => setFilterStatus(e.target.value)}
+          className="h-9 px-3 rounded-full bg-[#0A1930]/85 border border-white/15 focus:border-[#19BDF2] text-xs text-[#DCEBFA] focus:outline-none cursor-pointer"
+        >
+          <option value="all">All Statuses</option>
+          <option value="on_air">On Air</option>
+          <option value="releasing_today">Releasing Today</option>
+          <option value="finished">Finished</option>
+          <option value="upcoming">Upcoming</option>
+        </select>
+        <select
+          aria-label="Filter by year"
+          value={filterYear}
+          onChange={(e) => setFilterYear(e.target.value)}
+          className="h-9 px-3 rounded-full bg-[#0A1930]/85 border border-white/15 focus:border-[#19BDF2] text-xs text-[#DCEBFA] focus:outline-none cursor-pointer"
+        >
+          <option value="all">All Years</option>
+          {yearOptions.map((yr) => (
+            <option key={yr} value={String(yr)}>
+              {yr}
+            </option>
+          ))}
+        </select>
+        {hasFacetFilter && (
+          <button
+            type="button"
+            onClick={() => {
+              setFilterChannel('all');
+              setFilterStatus('all');
+              setFilterYear('all');
+            }}
+            className="h-9 px-3 rounded-full text-xs text-[#19BDF2] hover:text-white cursor-pointer"
+          >
+            Reset Filters
+          </button>
+        )}
+      </div>
+
       {/* Empty Query State: Popular Searches Showcase + Recent Searches */}
-      {!q ? (
+      {!q && !hasFacetFilter ? (
         <div className="space-y-8">
           {recentSearches.length > 0 && (
             <div className="space-y-3">

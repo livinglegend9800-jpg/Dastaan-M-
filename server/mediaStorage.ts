@@ -23,7 +23,7 @@ const MAX_LOCAL_MEDIA_FILES = (() => {
 })();
 export const MAX_LOCAL_MEDIA_BYTES = (() => {
   const parsedMb = Number.parseInt(process.env.DASTAAN_MAX_LOCAL_MEDIA_MB || '', 10);
-  const mb = Number.isFinite(parsedMb) && parsedMb >= 20 ? parsedMb : 120;
+  const mb = Number.isFinite(parsedMb) && parsedMb >= 20 ? parsedMb : 40;
   return mb * 1024 * 1024;
 })();
 
@@ -667,7 +667,8 @@ async function optimizeSavedLocalImage(filePath: string, kind: StoredMediaKind):
 
 export async function saveRemoteImageToLocalStorage(
   rawUrl: string | undefined,
-  kind: StoredMediaKind
+  kind: StoredMediaKind,
+  options?: { bypassSoftCap?: boolean }
 ): Promise<string> {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   const trimmed = rawUrl.trim();
@@ -716,9 +717,11 @@ export async function saveRemoteImageToLocalStorage(
 
   const task = (async (): Promise<string> => {
     ensureMediaDir();
-    // Never download additional remote images once local disk cache hits its byte/file cap.
-    // Already-cached files remain intact; new images fall back cleanly to their verified CDN URL.
-    if (getLocalMediaCacheStats().atCap) {
+    // Never download passive remote images once local disk cache hits its byte/file cap.
+    // Manual Owner URL imports get a higher 80 MB ceiling so Owner edits always persist locally.
+    const stats = getLocalMediaCacheStats();
+    const hardOwnerCeiling = Math.max(MAX_LOCAL_MEDIA_BYTES, 80 * 1024 * 1024);
+    if (options?.bypassSoftCap ? stats.bytes >= hardOwnerCeiling : stats.atCap) {
       return effectiveUrl;
     }
     const candidates = getCandidateOriginalImageUrls(effectiveUrl);
@@ -781,6 +784,7 @@ export async function saveRemoteImageToLocalStorage(
         if (buf.length > 180 * 1024 && (ext === 'jpg' || ext === 'jpeg')) {
           await optimizeSavedLocalImage(destPath, kind);
         }
+        invalidateLocalMediaStatsCache();
         try {
           const finalBuf = fs.readFileSync(destPath);
           void uploadMediaFileToR2(filename, finalBuf, detected?.mime || ct || 'image/jpeg');
@@ -806,12 +810,76 @@ export async function saveRemoteImageToLocalStorage(
   }
 }
 
+export async function saveUploadedImageBufferToLocalStorage(
+  buffer: Buffer,
+  kind: Exclude<StoredMediaKind, 'thumbnail'>
+): Promise<{
+  ok: true;
+  url: string;
+  mimeType: string;
+  sizeBytes: number;
+}> {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 128) {
+    throw new Error('Uploaded file is empty or too small to be a valid image.');
+  }
+  if (buffer.length > MAX_IMAGE_BYTES) {
+    throw new Error('Uploaded image exceeds the 8 MB maximum file size limit.');
+  }
+  const detected = detectImageTypeFromBuffer(buffer);
+  if (!detected) {
+    throw new Error('Unsupported or corrupted file. Upload a real JPG, JPEG, PNG, or WebP image.');
+  }
+
+  ensureMediaDir();
+  const hardCeiling = Math.max(MAX_LOCAL_MEDIA_BYTES, 80 * 1024 * 1024);
+  const stats = getLocalMediaCacheStats();
+  if (stats.bytes >= hardCeiling && !process.env.R2_BUCKET_NAME) {
+    throw new Error('Server media storage limit reached. Run Safe Media Cache Cleanup first.');
+  }
+
+  const hash = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 20);
+  const filename = `${kind}_up_${hash}.${detected.ext}`;
+  const destPath = path.resolve(MEDIA_DIR, filename);
+  if (!destPath.startsWith(MEDIA_DIR + path.sep)) {
+    throw new Error('Invalid destination media path.');
+  }
+
+  const tmpPath = path.resolve(MEDIA_DIR, `${filename}.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tmpPath, buffer);
+  fs.renameSync(tmpPath, destPath);
+  if (buffer.length > 180 * 1024 && (detected.ext === 'jpg' || detected.ext === 'jpeg')) {
+    await optimizeSavedLocalImage(destPath, kind);
+  }
+  invalidateLocalMediaStatsCache();
+  const finalBuf = fs.readFileSync(destPath);
+  try {
+    void uploadMediaFileToR2(filename, finalBuf, detected.mime);
+  } catch {
+    // non-fatal R2 background sync
+  }
+  return {
+    ok: true,
+    url: `${LOCAL_MEDIA_URL_PREFIX}${filename}`,
+    mimeType: detected.mime,
+    sizeBytes: finalBuf.length,
+  };
+}
+
 export async function persistContentAssets(
   content: Pick<
     MediaContent,
     'posterUrl' | 'backdropUrl' | 'posterOriginalUrl' | 'backdropOriginalUrl' | 'cast'
   >
 ): Promise<boolean> {
+  // Prevent external CDN images from ballooning the Cloud Run container image past 250 MB.
+  // Only mirror remote URLs when external R2 object storage is configured or explicitly opted in.
+  const shouldMirrorExternal =
+    Boolean(process.env.R2_BUCKET_NAME && process.env.R2_ACCESS_KEY_ID) ||
+    process.env.DASTAAN_MIRROR_LOCAL_MEDIA === 'true';
+  if (!shouldMirrorExternal) {
+    return false;
+  }
+
   let changed = false;
 
   if (content.posterUrl && !isLocalMediaUrl(content.posterUrl)) {

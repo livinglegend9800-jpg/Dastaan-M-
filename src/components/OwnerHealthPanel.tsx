@@ -13,7 +13,19 @@ import {
   Users,
 } from 'lucide-react';
 import { apiFetch, safeParseJson } from '../api';
-import type { MediaContent, SmartCollection, UrlHealthRecord, UrlHealthStatus } from '../types';
+import type {
+  AryDiagnosticsSnapshot,
+  MediaContent,
+  RateLimitDiagnosticsSnapshot,
+  SmartCollection,
+  UrlHealthRecord,
+  UrlHealthStatus,
+} from '../types';
+import { OwnerCastManager } from './OwnerCastManager';
+import { OwnerPosterManager } from './OwnerPosterManager';
+import { OwnerSourceManager } from './OwnerSourceManager';
+import { OwnerStartupDiagnostics } from './OwnerStartupDiagnostics';
+import { Top10SuggestedManager } from './Top10SuggestedManager';
 
 interface UrlHealthPayload {
   totalTrackedUrls: number;
@@ -34,8 +46,24 @@ interface HealthCheckRow {
 interface OwnerHealthPayload {
   generatedAt: string;
   queryTimeMs: number;
+  buildId?: string;
   overallStatus?: CheckStatus;
   checks?: HealthCheckRow[];
+  aryDiagnostics?: AryDiagnosticsSnapshot;
+  rateLimitDiagnostics?: RateLimitDiagnosticsSnapshot;
+  dataIntegrity?: {
+    missingPostersCount: number;
+    castNeedsReviewCount: number;
+    duplicateDramasCount: number;
+    onAirDramasCount: number;
+    scheduledDramasCount: number;
+    excludedIds: string[];
+    ostsByChannel: Record<string, number>;
+    top10Mode: 'auto' | 'manual';
+    top10Count: number;
+    catalogVersion: number;
+    singleModeActive: boolean;
+  };
   contentAnalytics: {
     totalDramas: number;
     totalMovies: number;
@@ -147,6 +175,19 @@ export const OwnerHealthPanel: React.FC<OwnerHealthPanelProps> = ({
   const [newColDesc, setNewColDesc] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [creatingCol, setCreatingCol] = useState(false);
+  const [intelligence, setIntelligence] = useState<{
+    ost?: { totalPublishedTracks: number; duplicateVideoIdGroups: number };
+    releaseYear?: { pre2017PublishedCount: number; minDefaultYear: number };
+    onAir?: { totalOnAir: number; withSchedule: number; withConfirmedPremiereDate: number };
+    cast?: {
+      totalUniqueActors: number;
+      actorsWithPhoto: number;
+      actorsMissingPhoto: number;
+      danishTaimoorHasPhoto: boolean;
+    };
+  } | null>(null);
+  const [loadingIntel, setLoadingIntel] = useState(false);
+  const [recoveringPhotos, setRecoveringPhotos] = useState(false);
 
   const measureBrowserCache = useCallback(async () => {
     try {
@@ -183,6 +224,18 @@ export const OwnerHealthPanel: React.FC<OwnerHealthPanelProps> = ({
         const parsed = await safeParseJson<{ collections?: SmartCollection[] }>(cResp);
         if (parsed.ok && Array.isArray(parsed.data?.collections)) {
           setCollections(parsed.data.collections);
+        }
+      }
+      if (effectiveToken) {
+        setLoadingIntel(true);
+        try {
+          const iResp = await apiFetch('/api/admin/audit/intelligence', { headers });
+          if (iResp.ok) {
+            const parsed = await safeParseJson<typeof intelligence>(iResp);
+            if (parsed.ok && parsed.data) setIntelligence(parsed.data);
+          }
+        } finally {
+          setLoadingIntel(false);
         }
       }
     } finally {
@@ -311,6 +364,41 @@ export const OwnerHealthPanel: React.FC<OwnerHealthPanelProps> = ({
       }
     } finally {
       setVerifyingR2(false);
+    }
+  };
+
+  const handleRecoverActorPhotos = async () => {
+    setRecoveringPhotos(true);
+    setErrorMsg(null);
+    try {
+      const resp = await apiFetch('/api/admin/actors/recover-photos', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(effectiveToken ? { Authorization: `Bearer ${effectiveToken}` } : {}),
+        },
+        body: JSON.stringify({ maxExternalLookups: 80 }),
+      });
+      const parsed = await safeParseJson<{
+        report?: {
+          propagatedEntries: number;
+          externalPhotosFound: number;
+          actorsWithPhotoAfter: number;
+          actorsStillMissing: number;
+        };
+        error?: string;
+      }>(resp);
+      if (resp.ok && parsed.ok && parsed.data?.report) {
+        const r = parsed.data.report;
+        showNotice(
+          `Cast photo audit finished: ${r.externalPhotosFound} verified portrait(s) fetched, ${r.propagatedEntries} credit(s) synced across dramas. ${r.actorsWithPhotoAfter} actors now have photos (${r.actorsStillMissing} still missing).`
+        );
+        await loadAll();
+      } else {
+        setErrorMsg(parsed.data?.error || 'Actor photo recovery failed.');
+      }
+    } finally {
+      setRecoveringPhotos(false);
     }
   };
 
@@ -590,6 +678,93 @@ export const OwnerHealthPanel: React.FC<OwnerHealthPanelProps> = ({
         })()}
       </div>
 
+      {/* Content Intelligence & Cast Photo Recovery */}
+      {intelligence && (
+        <div className="dm-card rounded-2xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display font-bold text-sm text-white">
+                Content Intelligence &amp; Cast Photo Audit
+              </h3>
+              <p className="text-[11px] text-[#8295AD]">
+                Live audit for OST duplicates, 2017+ release policy, On Air schedule sync, and verified actor portraits.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={recoveringPhotos || loadingIntel}
+              onClick={() => void handleRecoverActorPhotos()}
+              className="dm-pill-cta min-h-[32px] px-3.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {recoveringPhotos && <Loader2 className="h-3 w-3 animate-spin" />}
+              <span>{recoveringPhotos ? 'Recovering...' : 'Recover Missing Cast Photos'}</span>
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
+            <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-2.5">
+              <p className="text-[10px] text-[#8295AD]">Cast Photos</p>
+              <p className="text-sm font-display font-bold tabular-nums text-white">
+                {intelligence.cast ? `${intelligence.cast.actorsWithPhoto} / ${intelligence.cast.totalUniqueActors}` : '—'}
+              </p>
+              <p className="text-[10px] text-[#8295AD]">
+                {intelligence.cast?.actorsMissingPhoto ?? 0} missing
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-2.5">
+              <p className="text-[10px] text-[#8295AD]">On Air Coverage</p>
+              <p className="text-sm font-display font-bold tabular-nums text-white">
+                {intelligence.onAir ? `${intelligence.onAir.withSchedule} / ${intelligence.onAir.totalOnAir}` : '—'}
+              </p>
+              <p className="text-[10px] text-[#8295AD]">
+                {intelligence.onAir?.withConfirmedPremiereDate ?? 0} confirmed date(s)
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-2.5">
+              <p className="text-[10px] text-[#8295AD]">OST Duplicate Groups</p>
+              <p className={`text-sm font-display font-bold tabular-nums ${(intelligence.ost?.duplicateVideoIdGroups ?? 0) === 0 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                {intelligence.ost?.duplicateVideoIdGroups ?? 0}
+              </p>
+              <p className="text-[10px] text-[#8295AD]">
+                {intelligence.ost?.totalPublishedTracks ?? 0} published tracks
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/85 border border-white/10 p-2.5">
+              <p className="text-[10px] text-[#8295AD]">Pre-2017 Published</p>
+              <p className={`text-sm font-display font-bold tabular-nums ${(intelligence.releaseYear?.pre2017PublishedCount ?? 0) === 0 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                {intelligence.releaseYear?.pre2017PublishedCount ?? 0}
+              </p>
+              <p className="text-[10px] text-[#8295AD]">
+                Default min year {intelligence.releaseYear?.minDefaultYear ?? 2017}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Private Owner-only Startup & Rate-Limit Diagnostics */}
+      <OwnerStartupDiagnostics effectiveToken={effectiveToken} />
+
+      {/* Centralized Media & Metadata Source Manager + Full Image Audit */}
+      <OwnerSourceManager
+        effectiveToken={effectiveToken}
+        showNotice={showNotice}
+        setErrorMsg={setErrorMsg}
+      />
+
+      {/* 2:3 Drama Poster Standardization Manager */}
+      <OwnerPosterManager
+        effectiveToken={effectiveToken}
+        showNotice={showNotice}
+        setErrorMsg={setErrorMsg}
+      />
+
+      {/* Full Cast & Crew Photo Manager */}
+      <OwnerCastManager
+        effectiveToken={effectiveToken}
+        showNotice={showNotice}
+        setErrorMsg={setErrorMsg}
+      />
+
       {/* URL Health Checker (SSRF-safe, non-destructive — never auto-deletes records) */}
       <div className="dm-card rounded-2xl p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -787,6 +962,329 @@ export const OwnerHealthPanel: React.FC<OwnerHealthPanelProps> = ({
           ))}
         </div>
       </div>
+
+      {/* Top 10 Suggested Dramas Management (Auto vs Manual) */}
+      <Top10SuggestedManager
+        effectiveToken={effectiveToken}
+        showNotice={showNotice}
+        setErrorMsg={setErrorMsg}
+      />
+
+      {/* Expanded P15 Data Integrity & Single-Mode Diagnostics */}
+      {data?.dataIntegrity && (
+        <div className="dm-card rounded-2xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-display font-bold text-sm text-white flex items-center gap-2">
+              <Database className="h-4 w-4 text-[#19BDF2]" />
+              <span>Data Integrity &amp; Single-Mode Audit</span>
+            </h3>
+            <span className="text-[10px] font-mono text-[#19BDF2] bg-[#19BDF2]/10 border border-[#19BDF2]/35 rounded-full px-2.5 py-0.5">
+              Single Mode · v{data.dataIntegrity.catalogVersion}
+              {data.buildId ? ` · ${data.buildId}` : ''}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Missing Posters</p>
+              <p className="text-base font-bold text-white tabular-nums">{data.dataIntegrity.missingPostersCount}</p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Cast Needs Review</p>
+              <p className="text-base font-bold text-amber-300 tabular-nums">{data.dataIntegrity.castNeedsReviewCount}</p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Duplicate Dramas</p>
+              <p className="text-base font-bold text-white tabular-nums">{data.dataIntegrity.duplicateDramasCount}</p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">On Air Dramas</p>
+              <p className="text-base font-bold text-[#19BDF2] tabular-nums">{data.dataIntegrity.onAirDramasCount}</p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Weekly Scheduled</p>
+              <p className="text-base font-bold text-emerald-300 tabular-nums">{data.dataIntegrity.scheduledDramasCount}</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#8295AD]">
+            <span className="text-white/80 font-semibold">OSTs by Channel:</span>
+            {Object.entries(data.dataIntegrity.ostsByChannel).map(([ch, count]) => (
+              <span
+                key={ch}
+                className="px-2.5 py-0.5 rounded-full bg-[#071426] border border-white/10 text-[#DCEBFA]"
+              >
+                {ch}: {count}
+              </span>
+            ))}
+          </div>
+          <div className="text-[10px] text-[#8295AD]">
+            Excluded IDs active: <span className="font-mono text-[#DCEBFA]">{data.dataIntegrity.excludedIds.join(', ') || 'None'}</span>
+            {' · '}Top 10 mode: <span className="uppercase text-[#19BDF2] font-semibold">{data.dataIntegrity.top10Mode}</span> ({data.dataIntegrity.top10Count})
+          </div>
+        </div>
+      )}
+
+      {/* ARY Playback Diagnostics & Live Reachability Probe */}
+      {data?.aryDiagnostics && (
+        <div className="rounded-3xl bg-[#0A1930]/80 border border-[#19BDF2]/30 p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display font-bold text-base text-white flex items-center gap-2">
+                <Activity className="h-4 w-4 text-[#19BDF2]" />
+                <span>ARY Playback Diagnostics</span>
+              </h3>
+              <p className="text-[11px] text-[#8295AD] mt-0.5">
+                Tracks real playback requests, failures, interruptions, expired URLs, response times, and authorized YouTube oEmbed checks.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await apiFetch('/api/admin/ary-diagnostics/probe', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      ...(effectiveToken ? { Authorization: `Bearer ${effectiveToken}` } : {}),
+                    },
+                    body: JSON.stringify({ maxPerDrama: 2 }),
+                  });
+                  const parsed = await safeParseJson<{
+                    ok?: boolean;
+                    results?: { available: boolean }[];
+                    diagnostics?: AryDiagnosticsSnapshot;
+                    error?: string;
+                  }>(res);
+                  const json = parsed.data;
+                  if (!res.ok || !json?.ok) {
+                    setErrorMsg(json?.error || parsed.error || 'ARY playback probe failed.');
+                    return;
+                  }
+                  const okCount = (json.results || []).filter((r) => r.available).length;
+                  showNotice(`ARY probe complete: ${okCount}/${(json.results || []).length} sample episodes oEmbed-available.`);
+                  void loadAll();
+                } catch {
+                  setErrorMsg('Failed to run ARY playback probe.');
+                }
+              }}
+              className="min-h-[36px] px-4 rounded-full dm-pill-cta text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Run Live ARY Probe
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Successful</p>
+              <p className="text-base font-bold text-emerald-300 tabular-nums">{data.aryDiagnostics.successCount}</p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Errors</p>
+              <p className="text-base font-bold text-rose-300 tabular-nums">{data.aryDiagnostics.errorCount}</p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Interruptions</p>
+              <p className="text-base font-bold text-amber-300 tabular-nums">{data.aryDiagnostics.interruptionCount}</p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Expired / Invalid</p>
+              <p className="text-base font-bold text-rose-400 tabular-nums">{data.aryDiagnostics.expiredUrlCount}</p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Avg Load (ms)</p>
+              <p className="text-base font-bold text-[#19BDF2] tabular-nums">{data.aryDiagnostics.avgLatencyMs}</p>
+            </div>
+          </div>
+
+          {data.aryDiagnostics.duplicateEpisodeWarnings.length > 0 && (
+            <div className="rounded-2xl bg-amber-500/10 border border-amber-400/35 p-3 text-[11px] text-amber-200 space-y-1">
+              <p className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5" /> Duplicate Episode Numbering Detected (Preserved Safely)
+              </p>
+              <ul className="space-y-0.5 ps-5 list-disc">
+                {data.aryDiagnostics.duplicateEpisodeWarnings.map((w) => (
+                  <li key={w.contentId}>
+                    {w.dramaTitle}: duplicate ep #{w.duplicateEpisodeNumbers.join(', #')}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {data.aryDiagnostics.lastProbeResults.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold text-[#DCEBFA]">
+                Latest Probe ({data.aryDiagnostics.lastProbedAt ? new Date(data.aryDiagnostics.lastProbedAt).toLocaleString() : '—'})
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
+                {data.aryDiagnostics.lastProbeResults.map((p) => (
+                  <div
+                    key={p.episodeId}
+                    className="rounded-xl bg-[#071426]/80 border border-white/10 px-3 py-2 text-[11px] flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-white truncate">
+                        {p.dramaTitle} · Ep {p.episodeNumber}
+                      </p>
+                      <p className="text-[10px] text-[#8295AD] truncate">
+                        HTTP {p.oembedStatus || 'ERR'} · {p.latencyMs}ms · {p.author || p.reason}
+                      </p>
+                    </div>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                      p.available ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+                    }`}>
+                      {p.available ? 'OK' : 'Fail'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Permanent Rate Limit & API Protection Diagnostics */}
+      {data?.rateLimitDiagnostics && (
+        <div className="rounded-3xl bg-[#0A1930]/80 border border-[#19BDF2]/30 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display font-bold text-base text-white flex items-center gap-2">
+                <Database className="h-4 w-4 text-[#19BDF2]" />
+                <span>Rate Limit &amp; API Protection Diagnostics</span>
+              </h3>
+              <p className="text-[11px] text-[#8295AD] mt-0.5">
+                {data.rateLimitDiagnostics.alertMessage}
+              </p>
+            </div>
+            <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+              data.rateLimitDiagnostics.alertLevel === 'critical'
+                ? 'bg-rose-500/20 border border-rose-500/50 text-rose-300'
+                : data.rateLimitDiagnostics.alertLevel === 'warning'
+                ? 'bg-amber-500/20 border border-amber-400/50 text-amber-200'
+                : 'bg-emerald-500/20 border border-emerald-400/50 text-emerald-300'
+            }`}>
+              {data.rateLimitDiagnostics.alertLevel}
+            </span>
+          </div>
+
+          <div className="rounded-xl bg-[#071426]/85 border border-white/10 px-3.5 py-2.5 text-[11px] text-[#DCEBFA]">
+            <span className="font-semibold text-[#19BDF2]">Root Cause Analysis: </span>
+            {data.rateLimitDiagnostics.rootCauseSummary}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Total API Requests</p>
+              <p className="text-base font-bold text-white tabular-nums">{data.rateLimitDiagnostics.totalRequests}</p>
+              <p className="text-[10px] text-emerald-300/90 mt-0.5 tabular-nums">
+                {data.rateLimitDiagnostics.cachedHits} cache hits
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Request Frequency</p>
+              <p className="text-base font-bold text-[#19BDF2] tabular-nums">
+                {data.rateLimitDiagnostics.requestsLastMinute}/min
+              </p>
+              <p className="text-[10px] text-amber-300/90 mt-0.5 tabular-nums">
+                Peak {data.rateLimitDiagnostics.peakRequestsPerMinute}/min
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Error &amp; 429 Frequency</p>
+              <p className="text-base font-bold text-rose-300 tabular-nums">
+                {data.rateLimitDiagnostics.rateLimited429Count} × 429
+              </p>
+              <p className="text-[10px] text-[#8295AD] mt-0.5 tabular-nums">
+                {data.rateLimitDiagnostics.error5xxCount} × 5xx ({data.rateLimitDiagnostics.errorRatePercent}%)
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3">
+              <p className="text-[10px] text-[#8295AD]">Duplicate / Retry Activity</p>
+              <p className="text-base font-bold text-amber-200 tabular-nums">
+                {data.rateLimitDiagnostics.duplicateRequestCount} dups
+              </p>
+              <p className="text-[10px] text-[#8295AD] mt-0.5 tabular-nums">
+                {data.rateLimitDiagnostics.retryCount} retries
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3 space-y-1">
+              <p className="text-[10px] font-semibold uppercase tracking-wide text-[#8295AD]">Sync Status</p>
+              <p className="text-[#DCEBFA]">
+                Auto-Sync: {data.rateLimitDiagnostics.syncStatus.activeAutoSyncJobs} running ·{' '}
+                {data.rateLimitDiagnostics.syncStatus.pausedAutoSyncJobs} paused ·{' '}
+                Uploads: {data.rateLimitDiagnostics.syncStatus.activeUploadJobs} active
+              </p>
+              {data.rateLimitDiagnostics.syncStatus.lastSyncAt && (
+                <p className="text-[10px] text-[#8295AD]">
+                  Last sync activity: {new Date(data.rateLimitDiagnostics.syncStatus.lastSyncAt).toLocaleString()}
+                </p>
+              )}
+            </div>
+            <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-3 space-y-1">
+              <p className="text-[10px] font-semibold uppercase tracking-wide text-[#8295AD]">Last Successful Request</p>
+              <p className="text-[#DCEBFA] font-mono truncate">
+                {data.rateLimitDiagnostics.lastSuccessfulEndpoint || 'Awaiting request'}
+              </p>
+              <p className="text-[10px] text-[#8295AD]">
+                {data.rateLimitDiagnostics.lastSuccessfulRequestAt
+                  ? new Date(data.rateLimitDiagnostics.lastSuccessfulRequestAt).toLocaleString()
+                  : 'No completed requests yet'}
+              </p>
+            </div>
+          </div>
+
+          {data.rateLimitDiagnostics.topEndpoints.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold text-[#DCEBFA]">Affected Endpoints</p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-48 overflow-y-auto pr-1">
+                {data.rateLimitDiagnostics.topEndpoints.map((ep) => (
+                  <div
+                    key={ep.path}
+                    className="rounded-xl bg-[#071426]/75 border border-white/10 px-3 py-1.5 text-[11px] flex items-center justify-between gap-2"
+                  >
+                    <span className="font-mono text-[#DCEBFA] truncate">{ep.path}</span>
+                    <span className="text-[10px] text-[#8295AD] shrink-0 tabular-nums">
+                      {ep.count} req · {ep.avgMs}ms
+                      {ep.errors > 0 ? ` · ${ep.errors}x err` : ''}
+                      {ep.rateLimited > 0 ? ` · ${ep.rateLimited}x429` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(data.rateLimitDiagnostics.recentDuplicates.length > 0 ||
+            data.rateLimitDiagnostics.recentErrors.length > 0) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px]">
+              {data.rateLimitDiagnostics.recentDuplicates.length > 0 && (
+                <div className="rounded-xl bg-[#071426]/75 border border-amber-400/20 p-3 space-y-1 max-h-36 overflow-y-auto">
+                  <p className="text-[10px] font-semibold text-amber-300">Recent Duplicate Bursts</p>
+                  {data.rateLimitDiagnostics.recentDuplicates.slice(0, 6).map((d, idx) => (
+                    <div key={`${d.path}-${idx}`} className="flex justify-between gap-2 text-[10px] text-[#DCEBFA]">
+                      <span className="font-mono truncate">{d.method} {d.path}</span>
+                      <span className="shrink-0 text-amber-300">{d.countInWindow}x</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {data.rateLimitDiagnostics.recentErrors.length > 0 && (
+                <div className="rounded-xl bg-[#071426]/75 border border-rose-400/20 p-3 space-y-1 max-h-36 overflow-y-auto">
+                  <p className="text-[10px] font-semibold text-rose-300">Recent Rate-Limit / Server Errors</p>
+                  {data.rateLimitDiagnostics.recentErrors.slice(0, 6).map((err, idx) => (
+                    <div key={`${err.path}-${idx}`} className="flex justify-between gap-2 text-[10px] text-[#DCEBFA]">
+                      <span className="font-mono truncate">{err.method} {err.path}</span>
+                      <span className="shrink-0 text-rose-300">HTTP {err.status}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 };

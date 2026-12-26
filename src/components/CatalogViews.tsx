@@ -22,7 +22,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, safeParseJson } from '../api';
 import type { Translations } from '../i18n';
 import { buildResponsiveMediaUrl } from '../utils/mediaUrl';
@@ -38,6 +38,8 @@ import type {
 } from '../types';
 import { getCastImageSrc, getNextImageLoadStage, type ImageLoadStage } from '../utils/imageFallback';
 import { ContentCard } from './ContentCard';
+import { StandardPoster } from './StandardPoster';
+import { ActorProfileModal, type ProfilePerson } from './ActorProfileModal';
 
 function getCountdownText(dateStr: string): string | null {
   const target = Date.parse(`${dateStr}T00:00:00Z`);
@@ -90,7 +92,9 @@ interface HomeScreenProps {
   content: MediaContent[];
   bannerDramaIds?: string[];
   episodes: Episode[];
-  promos: UpcomingPromo[];
+  latestOnAirEpisodes?: Array<Episode & { dramaTitle?: string; dramaPosterUrl?: string; channelOrStudio?: string }>;
+  top10Suggested?: MediaContent[];
+  promos?: UpcomingPromo[];
   channels: LiveChannel[];
   watchlist: WatchlistItem[];
   history: WatchHistoryItem[];
@@ -103,7 +107,7 @@ interface HomeScreenProps {
   onPlayContent: (item: MediaContent) => void;
   onPlayEpisode: (ep: Episode, parent?: MediaContent) => void;
   onPlayChannel: (ch: LiveChannel) => void;
-  onPlayPromo: (promo: UpcomingPromo) => void;
+  onPlayPromo?: (promo: UpcomingPromo) => void;
   onDetails: (item: MediaContent) => void;
   onToggleSave: (item: MediaContent) => void;
 }
@@ -113,7 +117,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   content,
   bannerDramaIds,
   episodes,
-  promos,
+  latestOnAirEpisodes = [],
+  top10Suggested = [],
+  promos = [],
   channels,
   watchlist,
   history,
@@ -124,8 +130,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onRefreshCatalog,
   onNavigate,
   onPlayContent,
+  onPlayEpisode,
   onPlayChannel,
-  onPlayPromo,
   onDetails,
   onToggleSave,
 }) => {
@@ -135,6 +141,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [selectedOstChannel, setSelectedOstChannel] = useState<string>('all');
   const [heroPosterAspectMap, setHeroPosterAspectMap] = useState<Record<string, 'landscape' | 'portrait'>>({});
   const [personalRecs, setPersonalRecs] = useState<MediaContent[]>([]);
+  const touchStartXRef = useRef<number | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+  const preloadedBannerUrlsRef = useRef<Set<string>>(new Set());
 
   const NON_DRAMA_BANNER_RE =
     /\b(?:recaps?|redcap|flashbacks?|highlights?|promos?|promotions?|teasers?|trailers?|best\s+moments?|short\s+clips?|coming\s+soon)\b/i;
@@ -159,20 +168,76 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     return content
       .filter(isEligibleHero)
       .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
-      .slice(0, 5);
+      .slice(0, 6);
   }, [content, bannerDramaIds]);
 
   useEffect(() => {
     if (featuredIdx >= featuredList.length) setFeaturedIdx(0);
   }, [featuredList.length, featuredIdx]);
 
+  // Automatic 6-second slideshow; resets cleanly after manual swipe or button change and resumes automatically
   useEffect(() => {
     if (featuredList.length <= 1 || heroPaused) return;
-    const timer = setInterval(() => {
+    const timer = setTimeout(() => {
       setFeaturedIdx((prev) => (prev + 1) % featuredList.length);
-    }, 6500);
-    return () => clearInterval(timer);
-  }, [featuredList.length, heroPaused]);
+    }, 6000);
+    return () => clearTimeout(timer);
+  }, [featuredList.length, heroPaused, featuredIdx]);
+
+  // Controlled prev/next image preloading with deduplication cache (never leaks memory across large banner sets)
+  useEffect(() => {
+    if (featuredList.length <= 1) return;
+    const indices = [
+      (featuredIdx + 1) % featuredList.length,
+      (featuredIdx - 1 + featuredList.length) % featuredList.length,
+    ];
+    for (const idx of indices) {
+      const item = featuredList[idx];
+      if (!item) continue;
+      const bgUrl = buildResponsiveMediaUrl(item.backdropUrl || item.posterUrl, 1280);
+      const posterUrl = buildResponsiveMediaUrl(item.posterUrl || item.backdropUrl, 720);
+      for (const url of [bgUrl, posterUrl]) {
+        if (!url || preloadedBannerUrlsRef.current.has(url)) continue;
+        // Cap preloaded URL registry so huge banner collections never grow unbounded
+        if (preloadedBannerUrlsRef.current.size > 24) {
+          preloadedBannerUrlsRef.current.clear();
+        }
+        preloadedBannerUrlsRef.current.add(url);
+        const pre = new Image();
+        pre.decoding = 'async';
+        pre.referrerPolicy = 'no-referrer';
+        pre.src = url;
+      }
+    }
+  }, [featuredList, featuredIdx]);
+
+  const handleBannerTouchStart = (e: React.TouchEvent) => {
+    const t0 = e.touches[0];
+    if (!t0) return;
+    setHeroPaused(true);
+    touchStartXRef.current = t0.clientX;
+    touchStartYRef.current = t0.clientY;
+  };
+
+  const handleBannerTouchEnd = (e: React.TouchEvent) => {
+    setHeroPaused(false);
+    if (featuredList.length <= 1 || touchStartXRef.current === null || touchStartYRef.current === null) {
+      return;
+    }
+    const tEnd = e.changedTouches[0];
+    if (!tEnd) return;
+    const dx = tEnd.clientX - touchStartXRef.current;
+    const dy = tEnd.clientY - touchStartYRef.current;
+    touchStartXRef.current = null;
+    touchStartYRef.current = null;
+    // Ignore vertical scrolls; trigger swipe on intentional horizontal drag >= 40px
+    if (Math.abs(dx) < 40 || Math.abs(dx) <= Math.abs(dy)) return;
+    if (dx < 0) {
+      setFeaturedIdx((prev) => (prev + 1) % featuredList.length);
+    } else {
+      setFeaturedIdx((prev) => (prev - 1 + featuredList.length) % featuredList.length);
+    }
+  };
 
   const activeHero = featuredList[featuredIdx];
 
@@ -215,49 +280,118 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     };
   }, [isSignedIn, authToken]);
 
-  // 2. Continue Watching (user's own unfinished content only, strictly isolated)
-  const continueItems = useMemo(
-    () =>
-      [...history]
-        .filter((h) => !h.completed && h.progressSeconds > 0)
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-        .slice(0, 15),
-    [history]
-  );
+  // 2. Continue Watching (private per user, deduplicated strictly by episodeId/contentId, max 5 items)
+  const continueItems = useMemo(() => {
+    const seen = new Set<string>();
+    const out: WatchHistoryItem[] = [];
+    const sorted = [...history]
+      .filter((h) => !h.completed && h.progressSeconds > 0)
+      .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    for (const h of sorted) {
+      const key = h.episodeId || h.contentId;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(h);
+      if (out.length >= 5) break;
+    }
+    return out;
+  }, [history]);
 
-  // 3. Trending Now (ONLY genuine recent viewing activity — NEVER fabricated or arbitrary!)
+  // Latest Episodes strictly belonging to On Air / Releasing Today dramas (excluding OST/promo/trailer/recap/highlight/short)
+  const homeLatestOnAirEpisodes = useMemo(() => {
+    const NOISE_RE = /\b(?:ost|soundtrack|promo|teaser|trailer|highlight|recap|redcap|short|#short|flashback|interview|bts)\b/i;
+    const source = latestOnAirEpisodes.length > 0 ? latestOnAirEpisodes : episodes;
+    const seen = new Set<string>();
+    const out: Array<Episode & { dramaTitle?: string; dramaPosterUrl?: string; channelOrStudio?: string }> = [];
+    for (const ep of source) {
+      if (seen.has(ep.id)) continue;
+      const parent = contentById.get(ep.contentId);
+      if (!parent || parent.type !== 'drama') continue;
+      if (parent.releaseStatus !== 'on_air' && parent.releaseStatus !== 'releasing_today') continue;
+      if (NOISE_RE.test(ep.title || '')) continue;
+      seen.add(ep.id);
+      out.push({
+        ...ep,
+        dramaTitle: (ep as { dramaTitle?: string }).dramaTitle || parent.title,
+        dramaPosterUrl: (ep as { dramaPosterUrl?: string }).dramaPosterUrl || parent.posterUrl,
+        channelOrStudio: (ep as { channelOrStudio?: string }).channelOrStudio || parent.channelOrStudio,
+      });
+      if (out.length >= 15) break;
+    }
+    return out;
+  }, [latestOnAirEpisodes, episodes, contentById]);
+
+  // Deterministic hourly rotation seed consistent across all users (never uncontrolled Math.random())
+  const rotationSeed = useMemo(() => {
+    const hourBucket = Math.floor(Date.now() / (60 * 60 * 1000));
+    return `dastaan_home_v1:${hourBucket}`;
+  }, []);
+
+  const hashWithSeed = (id: string, seed: string): number => {
+    const str = `${seed}|${id}`;
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  };
+
+  // Priority tier helper: 3B+ -> 2B+ -> 1B+ -> 800M+ -> 500M+/popular -> standard (zero fake views)
+  const getPopularityTier = (item: MediaContent): number => {
+    const ext = Number(item.externalVerifiedViews || 0);
+    if (ext >= 3_000_000_000) return 5;
+    if (ext >= 2_000_000_000) return 4;
+    if (ext >= 1_000_000_000) return 3;
+    if (ext >= 800_000_000) return 2;
+    if (ext >= 500_000_000 || (item.viewCount || 0) > 0 || (item.recentViews7d || 0) > 0 || item.isFeatured || item.isTrending) {
+      return 1;
+    }
+    return 0;
+  };
+
+  // 3. Trending Now (All channels, internal 1B+ -> 800M+ -> popular eligible tiers + stable smart rotation, min 10 target)
   const trendingNow = useMemo(() => {
     const rankScore = new Map([
       ...(rankings?.trendingDramas || []).map((r) => [r.id, r.score] as const),
       ...(rankings?.trendingMovies || []).map((r) => [r.id, r.score] as const),
     ]);
-    return moviesAndDramas
-      .filter((c) => {
-        const score = rankScore.get(c.id) ?? c.trendingScore ?? 0;
-        const recent = c.recentViews7d || 0;
-        return score > 0 || recent > 0;
+    const pool = dramas.filter(
+      (d) =>
+        !NON_DRAMA_BANNER_RE.test(d.title || '') &&
+        Boolean(d.posterUrl || d.backdropUrl) &&
+        (d.cast?.length || 0) >= 0
+    );
+    const rankedPool = pool
+      .map((item) => {
+        const tier = getPopularityTier(item);
+        const liveScore = rankScore.get(item.id) ?? item.trendingScore ?? 0;
+        const extViews = Number(item.externalVerifiedViews || 0);
+        const inAppViews = Number(item.viewCount || 0);
+        const hasPortraitPoster = /tvmaze|imdb|media-amazon|tmdb/i.test(item.posterUrl || '') ? 1 : 0;
+        const recentYear = Number(item.releaseYear || 0) >= 2020 ? 1 : 0;
+        const hasCast = (item.cast?.length || 0) > 0 ? 1 : 0;
+        const compositeQuality = hasPortraitPoster * 2 + recentYear * 2 + hasCast;
+        return { item, tier, liveScore, extViews, inAppViews, compositeQuality };
       })
       .sort((a, b) => {
-        const sA = rankScore.get(a.id) ?? a.trendingScore ?? 0;
-        const sB = rankScore.get(b.id) ?? b.trendingScore ?? 0;
-        if (sB !== sA) return sB - sA;
-        if ((b.recentViews7d || 0) !== (a.recentViews7d || 0)) {
-          return (b.recentViews7d || 0) - (a.recentViews7d || 0);
-        }
-        return (b.viewCount || 0) - (a.viewCount || 0);
-      })
-      .slice(0, 15);
-  }, [moviesAndDramas, rankings]);
+        if (b.tier !== a.tier) return b.tier - a.tier;
+        if (b.extViews !== a.extViews) return b.extViews - a.extViews;
+        if (b.liveScore !== a.liveScore) return b.liveScore - a.liveScore;
+        if (b.inAppViews !== a.inAppViews) return b.inAppViews - a.inAppViews;
+        if (b.compositeQuality !== a.compositeQuality) return b.compositeQuality - a.compositeQuality;
+        return hashWithSeed(a.item.id, rotationSeed) - hashWithSeed(b.item.id, rotationSeed);
+      });
 
-  // 4. Most Viewed (ONLY genuine actual viewCount > 0 — dramas & movies only)
-  const mostViewed = useMemo(() => {
-    return moviesAndDramas
-      .filter((c) => (c.viewCount || 0) > 0)
-      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0))
-      .slice(0, 15);
-  }, [moviesAndDramas]);
+    // Build a broader top eligible pool (up to 40) and shuffle independently inside each priority tier
+    const topPool = rankedPool.slice(0, 40);
+    const rotate = <T extends { item: MediaContent }>(arr: T[]): T[] =>
+      [...arr].sort((a, b) => hashWithSeed(a.item.id, `${rotationSeed}:trending`) - hashWithSeed(b.item.id, `${rotationSeed}:trending`));
+    const combined = [5, 4, 3, 2, 1, 0].flatMap((tLevel) => rotate(topPool.filter((x) => x.tier === tLevel)));
+    return combined.slice(0, 15).map((x) => x.item);
+  }, [dramas, rankings, rotationSeed]);
 
-  // 3. On Air (currently airing/ongoing genuine dramas only)
+  // 3. On Air (currently airing/ongoing genuine dramas only, shuffled per user on refresh)
   const onAirDramas = useMemo(() => {
     return dramas
       .filter(
@@ -265,54 +399,80 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           (d.releaseStatus === 'on_air' || d.releaseStatus === 'releasing_today') &&
           !NON_DRAMA_BANNER_RE.test(d.title || '')
       )
-      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .sort((a, b) => hashWithSeed(a.id, `${rotationSeed}:onair`) - hashWithSeed(b.id, `${rotationSeed}:onair`))
       .slice(0, 15);
-  }, [dramas]);
+  }, [dramas, rotationSeed]);
 
-  // 4–7. Channel Classic Rows (10–15 genuine dramas per channel; Hum/ARY auto-hide when 0 in DB)
-  const geoClassic = useMemo(() => {
-    return dramas
-      .filter(
-        (d) =>
-          /\bgeo\b|harpal\s*geo/i.test(d.channelOrStudio || '') &&
-          !NON_DRAMA_BANNER_RE.test(d.title || '')
-      )
-      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.releaseYear || 0) - (a.releaseYear || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+  const sortChannelClassic = (items: MediaContent[], rowKey: string) =>
+    [...items]
+      .sort((a, b) => {
+        const tDiff = getPopularityTier(b) - getPopularityTier(a);
+        if (tDiff !== 0) return tDiff;
+        return hashWithSeed(a.id, `${rotationSeed}:${rowKey}`) - hashWithSeed(b.id, `${rotationSeed}:${rowKey}`);
+      })
       .slice(0, 15);
-  }, [dramas]);
 
-  const greenClassic = useMemo(() => {
-    return dramas
-      .filter(
-        (d) =>
-          /\bgreen\b/i.test(d.channelOrStudio || '') &&
-          !NON_DRAMA_BANNER_RE.test(d.title || '')
-      )
-      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
-      .slice(0, 15);
-  }, [dramas]);
+  // 4–7. Channel Classic Rows (strictly channel-isolated; priority tiers preserved & shuffled per user on refresh)
+  const geoClassic = useMemo(
+    () =>
+      sortChannelClassic(
+        dramas.filter(
+          (d) =>
+            /\bgeo\b|harpal\s*geo/i.test(d.channelOrStudio || '') &&
+            !NON_DRAMA_BANNER_RE.test(d.title || '')
+        ),
+        'geo'
+      ),
+    [dramas, rotationSeed]
+  );
 
-  const humClassic = useMemo(() => {
-    return dramas
-      .filter(
-        (d) =>
-          /\bhum\s*tv\b|\bhum\b/i.test(d.channelOrStudio || '') &&
-          !NON_DRAMA_BANNER_RE.test(d.title || '')
-      )
-      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
-      .slice(0, 15);
-  }, [dramas]);
+  const greenClassic = useMemo(
+    () =>
+      sortChannelClassic(
+        dramas.filter(
+          (d) =>
+            /\bgreen\b/i.test(d.channelOrStudio || '') &&
+            !NON_DRAMA_BANNER_RE.test(d.title || '')
+        ),
+        'green'
+      ),
+    [dramas, rotationSeed]
+  );
 
-  const aryClassic = useMemo(() => {
-    return dramas
-      .filter(
-        (d) =>
-          /\bary\b/i.test(d.channelOrStudio || '') &&
-          !NON_DRAMA_BANNER_RE.test(d.title || '')
-      )
-      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
-      .slice(0, 15);
-  }, [dramas]);
+  const humClassic = useMemo(
+    () =>
+      sortChannelClassic(
+        dramas.filter(
+          (d) =>
+            /\bhum\s*tv\b|\bhum\b/i.test(d.channelOrStudio || '') &&
+            !NON_DRAMA_BANNER_RE.test(d.title || '')
+        ),
+        'hum'
+      ),
+    [dramas, rotationSeed]
+  );
+
+  const aryClassic = useMemo(
+    () =>
+      sortChannelClassic(
+        dramas.filter(
+          (d) =>
+            /\bary\b/i.test(d.channelOrStudio || '') &&
+            !NON_DRAMA_BANNER_RE.test(d.title || '')
+        ),
+        'ary'
+      ),
+    [dramas, rotationSeed]
+  );
+
+  // Shuffled personalized recommendations (preserves user-isolated relevance & pool)
+  const shuffledPersonalRecs = useMemo(
+    () =>
+      [...personalRecs].sort(
+        (a, b) => hashWithSeed(a.id, `${rotationSeed}:rec`) - hashWithSeed(b.id, `${rotationSeed}:rec`)
+      ),
+    [personalRecs, rotationSeed]
+  );
 
   // 8. Movies ONLY (exclude any movie promos, telefilm broadcast announcements, scene clips, trailers, teasers, or shorts)
   const MOVIE_PROMO_EXCLUDE_RE =
@@ -417,19 +577,25 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   return (
     <div className="space-y-9 sm:space-y-12 animate-dm-fade-up">
-      {/* 1. VIP Main Home Banner Carousel (Atmospheric Liquid Blue Backdrop + Large Uncropped Poster) */}
+      {/* 1. Full-Width Cinematic Banner Carousel (GPU-smooth swipe + 6s autoplay + controlled preload) */}
       {activeHero ? (
         <section
           onMouseEnter={() => setHeroPaused(true)}
           onMouseLeave={() => setHeroPaused(false)}
-          className="relative rounded-3xl overflow-hidden bg-[radial-gradient(ellipse_at_top_right,#173161_0%,#0A1930_55%,#071426_100%)] border border-[#19BDF2]/30 shadow-[0_20px_60px_rgba(3,10,24,0.65),0_0_40px_rgba(25,189,242,0.12)] min-h-[430px] sm:min-h-[490px] lg:min-h-[540px] flex items-center"
+          onTouchStart={handleBannerTouchStart}
+          onTouchEnd={handleBannerTouchEnd}
+          onTouchCancel={() => setHeroPaused(false)}
+          aria-label="Featured banner"
+          className="relative -mx-3 sm:-mx-6 lg:-mx-8 overflow-hidden bg-[#050E1C] border-y border-[#19BDF2]/15 shadow-[0_18px_48px_rgba(2,8,20,0.72)] h-[524px] sm:h-[540px] md:h-[420px] lg:h-[468px] xl:h-[500px] select-none touch-pan-y"
         >
+          {/* Independent Cinematic Background Layer (subtle blurred cover glow — never competes with foreground artwork) */}
           {(() => {
             const rawHeroBg = activeHero.backdropUrl || activeHero.posterUrl;
             const heroBgSrc = buildResponsiveMediaUrl(rawHeroBg, 1280);
             if (!heroBgSrc) return null;
             return (
               <img
+                key={`bg_${activeHero.id}`}
                 src={heroBgSrc}
                 alt=""
                 aria-hidden="true"
@@ -437,15 +603,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 decoding="async"
                 fetchPriority="high"
                 referrerPolicy="no-referrer"
-                className="absolute inset-0 h-full w-full object-cover object-center scale-105 blur-lg opacity-45 pointer-events-none"
+                className="absolute inset-0 h-full w-full object-cover object-center scale-110 blur-2xl opacity-35 will-change-transform pointer-events-none transition-opacity duration-500"
               />
             );
           })()}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#071426] via-[#071426]/65 to-[#071426]/30 pointer-events-none" />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#071426]/95 via-[#071426]/72 to-[#0A1930]/35 pointer-events-none" />
-          <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(25,189,242,0.18),transparent_58%)] pointer-events-none" />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#071426]/60 via-[#050E1C]/65 to-[#050E1C] pointer-events-none" />
+          <div className="absolute inset-0 md:bg-gradient-to-r from-[#050E1C]/95 via-[#071426]/70 to-[#071426]/25 pointer-events-none" />
 
-          <div className="absolute top-3.5 right-3.5 sm:top-4 sm:right-4 z-20 flex items-center gap-1.5 sm:gap-2">
+          {/* Subtle Top-Right Controls (compact, never covering main artwork) */}
+          <div className="absolute top-2.5 right-3 sm:top-3.5 sm:right-5 z-20 flex items-center gap-1.5">
             {onRefreshCatalog && (
               <button
                 type="button"
@@ -453,151 +619,47 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 disabled={refreshingCatalog}
                 aria-label="Refresh latest catalog"
                 title="Refresh latest dramas, movies & episodes"
-                className="min-h-[36px] sm:min-h-[38px] px-3 rounded-full dm-glass-dock text-xs font-semibold text-[#DCEBFA] hover:border-[#19BDF2] inline-flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+                className="h-8 px-2.5 rounded-full bg-[#071426]/60 hover:bg-[#0D2140]/85 border border-[#DCEBFA]/15 hover:border-[#19BDF2]/50 text-[11px] font-medium text-[#DCEBFA] inline-flex items-center gap-1.5 backdrop-blur-md transition-colors cursor-pointer disabled:opacity-60"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 text-[#19BDF2] ${refreshingCatalog ? 'animate-spin' : ''}`}
                 />
                 <span className="hidden sm:inline">
-                  {refreshingCatalog ? 'Syncing...' : 'Refresh'}
+                  {refreshingCatalog ? 'Syncing' : 'Refresh'}
                 </span>
               </button>
             )}
             {featuredList.length > 1 && (
-              <>
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() =>
                     setFeaturedIdx((prev) => (prev - 1 + featuredList.length) % featuredList.length)
                   }
                   aria-label="Previous featured banner"
-                  className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-full dm-glass-dock hover:border-[#19BDF2] text-[#DCEBFA] inline-flex items-center justify-center transition-colors cursor-pointer"
+                  className="h-8 w-8 rounded-full bg-[#071426]/60 hover:bg-[#0D2140]/85 border border-[#DCEBFA]/15 hover:border-[#19BDF2]/50 text-[#DCEBFA] inline-flex items-center justify-center backdrop-blur-md transition-colors cursor-pointer"
                 >
-                  <ChevronLeft className="h-4 w-4" />
+                  <ChevronLeft className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   onClick={() => setFeaturedIdx((prev) => (prev + 1) % featuredList.length)}
                   aria-label="Next featured banner"
-                  className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-full dm-glass-dock hover:border-[#19BDF2] text-[#DCEBFA] inline-flex items-center justify-center transition-colors cursor-pointer"
+                  className="h-8 w-8 rounded-full bg-[#071426]/60 hover:bg-[#0D2140]/85 border border-[#DCEBFA]/15 hover:border-[#19BDF2]/50 text-[#DCEBFA] inline-flex items-center justify-center backdrop-blur-md transition-colors cursor-pointer"
                 >
-                  <ChevronRight className="h-4 w-4" />
+                  <ChevronRight className="h-3.5 w-3.5" />
                 </button>
-              </>
+              </div>
             )}
           </div>
 
-          <div className="relative z-10 w-full p-5 pt-14 sm:p-8 sm:pt-12 lg:p-10 xl:p-12 flex flex-col-reverse md:flex-row items-center md:items-end justify-between gap-6 lg:gap-10">
-            <div className="flex flex-col gap-3 sm:gap-4 max-w-xl lg:max-w-2xl flex-1 min-w-0 w-full text-center md:text-left items-center md:items-start">
-              <div className="flex flex-wrap items-center justify-center md:justify-start gap-2 text-xs font-semibold text-[#19BDF2]">
-                <span>{t.sections.featured}</span>
-                <span aria-hidden="true" className="text-[#8295AD]">·</span>
-                <span className="uppercase tracking-wider font-bold text-[#DCEBFA]">
-                  {t.statuses[activeHero.releaseStatus] || t.statuses.on_air}
-                </span>
-                <span aria-hidden="true" className="text-[#8295AD]">·</span>
-                <span className="text-[#C0C7C4]">
-                  {activeHero.type === 'ost'
-                    ? t.labels.ost
-                    : activeHero.type === 'drama'
-                      ? t.nav.dramas
-                      : t.nav.movies}
-                </span>
-                {activeHero.channelOrStudio && (
-                  <>
-                    <span aria-hidden="true" className="text-[#8295AD]">·</span>
-                    <span className="text-[#DCEBFA]/90">{activeHero.channelOrStudio}</span>
-                  </>
-                )}
-                {activeHero.releaseStatus === 'on_air' && activeHero.broadcastSchedule && (
-                  <>
-                    <span aria-hidden="true" className="text-[#8295AD]">·</span>
-                    <span className="inline-flex items-center gap-1 text-[#38BDF8]">
-                      <Clock className="h-3 w-3" />
-                      <span>{activeHero.broadcastSchedule}</span>
-                    </span>
-                  </>
-                )}
-              </div>
-
-              <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-bold text-white leading-[1.1] tracking-tight [text-wrap:balance] drop-shadow-[0_4px_18px_rgba(0,0,0,0.85)]">
-                {activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
-              </h1>
-
-              {activeHero.description && (
-                <p className="text-xs sm:text-sm lg:text-[15px] text-[#DCEBFA]/80 line-clamp-2 sm:line-clamp-3 leading-relaxed max-w-xl">
-                  {activeHero.description}
-                </p>
-              )}
-
-              <div className="flex flex-wrap items-center justify-center md:justify-start gap-2.5 sm:gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => onPlayContent(activeHero)}
-                  className="min-h-[46px] px-6 sm:px-7 rounded-full dm-pill-cta font-bold text-sm inline-flex items-center gap-2.5 cursor-pointer shadow-[0_0_28px_rgba(25,189,242,0.35)]"
-                >
-                  <span className="h-6 w-6 rounded-full bg-[#071426]/20 flex items-center justify-center">
-                    <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
-                  </span>
-                  <span>{t.actions.watchNow}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => onDetails(activeHero)}
-                  className="min-h-[46px] px-5 rounded-full dm-row-btn text-[#DCEBFA] font-semibold text-sm inline-flex items-center gap-2 cursor-pointer"
-                >
-                  <Info className="h-4 w-4 text-[#19BDF2]" />
-                  <span>{t.actions.details}</span>
-                </button>
-
-                {!savedIds.has(activeHero.id) && (
-                  <button
-                    type="button"
-                    onClick={() => onToggleSave(activeHero)}
-                    aria-label={t.actions.saveForLater}
-                    className="min-h-[46px] px-4 rounded-full border border-[#DCEBFA]/20 bg-[#071426]/65 hover:border-[#19BDF2]/65 text-[#DCEBFA] text-sm font-medium inline-flex items-center gap-2 backdrop-blur-md transition-colors cursor-pointer"
-                  >
-                    <Bookmark className="h-4 w-4" />
-                    <span className="hidden sm:inline">{t.actions.saveForLater}</span>
-                  </button>
-                )}
-              </div>
-
-              {featuredList.length > 1 && (
-                <div className="flex items-center gap-2 pt-2 max-w-full overflow-x-auto no-scrollbar">
-                  {featuredList.map((f, i) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setFeaturedIdx(i)}
-                      aria-label={`Featured item ${i + 1}: ${f.title}`}
-                      className={`shrink-0 inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-[11px] font-semibold transition-all cursor-pointer ${
-                        i === featuredIdx
-                          ? 'border-[#19BDF2] bg-[#19BDF2]/25 text-white shadow-[0_0_12px_rgba(25,189,242,0.35)]'
-                          : 'border-[#DCEBFA]/20 bg-[#071426]/65 text-[#8295AD] hover:border-[#19BDF2]/55 hover:text-white'
-                      }`}
-                    >
-                      {f.posterUrl && (
-                        <img
-                          src={f.posterUrl}
-                          alt=""
-                          referrerPolicy="no-referrer"
-                          className="h-5 w-4 rounded-sm object-cover bg-[#071426] shrink-0"
-                        />
-                      )}
-                      <span className="max-w-[110px] truncate">{f.title}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Large, Crisp, Uncropped Featured Poster / Artwork (orientation reserved from first render to prevent layout shift) */}
+          {/* Fixed-Dimension Stage: Upper artwork + bottom info on mobile; text left + artwork right on tablet/desktop */}
+          <div className="relative z-10 h-full w-full max-w-[1440px] mx-auto px-4 pt-11 pb-7 sm:px-6 sm:pt-12 sm:pb-8 md:px-10 md:py-7 lg:px-14 flex flex-col md:flex-row-reverse items-center md:items-center justify-between gap-3 sm:gap-3.5 md:gap-8 lg:gap-12">
+            {/* Foreground Drama Artwork Stage (100% object-contain — zero cropping on ANY aspect ratio) */}
             {(() => {
               const rawPoster = activeHero.posterUrl || activeHero.backdropUrl;
               const heroPosterSrc = buildResponsiveMediaUrl(rawPoster, 800);
-              if (!heroPosterSrc) return null;
+              if (!heroPosterSrc) return <div className="h-[236px] sm:h-[252px] md:w-[236px] md:h-[354px] shrink-0" />;
               const inferredLandscape =
                 /ytimg\.com|youtube\.com|maxresdefault|hqdefault|sddefault|mqdefault/i.test(
                   rawPoster || ''
@@ -618,19 +680,42 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     }
                   }}
                   aria-label={`View details for ${activeHero.title}`}
-                  className={`relative shrink-0 rounded-2xl overflow-hidden bg-[#0A1930]/80 border border-[#19BDF2]/45 shadow-[0_24px_56px_rgba(0,0,0,0.72),0_0_36px_rgba(25,189,242,0.22)] ring-1 ring-white/10 transition-transform duration-300 hover:scale-[1.02] cursor-pointer ${
-                    isLandscape
-                      ? 'w-full max-w-[360px] sm:max-w-[430px] md:w-[370px] lg:w-[450px] xl:w-[490px] aspect-video'
-                      : 'w-[210px] sm:w-[250px] md:w-[240px] lg:w-[285px] xl:w-[315px] aspect-[2/3]'
-                  }`}
+                  className="relative shrink-0 h-[236px] w-full max-w-[330px] sm:h-[252px] sm:max-w-[360px] md:w-[232px] md:h-[348px] md:max-w-none lg:w-[258px] lg:h-[387px] xl:w-[278px] xl:h-[417px] flex items-center justify-center rounded-xl md:rounded-2xl overflow-hidden cursor-pointer group"
                 >
+                  {/* Subtle ambient halo only behind wide/landscape artwork inside the desktop portrait stage */}
+                  {isLandscape && (
+                    <img
+                      src={heroPosterSrc}
+                      alt=""
+                      aria-hidden="true"
+                      loading="eager"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        if (rawPoster && img.src !== rawPoster && !img.dataset.fallbackApplied) {
+                          img.dataset.fallbackApplied = '1';
+                          img.src = rawPoster;
+                        }
+                      }}
+                      className="hidden md:block absolute inset-0 h-full w-full object-cover scale-110 blur-xl opacity-40 pointer-events-none"
+                    />
+                  )}
                   <img
+                    key={`poster_${activeHero.id}`}
                     src={heroPosterSrc}
                     alt={activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
                     loading="eager"
-                    decoding="sync"
+                    decoding="async"
                     fetchPriority="high"
                     referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      const img = e.currentTarget;
+                      if (rawPoster && img.src !== rawPoster && !img.dataset.fallbackApplied) {
+                        img.dataset.fallbackApplied = '1';
+                        img.src = rawPoster;
+                      }
+                    }}
                     onLoad={(e) => {
                       const img = e.currentTarget;
                       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -643,13 +728,135 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         );
                       }
                     }}
-                    className="h-full w-full object-contain bg-[#071426]/65"
+                    className="relative z-10 max-h-full max-w-full w-auto h-auto object-contain rounded-xl shadow-[0_14px_38px_rgba(0,0,0,0.78)] ring-1 ring-white/15 transition-transform duration-300 group-hover:scale-[1.02]"
                   />
-                  <div className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/15" />
                 </div>
               );
             })()}
+
+            {/* Balanced Information & Single-Row Action Zone */}
+            <div className="flex flex-col flex-1 min-w-0 w-full max-w-xl lg:max-w-2xl items-center md:items-start text-center md:text-left justify-end md:justify-center gap-1.5 sm:gap-2 md:gap-3">
+              {/* Compact Category / Status / Channel Metadata Row */}
+              <div className="flex items-center justify-center md:justify-start gap-1.5 max-w-full overflow-hidden whitespace-nowrap text-[11px] sm:text-xs font-medium">
+                <span className="text-[#19BDF2] font-semibold shrink-0">{t.sections.featured}</span>
+                <span aria-hidden="true" className="text-[#647D99]">·</span>
+                <span className="uppercase tracking-wider text-[10px] sm:text-[11px] font-semibold text-[#E8F3FF] shrink-0">
+                  {t.statuses[activeHero.releaseStatus] || t.statuses.on_air}
+                </span>
+                <span aria-hidden="true" className="text-[#647D99]">·</span>
+                <span className="text-[#B8CBE0] shrink-0">
+                  {activeHero.type === 'ost'
+                    ? t.labels.ost
+                    : activeHero.type === 'drama'
+                      ? t.nav.dramas
+                      : t.nav.movies}
+                </span>
+                {activeHero.channelOrStudio && (
+                  <>
+                    <span aria-hidden="true" className="text-[#647D99]">·</span>
+                    <span className="text-[#DCEBFA] truncate">{activeHero.channelOrStudio}</span>
+                  </>
+                )}
+              </div>
+
+              {/* Drama Title */}
+              <h1 className="font-display text-[21px] sm:text-[26px] md:text-[34px] lg:text-[42px] xl:text-[46px] font-bold text-[#F5FAFF] leading-[1.12] tracking-tight line-clamp-2 md:line-clamp-2 [text-wrap:balance] drop-shadow-[0_2px_14px_rgba(0,0,0,0.75)]">
+                {activeHero.titleConfirmed ? activeHero.title : t.labels.comingSoonTitle}
+              </h1>
+
+              {/* Schedule (On Air only, subtle single-line PKT pill) */}
+              {activeHero.releaseStatus === 'on_air' && activeHero.broadcastSchedule && (
+                <p className="inline-flex items-center gap-1 text-[11px] sm:text-xs font-medium text-[#38BDF8] leading-tight">
+                  <Clock className="h-3 w-3 shrink-0" />
+                  <span className="truncate max-w-[280px] sm:max-w-md">
+                    {activeHero.broadcastSchedule}
+                    {/pkt/i.test(activeHero.broadcastSchedule) ? '' : ' PKT'}
+                  </span>
+                </p>
+              )}
+
+              {/* Short Description */}
+              {activeHero.description && (
+                <p className="text-[12px] sm:text-[13px] lg:text-[14.5px] text-[#C8DAEC]/85 line-clamp-2 md:line-clamp-3 leading-[1.45] max-w-lg lg:max-w-xl">
+                  {activeHero.description}
+                </p>
+              )}
+
+              {/* Neat Single-Line Cast */}
+              {activeHero.cast && activeHero.cast.length > 0 && (
+                <p className="text-[11px] sm:text-xs text-[#9BB2CB] line-clamp-1 max-w-md lg:max-w-xl">
+                  <span className="text-[#38BDF8] font-semibold">Cast:</span>{' '}
+                  {activeHero.cast
+                    .slice(0, 4)
+                    .map((c) => c.name)
+                    .filter(Boolean)
+                    .join(' · ')}
+                </p>
+              )}
+
+              {/* Single-Row Inline Actions: Watch Now + Details + Compact Bookmark Toggle (NEVER wraps!) */}
+              {(() => {
+                const isHeroSaved = savedIds.has(activeHero.id);
+                return (
+                  <div className="flex flex-nowrap items-center justify-center md:justify-start gap-2 sm:gap-2.5 pt-2 md:pt-2.5 w-full md:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => onPlayContent(activeHero)}
+                      className="h-10 sm:h-11 px-5 sm:px-6 rounded-full dm-pill-cta font-bold text-[13px] sm:text-sm inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer shadow-[0_6px_22px_rgba(25,189,242,0.3)] whitespace-nowrap"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current shrink-0" />
+                      <span>{t.actions.watchNow}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onDetails(activeHero)}
+                      className="h-10 sm:h-11 px-4 sm:px-5 rounded-full bg-[#0A1E38]/75 hover:bg-[#112B4E]/90 border border-[#DCEBFA]/20 hover:border-[#19BDF2]/55 text-[#E8F3FF] font-semibold text-[13px] sm:text-sm inline-flex items-center justify-center gap-1.5 backdrop-blur-md shrink-0 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Info className="h-3.5 w-3.5 text-[#19BDF2] shrink-0" />
+                      <span>{t.actions.details}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onToggleSave(activeHero)}
+                      aria-label={isHeroSaved ? 'Remove from favorites' : t.actions.saveForLater}
+                      aria-pressed={isHeroSaved}
+                      title={isHeroSaved ? 'Saved in your list' : t.actions.saveForLater}
+                      className={`h-10 w-10 sm:h-11 sm:w-11 shrink-0 rounded-full border inline-flex items-center justify-center backdrop-blur-md transition-colors cursor-pointer ${
+                        isHeroSaved
+                          ? 'bg-[#19BDF2]/20 border-[#19BDF2]/65 text-[#38BDF8]'
+                          : 'bg-[#0A1E38]/70 hover:bg-[#112B4E]/90 border-[#DCEBFA]/20 hover:border-[#19BDF2]/55 text-[#DCEBFA]'
+                      }`}
+                    >
+                      <Bookmark
+                        className={`h-4 w-4 ${isHeroSaved ? 'fill-current' : ''}`}
+                      />
+                    </button>
+                  </div>
+                );
+              })()}
+            </div>
           </div>
+
+          {/* Minimal Pagination Dots */}
+          {featuredList.length > 1 && (
+            <div className="absolute bottom-2.5 sm:bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5">
+              {featuredList.map((f, i) => (
+                <button
+                  key={`dot_${f.id}`}
+                  type="button"
+                  onClick={() => setFeaturedIdx(i)}
+                  aria-label={`Go to banner slide ${i + 1}`}
+                  className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
+                    i === featuredIdx
+                      ? 'w-5 bg-[#19BDF2]'
+                      : 'w-1.5 bg-white/30 hover:bg-white/60'
+                  }`}
+                />
+              ))}
+            </div>
+          )}
         </section>
       ) : content.length > 0 ? (
         <section className="relative rounded-3xl overflow-hidden dm-card p-6 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -713,7 +920,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </section>
       )}
 
-      {/* 2. Continue Watching (immediately below Main Hero Banner — strictly user-specific) */}
+      {/* 2. Continue Watching (max 5 deduplicated items — strictly user-specific) */}
       {continueItems.length > 0 && (
         <SectionRow
           title={t.sections.continueWatching}
@@ -746,10 +953,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {/* 3. On Air (directly below Continue Watching — currently airing genuine dramas only) */}
+      {/* 3. On Air Dramas (directly below Continue Watching — currently airing genuine dramas only) */}
       {onAirDramas.length > 0 && (
         <SectionRow
-          title="On Air"
+          title="On Air Dramas"
           seeAllLabel={t.actions.seeAll}
           onSeeAll={() => onNavigate('dramas')}
         >
@@ -771,104 +978,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {/* 4. Geo Classic (10–15 genuine Geo Entertainment dramas) */}
-      {geoClassic.length > 0 && (
-        <SectionRow
-          title="Geo Classic"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('dramas')}
-        >
-          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {geoClassic.map((item, idx) => (
-              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
-                <ContentCard
-                  item={item}
-                  t={t}
-                  isSaved={savedIds.has(item.id)}
-                  onPlay={onPlayContent}
-                  onDetails={onDetails}
-                  onToggleSave={onToggleSave}
-                  priority={onAirDramas.length === 0 && idx < 4}
-                />
-              </div>
-            ))}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 5. Green Classic (10–15 genuine Green Entertainment dramas) */}
-      {greenClassic.length > 0 && (
-        <SectionRow
-          title="Green Classic"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('dramas')}
-        >
-          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {greenClassic.map((item) => (
-              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
-                <ContentCard
-                  item={item}
-                  t={t}
-                  isSaved={savedIds.has(item.id)}
-                  onPlay={onPlayContent}
-                  onDetails={onDetails}
-                  onToggleSave={onToggleSave}
-                />
-              </div>
-            ))}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 6. Hum Classic (hidden cleanly when 0 Hum TV dramas in DB) */}
-      {humClassic.length > 0 && (
-        <SectionRow
-          title="Hum Classic"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('dramas')}
-        >
-          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {humClassic.map((item) => (
-              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
-                <ContentCard
-                  item={item}
-                  t={t}
-                  isSaved={savedIds.has(item.id)}
-                  onPlay={onPlayContent}
-                  onDetails={onDetails}
-                  onToggleSave={onToggleSave}
-                />
-              </div>
-            ))}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 7. ARY Classic (hidden cleanly when 0 ARY Digital dramas in DB) */}
-      {aryClassic.length > 0 && (
-        <SectionRow
-          title="ARY Classic"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('dramas')}
-        >
-          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {aryClassic.map((item) => (
-              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
-                <ContentCard
-                  item={item}
-                  t={t}
-                  isSaved={savedIds.has(item.id)}
-                  onPlay={onPlayContent}
-                  onDetails={onDetails}
-                  onToggleSave={onToggleSave}
-                />
-              </div>
-            ))}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* Optional Trending & Most Viewed (ONLY shown when genuine viewing activity exists) */}
+      {/* 4. Trending Now (real app analytics across all supported channels) */}
       {trendingNow.length > 0 && (
         <SectionRow
           title="Trending Now"
@@ -892,10 +1002,40 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {mostViewed.length > 0 && (
-        <SectionRow title="Most Viewed">
+      {/* 5. Geo Classics */}
+      {geoClassic.length > 0 && (
+        <SectionRow
+          title="Geo Classics"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
           <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {mostViewed.map((item) => (
+            {geoClassic.map((item, idx) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                  priority={onAirDramas.length === 0 && idx < 4}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 6. Green Classics */}
+      {greenClassic.length > 0 && (
+        <SectionRow
+          title="Green Classics"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {greenClassic.map((item) => (
               <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
                 <ContentCard
                   item={item}
@@ -911,11 +1051,69 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </SectionRow>
       )}
 
-      {/* 7. Recommended For You (strictly user-specific from backend viewing activity) */}
-      {personalRecs.length > 0 && (
+      {/* 7. Hum Classics */}
+      {humClassic.length > 0 && (
+        <SectionRow
+          title="Hum Classics"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {humClassic.map((item) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
+      )}
+
+      {/* 8. ARY Dramas + Required VPN Viewing Notice */}
+      {aryClassic.length > 0 && (
+        <div className="space-y-3">
+          <SectionRow
+            title="ARY Dramas"
+            seeAllLabel={t.actions.seeAll}
+            onSeeAll={() => onNavigate('dramas')}
+          >
+            <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+              {aryClassic.map((item) => (
+                <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
+                  <ContentCard
+                    item={item}
+                    t={t}
+                    isSaved={savedIds.has(item.id)}
+                    onPlay={onPlayContent}
+                    onDetails={onDetails}
+                    onToggleSave={onToggleSave}
+                  />
+                </div>
+              ))}
+            </div>
+          </SectionRow>
+          <div className="rounded-2xl bg-[#0A1930]/80 border border-[#19BDF2]/30 px-4 py-3 flex items-start gap-2.5 text-xs text-[#DCEBFA]/90 leading-relaxed">
+            <Info className="h-4 w-4 text-[#19BDF2] shrink-0 mt-0.5" />
+            <p>
+              ARY episodes use official ARY Digital HD embeds. Playback availability in Pakistan depends on ARY&apos;s regional streaming settings; no unauthorized proxy or bypass is used. If an episode is restricted by the broadcaster, the Owner can monitor it in System Health and attach an authorized regional stream URL.
+            </p>
+          </div>
+        </div>
+      )}
+
+
+
+      {/* 7. Recommended For You (strictly user-specific from backend viewing activity, shuffled per user on refresh) */}
+      {shuffledPersonalRecs.length > 0 && (
         <SectionRow title={t.sections.recommended}>
           <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {personalRecs.map((item) => (
+            {shuffledPersonalRecs.map((item) => (
               <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0">
                 <ContentCard
                   item={item}
@@ -958,226 +1156,144 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       {/* 9. Cast (actors & actresses ONLY — circular portraits, search + A-Z filter) */}
       <HomeCastRow onDetails={onDetails} />
 
-      {/* 10a. Upcoming Drama Promos */}
-      {upcomingDramaPromos.length > 0 && (
-        <SectionRow
-          title="Upcoming Drama Promos"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('upcoming_promos')}
-        >
-          <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {upcomingDramaPromos.map((promo) => (
-              <div
-                key={promo.id}
-                role="button"
-                tabIndex={0}
-                data-tv-focusable="true"
-                onClick={() => onPlayPromo(promo)}
-                className="group w-[260px] sm:w-[300px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
-              >
-                <div className="aspect-video bg-[#101F38] relative overflow-hidden">
-                  {promo.thumbnailUrl ? (
-                    <img
-                      src={promo.thumbnailUrl}
-                      alt={promo.title}
-                      loading="lazy"
-                      decoding="async"
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                    />
-                  ) : (
-                    <div className="h-full w-full flex items-center justify-center">
-                      <Sparkles className="h-7 w-7 text-[#19BDF2]/75" />
-                    </div>
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#071426]/65 via-transparent to-transparent pointer-events-none" />
-                  <span className="absolute bottom-2.5 right-2.5 h-9 w-9 rounded-full dm-pill-cta flex items-center justify-center">
-                    <Play className="h-4 w-4 fill-current ml-0.5" />
-                  </span>
-                </div>
-                <div className="p-3.5 space-y-1">
-                  <p className="text-xs text-[#19BDF2] font-semibold truncate">
-                    {promo.channelName ? `${promo.channelName} · ` : ''}
-                    {promo.dramaTitle}
-                  </p>
-                  <p className="text-sm font-bold text-[#DCEBFA] line-clamp-1">{promo.title}</p>
-                </div>
+      {/* 12. Chart / Boom Section (strictly AFTER Cast: Movies, OST, Dramas -> Latest Episodes, Live Channel) */}
+      <section aria-label="Chart / Boom" className="space-y-5 pt-2">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-display text-lg sm:text-xl font-bold text-[#DCEBFA] tracking-tight">
+            Chart / Boom
+          </h2>
+        </div>
+
+        <nav aria-label="Chart / Boom Categories" className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <button
+            type="button"
+            onClick={() => onNavigate('movies')}
+            className="p-4 rounded-2xl dm-card dm-card-hover border border-[#19BDF2]/25 hover:border-[#19BDF2]/75 text-left flex items-center gap-3 cursor-pointer transition-all"
+          >
+            <Film className="h-5 w-5 text-[#38BDF8] shrink-0" />
+            <div className="min-w-0">
+              <p className="font-display font-bold text-sm text-white truncate">Movies</p>
+              <p className="text-[11px] text-[#C0C7C4] truncate">
+                {movies.length > 0 ? `${movies.length} full-length films` : 'Full-length films'}
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('osts')}
+            className="p-4 rounded-2xl dm-card dm-card-hover border border-[#19BDF2]/25 hover:border-[#19BDF2]/75 text-left flex items-center gap-3 cursor-pointer transition-all"
+          >
+            <Music className="h-5 w-5 text-[#38BDF8] shrink-0" />
+            <div className="min-w-0">
+              <p className="font-display font-bold text-sm text-white truncate">OST</p>
+              <p className="text-[11px] text-[#C0C7C4] truncate">
+                {osts.length > 0 ? `${osts.length} official playlists` : 'Drama soundtracks'}
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('dramas')}
+            className="p-4 rounded-2xl dm-card dm-card-hover border border-[#19BDF2]/45 hover:border-[#19BDF2]/85 text-left flex items-center gap-3 cursor-pointer transition-all bg-[#0C213D]/60"
+          >
+            <Tv className="h-5 w-5 text-[#19BDF2] shrink-0" />
+            <div className="min-w-0">
+              <p className="font-display font-bold text-sm text-white truncate">Dramas</p>
+              <p className="text-[11px] text-[#C0C7C4] truncate">
+                {homeLatestOnAirEpisodes.length > 0
+                  ? `${homeLatestOnAirEpisodes.length} latest episodes`
+                  : 'All drama series'}
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('live_channels')}
+            className="p-4 rounded-2xl dm-card dm-card-hover border border-[#19BDF2]/25 hover:border-[#19BDF2]/75 text-left flex items-center gap-3 cursor-pointer transition-all"
+          >
+            <Radio className="h-5 w-5 text-[#38BDF8] shrink-0" />
+            <div className="min-w-0">
+              <p className="font-display font-bold text-sm text-white truncate">Live Channel</p>
+              <p className="text-[11px] text-[#C0C7C4] truncate">
+                {channels.length > 0 ? `${channels.length} live stream${channels.length === 1 ? '' : 's'}` : 'DASTAAN M+ LIVE'}
+              </p>
+            </div>
+          </button>
+        </nav>
+
+        {/* Latest Episodes appears ONLY underneath Dramas inside Chart / Boom Section */}
+        {homeLatestOnAirEpisodes.length > 0 && (
+          <div className="space-y-3 rounded-3xl bg-[#071529]/55 border border-[#19BDF2]/20 p-4 sm:p-5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Tv className="h-4 w-4 text-[#19BDF2]" />
+                <h3 className="font-display text-base font-bold text-[#DCEBFA]">
+                  Dramas · Latest Episodes
+                </h3>
               </div>
-            ))}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 10b. Upcoming Episode Promos */}
-      {upcomingEpisodePromos.length > 0 && (
-        <SectionRow
-          title="Upcoming Episode Promos"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('upcoming_promos')}
-        >
-          <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {upcomingEpisodePromos.map((promo) => (
-              <div
-                key={promo.id}
-                role="button"
-                tabIndex={0}
-                data-tv-focusable="true"
-                onClick={() => onPlayPromo(promo)}
-                className="group w-[260px] sm:w-[300px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
+              <button
+                type="button"
+                onClick={() => onNavigate('all_episodes')}
+                className="text-xs font-semibold text-[#19BDF2] hover:text-white transition-colors cursor-pointer"
               >
-                <div className="aspect-video bg-[#101F38] relative overflow-hidden">
-                  {promo.thumbnailUrl ? (
-                    <img
-                      src={promo.thumbnailUrl}
-                      alt={promo.title}
-                      loading="lazy"
-                      decoding="async"
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                    />
-                  ) : (
-                    <div className="h-full w-full flex items-center justify-center">
-                      <Sparkles className="h-7 w-7 text-[#19BDF2]/75" />
+                {t.actions.seeAll}
+              </button>
+            </div>
+            <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-1 -mx-1 px-1">
+              {homeLatestOnAirEpisodes.map((ep) => {
+                const parent = contentById.get(ep.contentId);
+                if (!parent) return null;
+                const thumb = ep.thumbnailUrl || ep.dramaPosterUrl || parent.posterUrl;
+                return (
+                  <div
+                    key={ep.id}
+                    role="button"
+                    tabIndex={0}
+                    data-tv-focusable="true"
+                    onClick={() => onPlayEpisode(ep, parent)}
+                    className="group w-[228px] sm:w-[258px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
+                  >
+                    <div className="aspect-video bg-[#101F38] relative overflow-hidden">
+                      {thumb ? (
+                        <img
+                          src={buildResponsiveMediaUrl(thumb, 480)}
+                          alt={ep.title}
+                          loading="lazy"
+                          decoding="async"
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="h-full w-full flex items-center justify-center">
+                          <Tv className="h-6 w-6 text-[#19BDF2]/70" />
+                        </div>
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-[#071426]/75 via-transparent to-transparent pointer-events-none" />
+                      <span className="absolute bottom-2.5 right-2.5 h-8 w-8 rounded-full dm-pill-cta flex items-center justify-center">
+                        <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
+                      </span>
                     </div>
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#071426]/65 via-transparent to-transparent pointer-events-none" />
-                  <span className="absolute bottom-2.5 right-2.5 h-9 w-9 rounded-full dm-pill-cta flex items-center justify-center">
-                    <Play className="h-4 w-4 fill-current ml-0.5" />
-                  </span>
-                </div>
-                <div className="p-3.5 space-y-1">
-                  <p className="text-xs text-[#19BDF2] font-semibold truncate">
-                    {promo.channelName ? `${promo.channelName} · ` : ''}
-                    {promo.dramaTitle}
-                    {promo.episodeNumberConfirmed && promo.episodeNumber
-                      ? ` · Ep ${promo.episodeNumber}`
-                      : ''}
-                  </p>
-                  <p className="text-sm font-bold text-[#DCEBFA] line-clamp-1">{promo.title}</p>
-                </div>
-              </div>
-            ))}
+                    <div className="p-3 space-y-0.5">
+                      <p className="text-[11px] font-semibold text-[#19BDF2] truncate tabular-nums">
+                        {ep.channelOrStudio ? `${ep.channelOrStudio} · ` : ''}Ep {ep.episodeNumber}
+                      </p>
+                      <p className="font-display font-bold text-sm text-[#DCEBFA] line-clamp-1 group-hover:text-[#19BDF2] transition-colors">
+                        {ep.dramaTitle || parent.title}
+                      </p>
+                      <p className="text-[11px] text-[#8295AD] line-clamp-1">{ep.title}</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        </SectionRow>
-      )}
+        )}
+      </section>
 
-      {/* 11. OST Horizontal Rows Grouped per Channel */}
-      {ostGroupsByChannel.map(([channelTitle, items]) => (
-        <SectionRow
-          key={channelTitle}
-          title={channelTitle}
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('osts')}
-        >
-          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {items.map((ost) => {
-              const trackCount = epCountsByContentId.get(ost.id) || 0;
-              return (
-                <div
-                  key={ost.id}
-                  role="button"
-                  tabIndex={0}
-                  data-tv-focusable="true"
-                  onClick={() => onPlayContent(ost)}
-                  className="group w-[220px] sm:w-[250px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
-                >
-                  <div className="aspect-video bg-[#101F38] relative overflow-hidden flex items-center justify-center">
-                    {ost.posterUrl || ost.backdropUrl ? (
-                      <img
-                        src={buildResponsiveMediaUrl(ost.posterUrl || ost.backdropUrl, 480)}
-                        alt={ost.title}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                      />
-                    ) : (
-                      <Music className="h-7 w-7 text-[#19BDF2]" />
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-[#071426]/70 via-transparent to-transparent pointer-events-none" />
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDetails(ost);
-                      }}
-                      aria-label={t.actions.details}
-                      className="absolute top-2.5 right-2.5 h-8 w-8 rounded-full bg-[#071426]/80 border border-white/20 text-[#DCEBFA] hover:border-[#19BDF2] inline-flex items-center justify-center cursor-pointer"
-                    >
-                      <Info className="h-3.5 w-3.5" />
-                    </button>
-                    <span className="absolute bottom-2.5 right-2.5 h-9 w-9 rounded-full dm-pill-cta flex items-center justify-center">
-                      <Play className="h-4 w-4 fill-current ml-0.5" />
-                    </span>
-                  </div>
-                  <div className="p-3 space-y-0.5">
-                    <p className="text-[11px] font-semibold text-[#19BDF2] truncate tabular-nums">
-                      {trackCount > 0 ? `${trackCount} tracks` : ost.channelOrStudio || 'Official OST'}
-                    </p>
-                    <h3 className="font-display font-bold text-sm text-[#DCEBFA] line-clamp-1 group-hover:text-[#19BDF2] transition-colors">
-                      {ost.title}
-                    </h3>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </SectionRow>
-      ))}
-
-      {/* 12. Newly Added (strictly individual episodes — excludes bulk full-playlist imports) */}
-      {newlyAddedEpisodes.length > 0 && (
-        <SectionRow
-          title="Newly Added"
-          seeAllLabel={t.actions.seeAll}
-          onSeeAll={() => onNavigate('all_episodes')}
-        >
-          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {newlyAddedEpisodes.map((ep) => {
-              const parent = contentById.get(ep.contentId);
-              if (!parent) return null;
-              return (
-                <div
-                  key={ep.id}
-                  role="button"
-                  tabIndex={0}
-                  data-tv-focusable="true"
-                  onClick={() => onDetails(parent)}
-                  className="group w-[220px] sm:w-[250px] shrink-0 rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
-                >
-                  <div className="aspect-video bg-[#101F38] relative overflow-hidden">
-                    {ep.thumbnailUrl || parent.backdropUrl || parent.posterUrl ? (
-                      <img
-                        src={buildResponsiveMediaUrl(ep.thumbnailUrl || parent.backdropUrl || parent.posterUrl, 480)}
-                        alt={ep.title}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
-                      />
-                    ) : (
-                      <div className="h-full w-full flex items-center justify-center">
-                        <Film className="h-6 w-6 text-[#19BDF2]" />
-                      </div>
-                    )}
-                    <span className="absolute bottom-2.5 right-2.5 h-8 w-8 rounded-full dm-pill-cta flex items-center justify-center">
-                      <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
-                    </span>
-                  </div>
-                  <div className="p-3 space-y-0.5">
-                    <p className="text-[11px] font-semibold text-[#19BDF2] truncate tabular-nums">
-                      {parent.title} · Ep {ep.episodeNumber}
-                    </p>
-                    <p className="text-xs font-bold text-[#DCEBFA] line-clamp-1">{ep.title}</p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </SectionRow>
-      )}
-
-      {/* 12. Live TV & Channels Strip (clean compact row below OSTs) */}
+      {/* Live TV & Channels Strip (includes permanent DASTAAN M+ LIVE channel) */}
       {channels.length > 0 && (
         <SectionRow
           title={t.nav.liveChannels}
@@ -1185,76 +1301,69 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           onSeeAll={() => onNavigate('live_channels')}
         >
           <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
-            {channels.slice(0, 12).map((ch) => (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => onPlayChannel(ch)}
-                className="shrink-0 w-[180px] sm:w-[200px] p-3.5 rounded-2xl dm-card dm-card-hover text-left flex items-center gap-3 cursor-pointer"
-              >
-                <Radio className="h-5 w-5 text-[#38BDF8] shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-white truncate">{ch.name}</p>
-                  <p className="text-[11px] text-[#8295AD] truncate">Live broadcast</p>
-                </div>
-              </button>
-            ))}
+            {channels.slice(0, 12).map((ch) => {
+              const isOwnChannel = ch.id === 'ch_dastaan_live';
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => onPlayChannel(ch)}
+                  className={`shrink-0 w-[200px] sm:w-[220px] p-3.5 rounded-2xl dm-card dm-card-hover text-left flex items-center gap-3 cursor-pointer ${
+                    isOwnChannel ? 'border border-[#19BDF2]/55 bg-[#0A203D]/80' : ''
+                  }`}
+                >
+                  <div className="relative shrink-0">
+                    {isOwnChannel && ch.logoUrl ? (
+                      <img
+                        src={ch.logoUrl}
+                        alt={ch.name}
+                        className="h-9 w-9 rounded-xl object-contain bg-[#061224] p-1 border border-[#19BDF2]/35"
+                      />
+                    ) : (
+                      <Radio className="h-5 w-5 text-[#38BDF8]" />
+                    )}
+                    {ch.isLive && (
+                      <span className="absolute -top-1 -right-1 h-2.5 w-2.5 rounded-full bg-rose-500 ring-2 ring-[#071426] animate-pulse" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-white truncate">{ch.name}</p>
+                    <p className="text-[11px] text-[#8295AD] truncate">
+                      {ch.isLive ? 'LIVE Broadcast' : ch.category}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </SectionRow>
       )}
 
-      {/* Quick Explore Strip */}
-      {hasAnyCatalog && (
-        <section className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-          <button
-            type="button"
-            onClick={() => onNavigate('movies')}
-            className="p-4 rounded-2xl dm-card dm-card-hover text-left flex items-center gap-3 cursor-pointer"
-          >
-            <Film className="h-5 w-5 text-[#38BDF8] shrink-0" />
-            <div className="min-w-0">
-              <p className="font-display font-bold text-sm text-white truncate">{t.nav.movies}</p>
-              <p className="text-[11px] text-[#C0C7C4] truncate">Full-length films</p>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('osts')}
-            className="p-4 rounded-2xl dm-card dm-card-hover text-left flex items-center gap-3 cursor-pointer"
-          >
-            <Music className="h-5 w-5 text-[#38BDF8] shrink-0" />
-            <div className="min-w-0">
-              <p className="font-display font-bold text-sm text-white truncate">{t.nav.osts}</p>
-              <p className="text-[11px] text-[#C0C7C4] truncate">Drama soundtracks</p>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('upcoming_promos')}
-            className="p-4 rounded-2xl dm-card dm-card-hover text-left flex items-center gap-3 cursor-pointer"
-          >
-            <Sparkles className="h-5 w-5 text-[#38BDF8] shrink-0" />
-            <div className="min-w-0">
-              <p className="font-display font-bold text-sm text-white truncate">{t.nav.promos}</p>
-              <p className="text-[11px] text-[#C0C7C4] truncate">
-                {promos.length > 0 ? `${promos.length} latest promos` : 'Upcoming previews'}
-              </p>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('live_channels')}
-            className="p-4 rounded-2xl dm-card dm-card-hover text-left flex items-center gap-3 cursor-pointer"
-          >
-            <Radio className="h-5 w-5 text-[#38BDF8] shrink-0" />
-            <div className="min-w-0">
-              <p className="font-display font-bold text-sm text-white truncate">{t.nav.liveChannels}</p>
-              <p className="text-[11px] text-[#C0C7C4] truncate">
-                {channels.length > 0 ? `${channels.length} channels` : 'Authorized TV'}
-              </p>
-            </div>
-          </button>
-        </section>
+      {/* Top 10 Suggested Dramas (placed below Chart / Boom so 1–12 homepage order remains exact) */}
+      {top10Suggested.length > 0 && (
+        <SectionRow
+          title="Top 10 Suggested Dramas"
+          seeAllLabel={t.actions.seeAll}
+          onSeeAll={() => onNavigate('dramas')}
+        >
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+            {top10Suggested.slice(0, 10).map((item, idx) => (
+              <div key={item.id} className="w-[148px] sm:w-[168px] lg:w-[186px] shrink-0 relative">
+                <span className="absolute top-2 left-2 z-10 h-6 min-w-[24px] px-1.5 rounded-md bg-[#04101F]/90 border border-[#19BDF2]/70 text-[#19BDF2] text-[11px] font-display font-bold inline-flex items-center justify-center shadow">
+                  #{idx + 1}
+                </span>
+                <ContentCard
+                  item={item}
+                  t={t}
+                  isSaved={savedIds.has(item.id)}
+                  onPlay={onPlayContent}
+                  onDetails={onDetails}
+                  onToggleSave={onToggleSave}
+                />
+              </div>
+            ))}
+          </div>
+        </SectionRow>
       )}
 
       {!hasAnyCatalog && (
@@ -1293,13 +1402,19 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 };
 
 interface DirectoryPerson {
+  actorId?: string;
   name: string;
   slug: string;
   roles: string[];
   photoUrl?: string;
   bio?: string;
+  imageSource?: string;
+  imageAttribution?: string;
+  imageRights?: string;
   creditsCount: number;
   creditIds: string[];
+  rank?: number;
+  isPinnedRank1?: boolean;
 }
 
 function getPersonInitials(name: string): string {
@@ -1356,6 +1471,7 @@ const HomeCastRow: React.FC<{
   const [activeProfile, setActiveProfile] = useState<{
     person: DirectoryPerson;
     credits: MediaContent[];
+    relatedActors: DirectoryPerson[];
   } | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
 
@@ -1403,18 +1519,27 @@ const HomeCastRow: React.FC<{
     return set;
   }, [allCast]);
 
-  const openPerson = async (person: DirectoryPerson) => {
+  const openPerson = async (person: ProfilePerson) => {
     setProfileLoading(true);
-    setActiveProfile({ person, credits: [] });
+    setActiveProfile({
+      person: person as DirectoryPerson,
+      credits: [],
+      relatedActors: [],
+    });
     try {
       const res = await apiFetch(`/api/people/${encodeURIComponent(person.name)}`);
       const json = await safeParseJson<{
         ok?: boolean;
         person?: DirectoryPerson;
         credits?: MediaContent[];
+        relatedActors?: DirectoryPerson[];
       }>(res);
       if (json.ok && json.data?.person) {
-        setActiveProfile({ person: json.data.person, credits: json.data.credits || [] });
+        setActiveProfile({
+          person: json.data.person,
+          credits: json.data.credits || [],
+          relatedActors: json.data.relatedActors || [],
+        });
       }
     } catch {
       // Keep basic header if network fails
@@ -1498,143 +1623,53 @@ const HomeCastRow: React.FC<{
           </p>
         ) : (
           <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar -mx-1 px-1">
-            {filteredCast.slice(0, 60).map((person) => (
-              <button
-                key={person.slug || person.name}
-                type="button"
-                onClick={() => void openPerson(person)}
-                className="group shrink-0 w-24 sm:w-28 flex flex-col items-center gap-2 text-center cursor-pointer"
-              >
-                <div className="rounded-full p-0.5 transition-transform duration-200 group-hover:scale-105 group-hover:ring-2 group-hover:ring-[#19BDF2]/70">
-                  <CastAvatarCircle name={person.name} photoUrl={person.photoUrl} />
-                </div>
-                <div className="min-w-0 w-full space-y-0.5">
-                  <p className="text-xs font-semibold text-white group-hover:text-[#38BDF8] truncate transition-colors">
-                    {person.name}
-                  </p>
-                  <p className="text-[10px] text-[#8295AD] truncate tabular-nums">
-                    {person.creditsCount} {person.creditsCount === 1 ? 'project' : 'projects'}
-                  </p>
-                </div>
-              </button>
-            ))}
+            {filteredCast.slice(0, 60).map((person, idx) => {
+              const displayRank = (person as { rank?: number }).rank ?? idx + 1;
+              return (
+                <button
+                  key={person.slug || person.name}
+                  type="button"
+                  onClick={() => void openPerson(person)}
+                  className="group shrink-0 w-24 sm:w-28 flex flex-col items-center gap-2 text-center cursor-pointer"
+                >
+                  <div className="relative rounded-full p-0.5 transition-transform duration-200 group-hover:scale-105 group-hover:ring-2 group-hover:ring-[#19BDF2]/70">
+                    <CastAvatarCircle name={person.name} photoUrl={person.photoUrl} />
+                    {selectedLetter === 'ALL' && !searchQuery.trim() && displayRank <= 10 && (
+                      <span
+                        className={`absolute -bottom-0.5 -right-0.5 h-5 min-w-[20px] px-1 rounded-full text-[10px] font-bold flex items-center justify-center border tabular-nums ${
+                          displayRank === 1
+                            ? 'bg-[#19BDF2] border-white text-[#04101F]'
+                            : 'bg-[#071426] border-[#19BDF2]/60 text-[#DCEBFA]'
+                        }`}
+                      >
+                        #{displayRank}
+                      </span>
+                    )}
+                  </div>
+                  <div className="min-w-0 w-full space-y-0.5">
+                    <p className="text-xs font-semibold text-white group-hover:text-[#38BDF8] truncate transition-colors">
+                      {person.name}
+                    </p>
+                    <p className="text-[10px] text-[#8295AD] truncate tabular-nums">
+                      {person.creditsCount} {person.creditsCount === 1 ? 'project' : 'projects'}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
       </section>
 
-      {activeProfile && (
-        <div
-          className="fixed inset-0 z-50 bg-[#040B16]/88 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
-          role="dialog"
-          aria-modal="true"
-          aria-label={activeProfile.person.name}
-          onClick={() => setActiveProfile(null)}
-        >
-          <div
-            className="dm-card max-w-3xl w-full rounded-3xl border border-sky-400/20 flex flex-col max-h-[88vh] overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Fixed header so profile name & close stay immediately accessible without scrolling */}
-            <div className="p-5 sm:p-6 pb-4 border-b border-white/10 flex items-start justify-between gap-4 shrink-0 bg-[#071426]/95">
-              <div className="flex items-center gap-4 min-w-0">
-                <CastAvatarCircle
-                  name={activeProfile.person.name}
-                  photoUrl={activeProfile.person.photoUrl}
-                  sizeClass="h-16 w-16 sm:h-20 sm:w-20 shrink-0"
-                />
-                <div className="min-w-0 space-y-1">
-                  <h3 className="font-display text-xl sm:text-2xl font-bold text-white truncate">
-                    {activeProfile.person.name}
-                  </h3>
-                  <p className="text-xs text-[#38BDF8] truncate">
-                    {activeProfile.person.roles.length > 0
-                      ? activeProfile.person.roles.join(' · ')
-                      : 'Cast'}
-                  </p>
-                  <p className="text-[11px] text-[#8295AD] tabular-nums">
-                    {activeProfile.person.creditsCount} verified{' '}
-                    {activeProfile.person.creditsCount === 1 ? 'project' : 'projects'}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveProfile(null)}
-                aria-label="Close cast profile"
-                className="h-10 w-10 rounded-full hover:bg-white/10 text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer shrink-0"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            {/* Compact actor details + associated projects visible immediately above the fold */}
-            <div className="p-4 sm:p-5 overflow-y-auto space-y-3.5 flex-1">
-              {activeProfile.person.bio && (
-                <p className="text-xs sm:text-sm text-[#DCEBFA]/90 leading-relaxed line-clamp-3">
-                  {activeProfile.person.bio}
-                </p>
-              )}
-
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-semibold text-[#38BDF8]">
-                    Associated Dramas &amp; Movies ({activeProfile.credits.length})
-                  </h4>
-                </div>
-                {profileLoading ? (
-                  <div className="py-6 flex items-center justify-center gap-2 text-sm text-[#8295AD]">
-                    <Loader2 className="h-4 w-4 animate-spin text-[#38BDF8]" />
-                    <span>Loading projects...</span>
-                  </div>
-                ) : activeProfile.credits.length === 0 ? (
-                  <p className="py-4 text-center text-xs text-[#8295AD]">
-                    No public dramas or movies are linked to this profile yet.
-                  </p>
-                ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
-                    {activeProfile.credits.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          setActiveProfile(null);
-                          onDetails(item);
-                        }}
-                        className="group rounded-xl bg-[#060D1A]/70 border border-white/10 hover:border-[#19BDF2]/50 overflow-hidden text-left transition-colors cursor-pointer"
-                      >
-                        <div className="aspect-[2/3] w-full bg-[#0A1628] overflow-hidden">
-                          {item.posterUrl ? (
-                            <img
-                              src={buildResponsiveMediaUrl(item.posterUrl, 360)}
-                              alt={item.title}
-                              loading="lazy"
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-[#8295AD]">
-                              <Film className="h-5 w-5" />
-                            </div>
-                          )}
-                        </div>
-                        <div className="p-2 space-y-0.5">
-                          <p className="text-[11px] font-semibold text-white group-hover:text-[#38BDF8] truncate">
-                            {item.title}
-                          </p>
-                          <p className="text-[10px] text-[#8295AD] truncate">
-                            {item.type === 'movie' ? 'Movie' : 'Drama'}
-                            {item.releaseYearConfirmed && item.releaseYear ? ` · ${item.releaseYear}` : ''}
-                          </p>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <ActorProfileModal
+        person={activeProfile?.person || null}
+        credits={activeProfile?.credits || []}
+        relatedActors={activeProfile?.relatedActors || []}
+        loading={profileLoading}
+        onClose={() => setActiveProfile(null)}
+        onSelectProject={onDetails}
+        onSelectPerson={(rel) => void openPerson(rel)}
+      />
     </>
   );
 };
@@ -1726,19 +1761,13 @@ function DramaPlaylistsSection({
                   onClick={() => onDetails(drama)}
                   className="flex items-center gap-3.5 min-w-0 cursor-pointer group"
                 >
-                  <div className="w-14 sm:w-16 aspect-[2/3] rounded-xl overflow-hidden bg-[#0B172E] border border-white/15 shrink-0 flex items-center justify-center">
-                    {drama.posterUrl ? (
-                      <img
-                        src={drama.posterUrl}
-                        alt={drama.title}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-contain"
-                      />
-                    ) : (
-                      <Tv className="h-5 w-5 text-[#38BDF8]" />
-                    )}
+                  <div className="w-14 sm:w-16 rounded-xl overflow-hidden border border-white/15 shrink-0">
+                    <StandardPoster
+                      posterUrl={drama.posterUrl}
+                      originalPosterUrl={drama.posterOriginalUrl}
+                      title={drama.title}
+                      widthHint={320}
+                    />
                   </div>
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2 text-[11px]">
@@ -1991,22 +2020,13 @@ export const ListingScreen: React.FC<ListingScreenProps> = ({
                   onClick={() => onDetails(item)}
                   className="group relative rounded-2xl dm-card dm-card-hover overflow-hidden cursor-pointer flex flex-col"
                 >
-                  <div className="relative aspect-[2/3] bg-[radial-gradient(ellipse_at_top,#162C54_0%,#0B172E_60%,#060D1A_100%)] overflow-hidden">
-                    {item.posterUrl ? (
-                      <img
-                        src={buildResponsiveMediaUrl(item.posterUrl, 360)}
-                        alt={item.title}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        className="relative h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
-                      />
-                    ) : (
-                      <div className="h-full w-full flex items-center justify-center">
-                        <Tv className="h-7 w-7 text-[#38BDF8]" />
-                      </div>
-                    )}
-                    <div className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-[#060D1A] via-[#060D1A]/75 to-transparent" />
+                  <StandardPoster
+                    posterUrl={item.posterUrl}
+                    originalPosterUrl={item.posterOriginalUrl}
+                    title={item.title}
+                    widthHint={480}
+                  >
+                    <div className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-[#060D1A] via-[#060D1A]/75 to-transparent pointer-events-none" />
                     <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-[#060D1A]/85 border border-[#0EA5E9]/60 font-mono font-bold text-xs text-[#38BDF8] tabular-nums">
                       #{idx + 1}
                     </span>
@@ -2019,7 +2039,7 @@ export const ListingScreen: React.FC<ListingScreenProps> = ({
                         {viewsStr ? ` · ${viewsStr}` : ''}
                       </p>
                     </div>
-                  </div>
+                  </StandardPoster>
                 </div>
               );
             })}
@@ -2099,9 +2119,60 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
   const [selectedSeason, setSelectedSeason] = useState<number>(1);
   const [visibleEpCount, setVisibleEpCount] = useState<number>(30);
   const [castImageStages, setCastImageStages] = useState<Record<number, ImageLoadStage>>({});
+  const [activeActor, setActiveActor] = useState<{
+    person: ProfilePerson;
+    credits: MediaContent[];
+    relatedActors: ProfilePerson[];
+  } | null>(null);
+  const [actorLoading, setActorLoading] = useState(false);
+
+  const openActorByProfile = async (initial: ProfilePerson) => {
+    setActiveActor({ person: initial, credits: [], relatedActors: [] });
+    setActorLoading(true);
+    try {
+      const res = await apiFetch(`/api/people/${encodeURIComponent(initial.name)}`);
+      const json = await safeParseJson<{
+        ok?: boolean;
+        person?: ProfilePerson;
+        credits?: MediaContent[];
+        relatedActors?: ProfilePerson[];
+      }>(res);
+      if (json.ok && json.data?.person) {
+        setActiveActor({
+          person: {
+            ...initial,
+            ...json.data.person,
+            photoUrl: json.data.person.photoUrl || initial.photoUrl,
+          },
+          credits: json.data.credits || [],
+          relatedActors: json.data.relatedActors || [],
+        });
+      }
+    } catch {
+      // Keep header info visible
+    } finally {
+      setActorLoading(false);
+    }
+  };
+
+  const openActorFromDetails = async (member: MediaContent['cast'][number]) => {
+    await openActorByProfile({
+      actorId: member.actorId,
+      name: member.name,
+      roles: member.role ? [member.role] : [],
+      photoUrl: member.imageUrl,
+      bio: member.bio,
+      imageSource: member.imageSource,
+      imageAttribution: member.imageAttribution,
+      imageRights: member.imageRights,
+      wikidataId: member.wikidataId,
+      imdbId: member.imdbId,
+    });
+  };
 
   useEffect(() => {
     setCastImageStages({});
+    setActiveActor(null);
     setSelectedSeason(1);
     setVisibleEpCount(30);
     setActiveTab(item.type === 'drama' || item.type === 'ost' ? 'episodes' : 'cast');
@@ -2158,6 +2229,14 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
             loading="eager"
             decoding="async"
             referrerPolicy="no-referrer"
+            onError={(e) => {
+              const img = e.currentTarget;
+              const rawFallback = item.backdropUrl || item.posterUrl;
+              if (rawFallback && img.src !== rawFallback && !img.dataset.fallbackApplied) {
+                img.dataset.fallbackApplied = '1';
+                img.src = rawFallback;
+              }
+            }}
             className={
               item.backdropUrl && item.backdropUrl !== item.posterUrl
                 ? 'absolute inset-0 h-full w-full object-cover object-[50%_18%] opacity-45'
@@ -2168,27 +2247,23 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
         <div className="absolute inset-0 bg-gradient-to-t from-[#060D1A] via-[#060D1A]/85 to-[#060D1A]/45" />
 
         <div className="relative z-10 flex flex-col md:flex-row gap-6 items-start">
-          <div className="w-28 sm:w-36 aspect-[2/3] rounded-2xl overflow-hidden bg-[radial-gradient(ellipse_at_top,#162C54_0%,#0B172E_60%,#060D1A_100%)] border border-white/15 shadow-[0_12px_32px_rgba(0,0,0,0.75)] shrink-0 relative">
-            {item.posterUrl ? (
-              <img
-                src={buildResponsiveMediaUrl(item.posterUrl, 480)}
-                alt={displayTitle}
-                decoding="async"
-                referrerPolicy="no-referrer"
-                className="relative h-full w-full object-contain"
-              />
-            ) : (
-              <div className="h-full w-full flex items-center justify-center">
-                <Tv className="h-8 w-8 text-[#38BDF8]" />
-              </div>
-            )}
+          <div className="w-28 sm:w-36 rounded-2xl overflow-hidden border border-white/15 shadow-[0_12px_32px_rgba(0,0,0,0.75)] shrink-0 relative">
+            <StandardPoster
+              posterUrl={item.posterUrl}
+              originalPosterUrl={item.posterOriginalUrl}
+              title={displayTitle}
+              widthHint={480}
+              priority
+            />
           </div>
 
           <div className="flex-1 space-y-4">
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-2 text-xs text-[#C0C7C4]">
                 <span className="text-[#38BDF8] font-bold uppercase tracking-wider">
-                  {t.statuses[item.releaseStatus] || t.statuses.on_air}
+                  {item.type === 'movie' && item.releaseStatus === 'finished'
+                    ? t.statuses.released
+                    : t.statuses[item.releaseStatus] || t.statuses.on_air}
                 </span>
                 {item.channelOrStudio && (
                   <>
@@ -2204,12 +2279,22 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
                     <span className="tabular-nums">{item.durationMinutes} min</span>
                   </>
                 )}
-                {item.releaseStatus === 'on_air' && item.broadcastSchedule && (
+                {item.broadcastSchedule && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-1 text-[#38BDF8] font-medium">
+                    <span
+                      className={`inline-flex items-center gap-1 font-medium ${
+                        item.releaseStatus === 'on_air' ? 'text-[#38BDF8]' : 'text-[#9FB4CC]'
+                      }`}
+                    >
                       <Clock className="h-3.5 w-3.5" />
-                      <span>{item.broadcastSchedule}</span>
+                      <span>
+                        {item.releaseStatus === 'finished'
+                          ? item.type === 'movie'
+                            ? `Released: ${item.broadcastSchedule}${/pkt/i.test(item.broadcastSchedule) ? '' : ' PKT'}`
+                            : `Aired: ${item.broadcastSchedule}${/pkt/i.test(item.broadcastSchedule) ? '' : ' PKT'} (Completed)`
+                          : `${item.broadcastSchedule}${/pkt/i.test(item.broadcastSchedule) ? '' : ' PKT'}`}
+                      </span>
                     </span>
                   </>
                 )}
@@ -2500,11 +2585,13 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
                   .join('')
                   .toUpperCase();
                 return (
-                  <div
+                  <button
                     key={`${member.name}_${idx}`}
-                    className="min-w-[190px] md:min-w-0 flex items-center gap-3 p-3 rounded-2xl dm-card shrink-0"
+                    type="button"
+                    onClick={() => void openActorFromDetails(member)}
+                    className="group min-w-[190px] md:min-w-0 flex items-center gap-3 p-3 rounded-2xl dm-card hover:border-[#19BDF2]/60 shrink-0 text-left cursor-pointer transition-colors"
                   >
-                    <div className="h-14 w-14 rounded-xl bg-[#0EA5E9]/15 border border-[#0EA5E9]/40 overflow-hidden flex items-center justify-center shrink-0">
+                    <div className="h-14 w-14 rounded-xl bg-[#0EA5E9]/15 border border-[#0EA5E9]/40 group-hover:border-[#19BDF2] overflow-hidden flex items-center justify-center shrink-0 transition-colors">
                       {resolvedSrc ? (
                         <img
                           src={resolvedSrc}
@@ -2527,16 +2614,27 @@ export const DetailsScreen: React.FC<DetailsScreenProps> = ({
                       )}
                     </div>
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-white truncate">{member.name}</p>
+                      <p className="text-sm font-bold text-white group-hover:text-[#38BDF8] truncate transition-colors">
+                        {member.name}
+                      </p>
                       {member.role && (
                         <p className="text-xs text-[#C0C7C4] truncate">{member.role}</p>
                       )}
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
           )}
+          <ActorProfileModal
+            person={activeActor?.person || null}
+            credits={activeActor?.credits || []}
+            relatedActors={activeActor?.relatedActors || []}
+            loading={actorLoading}
+            onClose={() => setActiveActor(null)}
+            onSelectProject={onSelectRelated}
+            onSelectPerson={(rel) => void openActorByProfile(rel)}
+          />
         </div>
       )}
 
@@ -2991,19 +3089,30 @@ export const OstScreen: React.FC<{
 
   const ostItems = useMemo(() => content.filter((c) => c.type === 'ost'), [content]);
 
+  const normalizeOstChannel = (raw?: string): string => {
+    const s = (raw || '').trim();
+    if (/geo/i.test(s)) return 'Geo Entertainment';
+    if (/green/i.test(s)) return 'Green Entertainment';
+    if (/ary/i.test(s)) return 'ARY Digital';
+    if (/hum/i.test(s)) return 'HUM TV';
+    return s || 'Other Channels';
+  };
+
   const channels = useMemo(() => {
-    const set = new Set<string>();
-    for (const o of ostItems) {
-      if (o.channelOrStudio?.trim()) set.add(o.channelOrStudio.trim());
+    const core = ['Geo Entertainment', 'Green Entertainment', 'ARY Digital', 'HUM TV'];
+    const present = new Set<string>(ostItems.map((o) => normalizeOstChannel(o.channelOrStudio)));
+    const ordered = core.filter((c) => present.has(c));
+    for (const ch of present) {
+      if (!ordered.includes(ch)) ordered.push(ch);
     }
-    return Array.from(set);
+    return ordered;
   }, [ostItems]);
 
   const filtered = useMemo(
     () =>
       selectedChannel === 'all'
         ? ostItems
-        : ostItems.filter((o) => (o.channelOrStudio || '').trim() === selectedChannel),
+        : ostItems.filter((o) => normalizeOstChannel(o.channelOrStudio) === selectedChannel),
     [ostItems, selectedChannel]
   );
 
@@ -3015,7 +3124,7 @@ export const OstScreen: React.FC<{
             {t.sections.ostSection}
           </h1>
           <p className="text-sm text-[#C0C7C4]">
-            Official drama OST soundtracks and OST playlists organized separately from drama episodes and movies.
+            Complete channel-based OST library organized by Geo Entertainment, Green Entertainment, ARY Digital, and HUM TV.
           </p>
         </div>
 
@@ -3057,16 +3166,7 @@ export const OstScreen: React.FC<{
         <div className="space-y-8">
           {Array.from(
             filtered.reduce((map, ost) => {
-              const raw = (ost.channelOrStudio || 'Official OSTs').trim();
-              const label = /geo/i.test(raw)
-                ? 'Geo TV OSTs'
-                : /green/i.test(raw)
-                  ? 'Green Entertainment OSTs'
-                  : /hum/i.test(raw)
-                    ? 'Hum TV OSTs'
-                    : /ary/i.test(raw)
-                      ? 'ARY Digital OSTs'
-                      : `${raw} OSTs`;
+              const label = `${normalizeOstChannel(ost.channelOrStudio)} OSTs`;
               const arr = map.get(label);
               if (arr) arr.push(ost);
               else map.set(label, [ost]);
@@ -3475,11 +3575,20 @@ export const LiveChannelsScreen: React.FC<{
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
           {filtered.map((ch) => {
             const hasStream = Boolean(ch.streamSource?.url && ch.streamSource.kind !== 'none');
-            return (
+                const isOwnLive = ch.id === 'ch_dastaan_live';
+                return (
               <div
                 key={ch.id}
-                className="rounded-3xl dm-card dm-card-hover p-5 flex flex-col items-center text-center justify-between gap-4"
+                className={`rounded-3xl dm-card dm-card-hover p-5 flex flex-col items-center text-center justify-between gap-4 relative ${
+                  isOwnLive ? 'border border-[#19BDF2]/60 bg-[#0A203D]/70 shadow-[0_0_24px_rgba(25,189,242,0.16)]' : ''
+                }`}
               >
+                {ch.isLive && (
+                  <span className="absolute top-3 right-3 px-2 py-0.5 rounded-md bg-rose-600/90 text-white text-[10px] font-bold tracking-wider uppercase inline-flex items-center gap-1 shadow">
+                    <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                    LIVE
+                  </span>
+                )}
                 <div className="h-24 w-full rounded-2xl bg-[#060D1A]/85 border border-white/10 flex items-center justify-center overflow-hidden p-3">
                   {ch.logoUrl ? (
                     <img

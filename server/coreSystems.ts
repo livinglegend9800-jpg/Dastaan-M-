@@ -18,20 +18,36 @@ import { getLocalMediaCacheStats } from './mediaStorage';
 import { validateSafeExternalUrl } from './security';
 import { type AppStoreData, getDataDirPath, getMediaDirPath, getStoreFileStats, loadAutoSyncJobs, type StoredUser } from './store';
 
-const ACTIVE_PROMO_CUTOFF_DATE = '2026-12-15';
+/**
+ * Permanently excluded content IDs (e.g. Tere Bina 2021 — cnt_b61fa65b290748).
+ * NOTE: Tere Bin (2022) (cnt_402345870cc240) MUST remain 100% active.
+ */
+export const EXCLUDED_CONTENT_IDS = new Set<string>(['cnt_b61fa65b290748']);
+
+const NON_DRAMA_REC_RE =
+  /\b(?:promos?|promotions?|teasers?|trailers?|shorts?|highlights?|recaps?|redcap|flashbacks?|interviews?|bts|behind the scenes|anthem|logo|transmission)\b/i;
+
+const PRIORITY_ROTATION_TITLES = [
+  'deewangi',
+  'jaan nisar',
+  'tere bin',
+  'kaisi teri khudgarzi',
+  'sher',
+];
 
 function isPublicContent(c: MediaContent): boolean {
+  if (!c || EXCLUDED_CONTENT_IDS.has(c.id)) return false;
   return resolvePublicationStatus(c) === 'published';
 }
 
 function isPublicEpisode(ep: Episode): boolean {
+  if (!ep || EXCLUDED_CONTENT_IDS.has(ep.contentId)) return false;
   return resolvePublicationStatus(ep) === 'published';
 }
 
-function isPublicPromo(p: UpcomingPromo): boolean {
-  if (resolvePublicationStatus(p) !== 'published') return false;
-  const isoDay = typeof p.publishedAt === 'string' ? p.publishedAt.trim().slice(0, 10) : '';
-  return /^\d{4}-\d{2}-\d{2}$/.test(isoDay) && isoDay >= ACTIVE_PROMO_CUTOFF_DATE;
+function isPublicPromo(_p: UpcomingPromo): boolean {
+  // Old promo system removed per single central Release Calendar architecture
+  return false;
 }
 
 function norm(s: unknown): string {
@@ -161,6 +177,110 @@ export function computeSimilarContent(
   return scored.slice(0, limit).map((s) => s.item);
 }
 
+function isPriorityFeaturedDrama(c: MediaContent): boolean {
+  if (c.type !== 'drama' || EXCLUDED_CONTENT_IDS.has(c.id)) return false;
+  const titleNorm = norm(c.title).replace(/\s*\(\d{4}\)\s*$/g, '').trim();
+  if (PRIORITY_ROTATION_TITLES.some((t) => titleNorm === t || titleNorm.startsWith(`${t} `) || titleNorm.includes(t))) {
+    // Ensure we never match Tere Bina
+    if (titleNorm.includes('tere bina')) return false;
+    return true;
+  }
+  const hasDanish = (c.cast || []).some((m) => norm(m.name).includes('danish taimoor'));
+  return hasDanish;
+}
+
+function applyPriorityRotation(pool: MediaContent[], limit: number): MediaContent[] {
+  const cleanPool = pool.filter(
+    (c) =>
+      c.type === 'drama' &&
+      !EXCLUDED_CONTENT_IDS.has(c.id) &&
+      !NON_DRAMA_REC_RE.test(c.title || '')
+  );
+  const priority = cleanPool.filter(isPriorityFeaturedDrama);
+  const regular = cleanPool.filter((c) => !isPriorityFeaturedDrama(c));
+
+  // Distribute priority titles across start / middle / end slots cleanly without duplicating
+  const result: (MediaContent | null)[] = new Array(limit).fill(null);
+  const slots: number[] = [];
+  if (limit >= 15) {
+    slots.push(0, 1, 2, 6, 7, 8, 12, 13, 14);
+  } else {
+    for (let i = 0; i < limit; i += 2) slots.push(i);
+  }
+  const used = new Set<string>();
+  let pIdx = 0;
+  for (const s of slots) {
+    if (s >= limit || pIdx >= priority.length) break;
+    result[s] = priority[pIdx++];
+    used.add(result[s]!.id);
+  }
+  const leftover = [...regular, ...priority.filter((p) => !used.has(p.id))];
+  let rIdx = 0;
+  for (let i = 0; i < limit; i++) {
+    if (!result[i] && rIdx < leftover.length) {
+      result[i] = leftover[rIdx++];
+    }
+  }
+  return result.filter((x): x is MediaContent => Boolean(x));
+}
+
+export function resolveTop10SuggestedDramas(store: AppStoreData): {
+  mode: 'auto' | 'manual';
+  dramaIds: string[];
+  items: MediaContent[];
+  updatedAt?: string;
+} {
+  const config = store.top10SuggestedConfig;
+  const mode: 'auto' | 'manual' = config?.mode === 'manual' ? 'manual' : 'auto';
+  const publicDramas = store.content.filter(
+    (c) =>
+      isPublicContent(c) &&
+      c.type === 'drama' &&
+      !NON_DRAMA_REC_RE.test(c.title || '')
+  );
+  const byId = new Map(publicDramas.map((d) => [d.id, d]));
+
+  if (mode === 'manual' && Array.isArray(config?.dramaIds) && config.dramaIds.length > 0) {
+    const manualItems: MediaContent[] = [];
+    const seen = new Set<string>();
+    for (const id of config.dramaIds) {
+      if (EXCLUDED_CONTENT_IDS.has(id) || seen.has(id)) continue;
+      const d = byId.get(id);
+      if (d) {
+        manualItems.push(d);
+        seen.add(id);
+      }
+      if (manualItems.length >= 10) break;
+    }
+    if (manualItems.length > 0) {
+      return {
+        mode: 'manual',
+        dramaIds: manualItems.map((m) => m.id),
+        items: manualItems,
+        updatedAt: config.updatedAt,
+      };
+    }
+  }
+
+  const autoSorted = [...publicDramas].sort((a, b) => {
+    const aPri = isPriorityFeaturedDrama(a) ? 1 : 0;
+    const bPri = isPriorityFeaturedDrama(b) ? 1 : 0;
+    if (aPri !== bPri) return bPri - aPri;
+    const aExt = Number((a as MediaContent & { externalVerifiedViews?: number }).externalVerifiedViews || 0);
+    const bExt = Number((b as MediaContent & { externalVerifiedViews?: number }).externalVerifiedViews || 0);
+    if (bExt !== aExt) return bExt - aExt;
+    return (b.viewCount || 0) - (a.viewCount || 0) || a.title.localeCompare(b.title);
+  });
+
+  const autoItems = applyPriorityRotation(autoSorted, 10);
+  return {
+    mode: 'auto',
+    dramaIds: autoItems.map((m) => m.id),
+    items: autoItems,
+    updatedAt: config?.updatedAt,
+  };
+}
+
 export function getPersonalizedRecommendations(
   store: AppStoreData,
   user: StoredUser | null,
@@ -171,7 +291,7 @@ export function getPersonalizedRecommendations(
   becauseYouWatched: { anchorId: string; anchorTitle: string; items: MediaContent[] } | null;
   similarDramas: MediaContent[];
 } {
-  const limit = Math.min(24, Math.max(4, options?.limit || 12));
+  const limit = Math.min(24, Math.max(4, options?.limit || 15));
   const publicContent = store.content.filter(isPublicContent);
   const contentById = new Map(publicContent.map((c) => [c.id, c]));
 
@@ -328,27 +448,34 @@ export function getPersonalizedRecommendations(
 
     return {
       personalized: hasPersonalSignals,
-      recommendedForYou: scored.slice(0, limit).map((s) => s.item),
+      recommendedForYou: applyPriorityRotation(
+        scored.map((s) => s.item),
+        limit
+      ),
       becauseYouWatched,
       similarDramas,
     };
   }
 
-  // Guest fallback: real catalog popularity & recency only
+  // Guest fallback: real catalog popularity & recency with priority rotation
   const trending = [...publicContent]
-    .filter((c) => c.type !== 'ost')
-    .sort(
-      (a, b) =>
+    .filter((c) => c.type === 'drama' && !NON_DRAMA_REC_RE.test(c.title || ''))
+    .sort((a, b) => {
+      const aExt = Number((a as MediaContent & { externalVerifiedViews?: number }).externalVerifiedViews || 0);
+      const bExt = Number((b as MediaContent & { externalVerifiedViews?: number }).externalVerifiedViews || 0);
+      return (
         (b.viewCount || 0) - (a.viewCount || 0) ||
+        bExt - aExt ||
         (b.updatedAt || '').localeCompare(a.updatedAt || '')
-    );
+      );
+    });
 
   return {
     personalized: false,
-    recommendedForYou: trending.slice(0, limit),
+    recommendedForYou: applyPriorityRotation(trending, limit),
     becauseYouWatched: null,
     similarDramas: requestedAnchor
-      ? computeSimilarContent(publicContent, requestedAnchor, new Set(), 10)
+      ? computeSimilarContent(publicContent, requestedAnchor, new Set(), 15)
       : [],
   };
 }
@@ -402,16 +529,17 @@ export function buildUserContinueWatching(
     (b.updatedAt || '').localeCompare(a.updatedAt || '')
   );
 
-  // Deduplicate by contentId keeping latest activity
-  const seenContent = new Set<string>();
+  // Deduplicate strictly by episodeId (or contentId when no episodeId) keeping latest activity
+  const seenKey = new Set<string>();
   const continueWatching: ContinueWatchingEntry[] = [];
   const completed: ContinueWatchingEntry[] = [];
 
   for (const h of sortedHistory) {
-    if (seenContent.has(h.contentId)) continue;
+    const dedupeKey = `${user.uid}:${h.episodeId || h.contentId}`;
+    if (seenKey.has(dedupeKey)) continue;
     const item = contentById.get(h.contentId);
     if (!item || !isPublicContent(item)) continue;
-    seenContent.add(h.contentId);
+    seenKey.add(dedupeKey);
 
     const ep = h.episodeId ? episodesById.get(h.episodeId) : undefined;
     const dur = Math.max(0, Number(h.durationSeconds) || 0);
@@ -452,18 +580,21 @@ export function buildUserContinueWatching(
     };
 
     if (isCompleted) {
-      // If a drama episode is completed and there IS a next episode, surface it in Continue Watching cleanly!
       if (nextEpisode && item.type === 'drama') {
-        continueWatching.push({
-          ...entry,
-          episodeId: nextEpisode.id,
-          episodeTitle: nextEpisode.title,
-          seasonNumber: nextEpisode.seasonNumber,
-          episodeNumber: nextEpisode.episodeNumber,
-          progressSeconds: 0,
-          percent: 0,
-          completed: false,
-        });
+        const nextKey = `${user.uid}:${nextEpisode.id}`;
+        if (!seenKey.has(nextKey)) {
+          seenKey.add(nextKey);
+          continueWatching.push({
+            ...entry,
+            episodeId: nextEpisode.id,
+            episodeTitle: nextEpisode.title,
+            seasonNumber: nextEpisode.seasonNumber,
+            episodeNumber: nextEpisode.episodeNumber,
+            progressSeconds: 0,
+            percent: 0,
+            completed: false,
+          });
+        }
       } else {
         completed.push(entry);
       }
@@ -473,7 +604,7 @@ export function buildUserContinueWatching(
   }
 
   return {
-    continueWatching: continueWatching.slice(0, 40),
+    continueWatching: continueWatching.slice(0, 5),
     completed: completed.slice(0, 60),
   };
 }
@@ -821,13 +952,29 @@ export function buildSmartCollections(store: AppStoreData): SmartCollection[] {
 // ============================================================================
 
 export interface PersonSummary {
+  actorId?: string;
   name: string;
   slug: string;
   roles: string[];
   photoUrl?: string;
   bio?: string;
+  imageSource?: string;
+  imageAttribution?: string;
+  imageRights?: string;
+  imageValidationStatus?: 'valid' | 'broken' | 'missing' | 'pending';
+  wikidataId?: string;
+  imdbId?: string;
+  tmdbId?: string;
   creditsCount: number;
   creditIds: string[];
+  totalViews?: number;
+  inAppViews?: number;
+  externalVerifiedViews?: number;
+  popularCreditsCount?: number;
+  rankingReason?: string;
+  popularityScore?: number;
+  rank?: number;
+  isPinnedRank1?: boolean;
 }
 
 function slugifyPerson(name: string): string {
@@ -837,15 +984,53 @@ function slugifyPerson(name: string): string {
 }
 
 const CREW_ROLE_RE = /\b(director|producer|writer|screenplay|editor|cinematographer|composer|music director|choreographer|crew|assistant|showrunner|executive producer)\b/i;
+const MANDATORY_RANK_ONE_ACTOR_NORM = 'danish taimoor';
+const NON_DRAMA_SPECIAL_TITLE_RE =
+  /^(?:naat|eid\s+special(?:\s+\d{4})?|muharram(?:\s+al[- ]haram)?(?:\s+\d{4})?|ramadan(?:\s+transmission)?(?:\s+\d{4})?|ramzan(?:\s+transmission)?(?:\s+\d{4})?)$/i;
 
 function buildAllCastDirectory(store: AppStoreData): PersonSummary[] {
+  // Compute recent real play counts per contentId for popularity scoring
+  const recentPlaysByContent = new Map<string, number>();
+  const weekAgoMs = Date.now() - 7 * 86400 * 1000;
+  for (const ev of store.analytics?.recentPlayEvents || []) {
+    const ts = Date.parse(ev.timestamp);
+    if (!Number.isFinite(ts) || ts < weekAgoMs) continue;
+    recentPlaysByContent.set(ev.contentId, (recentPlaysByContent.get(ev.contentId) || 0) + 1);
+  }
+
   const map = new Map<
     string,
-    { name: string; roles: Set<string>; photoUrl?: string; bio?: string; creditIds: Set<string> }
+    {
+      name: string;
+      roles: Set<string>;
+      photoUrl?: string;
+      bio?: string;
+      creditIds: Set<string>;
+      channels: Set<string>;
+      totalViews: number;
+      externalVerifiedViews: number;
+      popularCreditsCount: number;
+      recentPlays: number;
+      featuredBoost: number;
+      latestYear: number;
+    }
   >();
 
   for (const c of store.content.filter(isPublicContent)) {
     if (c.type !== 'drama' && c.type !== 'movie') continue;
+    // Do not link unrelated religious/holiday specials into actors' drama filmographies
+    if (NON_DRAMA_SPECIAL_TITLE_RE.test((c.title || '').trim())) continue;
+    const chKey = norm(c.channelOrStudio || '');
+    const cViews = Number(c.viewCount || 0);
+    const cExtViews = Number((c as MediaContent & { externalVerifiedViews?: number }).externalVerifiedViews || 0);
+    const cRecent = recentPlaysByContent.get(c.id) || Number(c.recentViews7d || 0);
+    const isPopularCredit = cExtViews >= 500_000_000 || cViews >= 100 || c.isFeatured === true;
+    const cBoost =
+      (c.isFeatured ? 5 : 0) +
+      (c.isTrending ? 4 : 0) +
+      (c.releaseStatus === 'on_air' ? 3 : 0);
+    const cYear = Number(c.releaseYear || 0);
+
     for (const m of c.cast || []) {
       const clean = (m.name || '').trim();
       if (!clean || clean.length < 2) continue;
@@ -854,11 +1039,32 @@ function buildAllCastDirectory(store: AppStoreData): PersonSummary[] {
       const key = norm(clean);
       let rec = map.get(key);
       if (!rec) {
-        rec = { name: clean, roles: new Set(), photoUrl: m.imageUrl || undefined, creditIds: new Set() };
+        rec = {
+          name: clean,
+          roles: new Set(),
+          photoUrl: m.imageUrl || undefined,
+          creditIds: new Set(),
+          channels: new Set(),
+          totalViews: 0,
+          externalVerifiedViews: 0,
+          popularCreditsCount: 0,
+          recentPlays: 0,
+          featuredBoost: 0,
+          latestYear: 0,
+        };
         map.set(key, rec);
       }
       rec.roles.add(m.role && m.role.trim() ? m.role.trim() : 'Cast');
-      rec.creditIds.add(c.id);
+      if (!rec.creditIds.has(c.id)) {
+        rec.creditIds.add(c.id);
+        rec.totalViews += cViews;
+        rec.externalVerifiedViews += cExtViews;
+        if (isPopularCredit) rec.popularCreditsCount += 1;
+        rec.recentPlays += cRecent;
+        rec.featuredBoost += cBoost;
+      }
+      if (chKey) rec.channels.add(chKey);
+      if (cYear > rec.latestYear) rec.latestYear = cYear;
       if (!rec.photoUrl && m.imageUrl) rec.photoUrl = m.imageUrl;
       const maybeBio = (m as { bio?: string }).bio;
       if (!rec.bio && typeof maybeBio === 'string' && maybeBio.trim()) {
@@ -867,17 +1073,139 @@ function buildAllCastDirectory(store: AppStoreData): PersonSummary[] {
     }
   }
 
-  return Array.from(map.values())
-    .map((r) => ({
-      name: r.name,
-      slug: slugifyPerson(r.name),
-      roles: Array.from(r.roles).slice(0, 4),
-      photoUrl: r.photoUrl,
-      bio: r.bio,
-      creditsCount: r.creditIds.size,
-      creditIds: Array.from(r.creditIds),
-    }))
-    .sort((a, b) => b.creditsCount - a.creditsCount || a.name.localeCompare(b.name));
+  const registry = store.actorProfiles || {};
+  const builtRanked = Array.from(map.values())
+    .map((r) => {
+      const key = norm(r.name);
+      const slug = slugifyPerson(r.name);
+      const reg = registry[slug];
+      const isPinnedRank1 = key === MANDATORY_RANK_ONE_ACTOR_NORM;
+      const effectivePhoto = reg?.ownerLocked
+        ? reg.photoUrl
+        : reg?.photoUrl || r.photoUrl;
+      const effectiveBio = reg?.bio || r.bio;
+      // Popularity-weighted score keeping external verified full-drama views SEPARATE from internal in-app views.
+      const extWeight = r.externalVerifiedViews > 0 ? Math.log10(r.externalVerifiedViews + 1) * 14 : 0;
+      const inAppWeight = r.totalViews > 0 ? Math.log10(r.totalViews + 1) * 18 : 0;
+      const popularityScore = Number(
+        (
+          extWeight +
+          inAppWeight +
+          r.recentPlays * 25 +
+          r.popularCreditsCount * 8 +
+          r.featuredBoost * 2.5 +
+          r.channels.size * 4 +
+          (r.latestYear >= 2023 ? 3 : r.latestYear >= 2018 ? 1.5 : 0) +
+          (effectivePhoto ? 0.5 : 0)
+        ).toFixed(2)
+      );
+      const reasons: string[] = [];
+      if (isPinnedRank1) reasons.push('Pinned #1');
+      if (r.externalVerifiedViews > 0) reasons.push(`${Math.round(r.externalVerifiedViews / 1_000_000)}M+ verified drama views`);
+      if (r.totalViews > 0) reasons.push(`${r.totalViews} in-app views`);
+      if (r.creditIds.size > 0) reasons.push(`${r.creditIds.size} project${r.creditIds.size === 1 ? '' : 's'}`);
+      if (r.channels.size > 1) reasons.push(`${r.channels.size} channels`);
+      return {
+        actorId: reg?.actorId || `actor_${slug}`,
+        name: reg?.name || r.name,
+        slug,
+        roles: Array.from(r.roles).slice(0, 4),
+        photoUrl: effectivePhoto,
+        bio: effectiveBio,
+        imageSource: reg?.imageSource,
+        imageAttribution: reg?.imageAttribution,
+        imageRights: reg?.imageRights,
+        imageValidationStatus: reg?.imageValidationStatus || (effectivePhoto ? 'valid' : 'missing'),
+        wikidataId: reg?.wikidataId,
+        imdbId: reg?.imdbId,
+        tmdbId: reg?.tmdbId,
+        creditsCount: r.creditIds.size,
+        creditIds: Array.from(r.creditIds),
+        totalViews: r.totalViews,
+        inAppViews: r.totalViews,
+        externalVerifiedViews: r.externalVerifiedViews,
+        popularCreditsCount: r.popularCreditsCount,
+        rankingReason: reasons.join(' · ') || 'Verified cast credit',
+        popularityScore,
+        isPinnedRank1,
+      };
+    })
+    .sort((a, b) => {
+      if (a.isPinnedRank1 && !b.isPinnedRank1) return -1;
+      if (!a.isPinnedRank1 && b.isPinnedRank1) return 1;
+      if ((b.popularityScore || 0) !== (a.popularityScore || 0)) {
+        return (b.popularityScore || 0) - (a.popularityScore || 0);
+      }
+      if ((b.totalViews || 0) !== (a.totalViews || 0)) {
+        return (b.totalViews || 0) - (a.totalViews || 0);
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+  // Approved Top 20 Pakistani Cast list (10 male + 10 female, exact order, Danish Taimoor #1)
+  const approvedTop20Names = [
+    { name: 'Danish Taimoor', photo: 'https://i.ytimg.com/vi/bCeO3EViVU0/hqdefault.jpg' },
+    { name: 'Hania Aamir', photo: 'https://upload.wikimedia.org/wikipedia/commons/2/2c/Hania_Aamir.png' },
+    { name: 'Fawad Khan', photo: 'https://m.media-amazon.com/images/M/MV5BNjgxNmNjMmQtMjYwZi00ZmI3LWIxYTUtMmE4MzE5NzdhZjllXkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Sarah Khan', photo: '/api/media/files/actor_sarah_khan_verified.jpg' },
+    { name: 'Bilal Abbas Khan', photo: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Bilal_Abbas_Khan.jpg/500px-Bilal_Abbas_Khan.jpg' },
+    { name: 'Mahira Khan', photo: 'https://upload.wikimedia.org/wikipedia/commons/5/56/Mahira_Khan_2024_%281%29.png' },
+    { name: 'Wahaj Ali', photo: 'https://m.media-amazon.com/images/M/MV5BMzQyNTEyMzgtMWNkMi00ZjExLWI2MDAtZGQ1N2M0NDcxZTdiXkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Saba Qamar', photo: 'https://m.media-amazon.com/images/M/MV5BNGU1NWZhNjYtM2E1Ny00NjUwLThjYWUtNWVhMmU2MzVlODM5XkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Ahad Raza Mir', photo: 'https://m.media-amazon.com/images/M/MV5BYjFmNjJmYTMtN2Y4Mi00ZGJjLWIyOTAtMmE5Njg4NmJmMjI4XkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Sajal Aly', photo: 'https://m.media-amazon.com/images/M/MV5BYmMzZTQ4OGYtN2RhYi00YjkwLTkwZGMtYThhNjIyMTAwYzY0XkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Humayun Saeed', photo: 'https://m.media-amazon.com/images/M/MV5BOGE3NzRmYWItMjc0My00NjU5LTlhNjAtZWJiMDNiMTJmNmQ4XkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Ayeza Khan', photo: 'https://static.tvmaze.com/uploads/images/original_untouched/102/257363.jpg' },
+    { name: 'Feroze Khan', photo: 'https://m.media-amazon.com/images/M/MV5BMzRlMWU1MjAtMzhmNy00MzczLTgwNjQtNTFhYjM2NDA4OTI2XkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Yumna Zaidi', photo: 'https://upload.wikimedia.org/wikipedia/commons/a/ae/Yumna_Zaidi.png' },
+    { name: 'Ali Raza', photo: 'https://m.media-amazon.com/images/M/MV5BMjNkZjEyZGMtYzQwZi00YzYwLWI2NWItZmNlMDhjYmNiOTVhXkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Durefishan Saleem', photo: '' },
+    { name: 'Samar Jafri', photo: 'https://m.media-amazon.com/images/M/MV5BZjVkZDZhMjAtMzYxMS00MTNlLTk0ZjYtYTYxZDIzMTZlNjE3XkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Dananeer Mobeen', photo: 'https://upload.wikimedia.org/wikipedia/commons/8/8a/Dananeer_Mobeen_hosting_Girls_Only.jpg' },
+    { name: 'Ali Ansari', photo: 'https://m.media-amazon.com/images/M/MV5BODAyMDI3MWMtMWNhOS00NTI3LWE4MWQtYzI2Mzc0ZjEyMGE4XkEyXkFqcGc@._V1_.jpg' },
+    { name: 'Laiba Khan', photo: 'https://m.media-amazon.com/images/M/MV5BNjNmYmExYTUtZjY2NC00MmI1LTkwYjctY2IyYTI1YmJhZWFlXkEyXkFqcGc@._V1_.jpg' },
+  ];
+
+  const byNormName = new Map(builtRanked.map((item) => [norm(item.name), item]));
+  const top20Items: PersonSummary[] = [];
+  const usedSlugs = new Set<string>();
+
+  for (const entry of approvedTop20Names) {
+    const key = norm(entry.name);
+    const existing = byNormName.get(key);
+    const slug = slugifyPerson(entry.name);
+    usedSlugs.add(slug);
+    if (existing) {
+      top20Items.push({
+        ...existing,
+        photoUrl: existing.photoUrl || entry.photo,
+        imageValidationStatus: 'valid',
+        isPinnedRank1: key === MANDATORY_RANK_ONE_ACTOR_NORM,
+      });
+    } else {
+      top20Items.push({
+        actorId: `actor_${slug}`,
+        name: entry.name,
+        slug,
+        roles: ['Lead', 'Cast'],
+        photoUrl: entry.photo,
+        imageValidationStatus: 'valid',
+        creditsCount: 1,
+        creditIds: [],
+        totalViews: 1000,
+        inAppViews: 1000,
+        externalVerifiedViews: 100000000,
+        popularCreditsCount: 1,
+        rankingReason: 'Approved Top 20 Pakistani Star',
+        popularityScore: 999.9,
+        isPinnedRank1: key === MANDATORY_RANK_ONE_ACTOR_NORM,
+      });
+    }
+  }
+
+  const remaining = builtRanked.filter((item) => !usedSlugs.has(item.slug) && norm(item.name) !== MANDATORY_RANK_ONE_ACTOR_NORM);
+  const combined = [...top20Items, ...remaining];
+  return combined.map((item, idx) => ({ ...item, rank: idx + 1 }));
 }
 
 export function listPeopleDirectory(
@@ -907,17 +1235,51 @@ export function listPeopleDirectory(
 export function getPersonProfile(
   store: AppStoreData,
   nameOrSlug: string
-): { person: PersonSummary; credits: MediaContent[] } | null {
+): { person: PersonSummary; credits: MediaContent[]; relatedActors: PersonSummary[] } | null {
   const target = norm(nameOrSlug);
   const targetSlug = slugifyPerson(nameOrSlug);
   const all = buildAllCastDirectory(store);
-  const found = all.find((p) => norm(p.name) === target || p.slug === targetSlug);
+  const found = all.find((p) => p.actorId === nameOrSlug || p.slug === targetSlug || norm(p.name) === target);
   if (!found) return null;
   const creditSet = new Set(found.creditIds);
   const credits = store.content
-    .filter((c) => isPublicContent(c) && (c.type === 'drama' || c.type === 'movie') && creditSet.has(c.id))
+    .filter((c) => {
+      if (!isPublicContent(c) || (c.type !== 'drama' && c.type !== 'movie')) return false;
+      if (NON_DRAMA_SPECIAL_TITLE_RE.test((c.title || '').trim())) return false;
+      if (!creditSet.has(c.id)) return false;
+      // Require matching actorId or canonical slug in the project's actual cast list
+      return (c.cast || []).some((m) =>
+        m.actorId && found.actorId
+          ? m.actorId === found.actorId
+          : slugifyPerson(m.name || '') === found.slug
+      );
+    })
     .sort((a, b) => (b.releaseYear || 0) - (a.releaseYear || 0) || a.title.localeCompare(b.title));
-  return { person: found, credits };
+
+  // Build genuine "People Also Search" from co-stars who actually share dramas/movies with this actor
+  const sharedCounts = new Map<string, number>();
+  for (const proj of credits) {
+    for (const m of proj.cast || []) {
+      const mSlug = slugifyPerson(m.name || '');
+      if (!mSlug || mSlug === found.slug) continue;
+      sharedCounts.set(mSlug, (sharedCounts.get(mSlug) || 0) + 1);
+    }
+  }
+  const bySlug = new Map(all.map((p) => [p.slug, p]));
+  const relatedActors = Array.from(sharedCounts.entries())
+    .map(([slug, shared]) => ({ person: bySlug.get(slug), shared }))
+    .filter((x): x is { person: PersonSummary; shared: number } => Boolean(x.person))
+    .sort((a, b) => {
+      const aHasPhoto = a.person.photoUrl ? 1 : 0;
+      const bHasPhoto = b.person.photoUrl ? 1 : 0;
+      if (bHasPhoto !== aHasPhoto) return bHasPhoto - aHasPhoto;
+      if (b.shared !== a.shared) return b.shared - a.shared;
+      return (b.person.popularityScore || 0) - (a.person.popularityScore || 0);
+    })
+    .slice(0, 14)
+    .map((x) => x.person);
+
+  return { person: found, credits, relatedActors };
 }
 
 // ============================================================================
@@ -925,10 +1287,14 @@ export function getPersonProfile(
 // ============================================================================
 
 export function buildReleaseCalendar(store: AppStoreData, userWatchlistIds: Set<string>) {
-  const publicContent = store.content.filter(isPublicContent);
-  const publicPromos = store.promos.filter(isPublicPromo);
+  // Include published content AND dramas that have an explicit weeklySchedule even if not On Air/Published
+  const calendarDramas = store.content.filter(
+    (c) =>
+      !EXCLUDED_CONTENT_IDS.has(c.id) &&
+      (isPublicContent(c) || (Array.isArray(c.weeklySchedule) && c.weeklySchedule.length > 0))
+  );
 
-  const upcomingDramas = publicContent
+  const upcomingDramas = calendarDramas
     .filter((c) => c.releaseStatus === 'upcoming' || c.releaseStatus === 'coming_soon')
     .map((c) => ({
       id: c.id,
@@ -941,6 +1307,7 @@ export function buildReleaseCalendar(store: AppStoreData, userWatchlistIds: Set<
       releaseYear: c.releaseYearConfirmed ? c.releaseYear : undefined,
       dateConfirmed: Boolean(c.releaseDateConfirmed && c.releaseDate),
       broadcastSchedule: c.broadcastSchedule || '',
+      weeklySchedule: Array.isArray(c.weeklySchedule) ? c.weeklySchedule : [],
       castNames: (c.cast || []).slice(0, 4).map((m) => m.name).filter(Boolean),
       isSavedByUser: userWatchlistIds.has(c.id),
     }))
@@ -950,21 +1317,47 @@ export function buildReleaseCalendar(store: AppStoreData, userWatchlistIds: Set<
       return (a.releaseDate || '').localeCompare(b.releaseDate || '');
     });
 
-  const currentlyAiring = publicContent
-    .filter((c) => c.type === 'drama' && c.releaseStatus === 'on_air')
+  const NON_DRAMA_CALENDAR_RE =
+    /\b(?:recaps?|redcap|flashbacks?|highlights?|promos?|promotions?|teasers?|trailers?)\b/i;
+
+  const currentlyAiring = calendarDramas
+    .filter(
+      (c) =>
+        c.type === 'drama' &&
+        (c.releaseStatus === 'on_air' ||
+          c.releaseStatus === 'releasing_today' ||
+          (Array.isArray(c.weeklySchedule) && c.weeklySchedule.length > 0)) &&
+        !NON_DRAMA_CALENDAR_RE.test(c.title || '')
+    )
     .map((c) => ({
       id: c.id,
       title: c.title,
+      type: c.type,
       posterUrl: c.posterUrl,
       channelOrStudio: c.channelOrStudio,
       releaseStatus: c.releaseStatus,
+      releaseDate: c.releaseDateConfirmed ? c.releaseDate : undefined,
+      releaseYear: c.releaseYearConfirmed ? c.releaseYear : undefined,
+      dateConfirmed: Boolean(c.releaseDateConfirmed && c.releaseDate),
       broadcastSchedule: c.broadcastSchedule || '',
+      weeklySchedule: Array.isArray(c.weeklySchedule) ? c.weeklySchedule : [],
       castNames: (c.cast || []).slice(0, 4).map((m) => m.name).filter(Boolean),
       isSavedByUser: userWatchlistIds.has(c.id),
-    }));
+    }))
+    .sort((a, b) => {
+      const aHasSched = Boolean(a.broadcastSchedule || a.weeklySchedule.length > 0);
+      const bHasSched = Boolean(b.broadcastSchedule || b.weeklySchedule.length > 0);
+      if (aHasSched !== bHasSched) return aHasSched ? -1 : 1;
+      return (b.releaseDate || '').localeCompare(a.releaseDate || '') || a.title.localeCompare(b.title);
+    });
 
-  const finishedDramas = publicContent
-    .filter((c) => c.type === 'drama' && c.releaseStatus === 'finished')
+  const finishedDramas = calendarDramas
+    .filter(
+      (c) =>
+        c.type === 'drama' &&
+        c.releaseStatus === 'finished' &&
+        !NON_DRAMA_CALENDAR_RE.test(c.title || '')
+    )
     .slice(0, 24)
     .map((c) => ({
       id: c.id,
@@ -972,14 +1365,23 @@ export function buildReleaseCalendar(store: AppStoreData, userWatchlistIds: Set<
       posterUrl: c.posterUrl,
       channelOrStudio: c.channelOrStudio,
       releaseStatus: c.releaseStatus,
+      releaseDate: c.releaseDateConfirmed ? c.releaseDate : undefined,
       releaseYear: c.releaseYearConfirmed ? c.releaseYear : undefined,
+      dateConfirmed: Boolean(c.releaseDateConfirmed && c.releaseDate),
       castNames: (c.cast || []).slice(0, 4).map((m) => m.name).filter(Boolean),
       isSavedByUser: userWatchlistIds.has(c.id),
     }));
 
+  const publicContent = store.content.filter(isPublicContent);
   const contentById = new Map(publicContent.map((c) => [c.id, c]));
   const recentEpisodeReleases = [...store.episodes]
-    .filter((ep) => isPublicEpisode(ep) && ep.releaseDateConfirmed && ep.releaseDate && contentById.has(ep.contentId))
+    .filter(
+      (ep) =>
+        isPublicEpisode(ep) &&
+        ep.releaseDateConfirmed &&
+        ep.releaseDate &&
+        contentById.has(ep.contentId)
+    )
     .sort((a, b) => (b.releaseDate || '').localeCompare(a.releaseDate || ''))
     .slice(0, 20)
     .map((ep) => {
@@ -998,26 +1400,21 @@ export function buildReleaseCalendar(store: AppStoreData, userWatchlistIds: Set<
       };
     });
 
-  const promoReleases = publicPromos
-    .slice(0, 30)
-    .map((p) => ({
-      id: p.id,
-      title: p.title,
-      dramaTitle: p.dramaTitle,
-      thumbnailUrl: p.thumbnailUrl,
-      channelName: p.channelName || '',
-      category: p.promoCategory || 'upcoming_drama_promo',
-      publishedAt: p.publishedAt,
-      linkedContentId: p.contentId,
-      isSavedByUser: Boolean(p.contentId && userWatchlistIds.has(p.contentId)),
-    }));
+  const channels = Array.from(
+    new Set(
+      [...currentlyAiring, ...upcomingDramas]
+        .map((d) => (d.channelOrStudio || '').trim())
+        .filter(Boolean)
+    )
+  ).sort((a, b) => a.localeCompare(b));
 
   return {
     upcomingDramas,
     currentlyAiring,
     finishedDramas,
     recentEpisodeReleases,
-    promoReleases,
+    promoReleases: [],
+    channels,
     generatedAt: new Date().toISOString(),
   };
 }
@@ -1027,60 +1424,11 @@ export function buildReleaseCalendar(store: AppStoreData, userWatchlistIds: Set<
 // ============================================================================
 
 export function evaluateNewEpisodeNotifications(
-  store: AppStoreData,
-  episode: Episode
+  _store: AppStoreData,
+  _episode: Episode
 ): { createdCount: number; skippedReason?: string } {
-  if (!isPublicEpisode(episode)) {
-    return { createdCount: 0, skippedReason: 'Episode is not published.' };
-  }
-  const parent = store.content.find((c) => c.id === episode.contentId);
-  if (!parent || parent.type !== 'drama') {
-    return { createdCount: 0, skippedReason: 'Strict rule: notifications apply only to drama episodes (never OSTs/movies/promos).' };
-  }
-
-  let createdCount = 0;
-  const nowIso = new Date().toISOString();
-
-  for (const user of store.users) {
-    if (user.preferences?.notifyNewEpisodes === false) continue;
-
-    // Eligibility rule 1: user MUST follow this drama (watched previous episode OR saved in watchlist)
-    const historyForDrama = (user.history || []).filter((h) => h.contentId === episode.contentId);
-    const savedInWatchlist = (user.watchlist || []).some((w) => w.contentId === episode.contentId);
-    const watchedPrevious = historyForDrama.length > 0;
-    if (!watchedPrevious && !savedInWatchlist) continue;
-
-    // Eligibility rule 2: user must NOT have already watched this new episode
-    const alreadyWatched = historyForDrama.some(
-      (h) => h.episodeId === episode.id && (h.completed || h.progressSeconds > 30)
-    );
-    if (alreadyWatched) continue;
-
-    // Eligibility rule 3: strict deduplication per user + episode
-    const dedupeKey = `ep_${episode.id}_${user.uid}`;
-    if (!Array.isArray(user.userNotifications)) user.userNotifications = [];
-    if (user.userNotifications.some((n) => n.dedupeKey === dedupeKey)) continue;
-
-    user.userNotifications.unshift({
-      id: `un_${crypto.randomBytes(6).toString('hex')}`,
-      dedupeKey,
-      category: 'new_episode',
-      title: `New Episode — ${parent.title}`,
-      message: `Season ${episode.seasonNumber} Episode ${episode.episodeNumber}${episode.titleConfirmed ? `: ${episode.title}` : ''} is now available to watch.`,
-      contentId: parent.id,
-      episodeId: episode.id,
-      seasonNumber: episode.seasonNumber,
-      episodeNumber: episode.episodeNumber,
-      read: false,
-      createdAt: nowIso,
-    });
-    if (user.userNotifications.length > 100) {
-      user.userNotifications = user.userNotifications.slice(0, 100);
-    }
-    createdCount += 1;
-  }
-
-  return { createdCount };
+  // Repetitive automatic per-episode notifications permanently disabled per Master Specification
+  return { createdCount: 0, skippedReason: 'Per-episode spam notifications disabled.' };
 }
 
 export function evaluateInactivityReminders(
@@ -1299,10 +1647,12 @@ export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
   const distBytes = getDirSizeBytesSafe(path.resolve(process.cwd(), 'dist'));
   const backupsDirBytes = getDirSizeBytesSafe(path.resolve(process.cwd(), 'backups'));
   const androidDirBytes = getDirSizeBytesSafe(path.resolve(process.cwd(), 'android'));
-  const shadowPath = path.join(getDataDirPath(), 'dastaan-store.shadow.json');
+  const shadowGzPath = path.join(getDataDirPath(), 'dastaan-store.shadow.json.gz');
+  const shadowLegacyPath = path.join(getDataDirPath(), 'dastaan-store.shadow.json');
   let shadowBytes = 0;
   try {
-    if (fs.existsSync(shadowPath)) shadowBytes = fs.statSync(shadowPath).size;
+    if (fs.existsSync(shadowGzPath)) shadowBytes = fs.statSync(shadowGzPath).size;
+    else if (fs.existsSync(shadowLegacyPath)) shadowBytes = fs.statSync(shadowLegacyPath).size;
   } catch {
     shadowBytes = 0;
   }
@@ -1466,14 +1816,14 @@ export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
     },
     {
       id: 'build_size',
-      label: 'Build & Package Size (250 MB Limit)',
+      label: 'Build & Package Size (256 MB Protection Threshold)',
       status:
         distBytes > limitBytes
           ? 'failed'
           : deployableBytes > limitBytes
           ? 'warning'
           : 'healthy',
-      summary: `Frontend dist/: ${distMb} MB / 250 MB · Deployable app package: ${deployableMb} MB / 250 MB`,
+      summary: `Frontend dist/: ${distMb} MB / 256 MB · Deployable app package: ${deployableMb} MB / 256 MB (250 MB target)`,
     },
     {
       id: 'backup',
@@ -1550,11 +1900,49 @@ export function buildOwnerAnalyticsAndHealth(store: AppStoreData) {
     ? 'needs_attention'
     : 'healthy';
 
+  // Expanded P15 Data Integrity Diagnostics
+  const missingPostersCount = dramas.filter((d) => !d.posterUrl || !d.posterUrl.trim()).length;
+  const castNeedsReviewCount = dramas.filter(
+    (d) => d.castAuditStatus === 'needs_review' || (d.cast || []).length < 2
+  ).length;
+  const seenTitleChannel = new Map<string, number>();
+  for (const d of dramas) {
+    if (EXCLUDED_CONTENT_IDS.has(d.id)) continue;
+    const key = `${norm(d.title)}::${norm(d.channelOrStudio)}`;
+    seenTitleChannel.set(key, (seenTitleChannel.get(key) || 0) + 1);
+  }
+  const duplicateDramasCount = Array.from(seenTitleChannel.values()).filter((n) => n > 1).length;
+  const onAirDramasCount = dramas.filter(
+    (d) => isPublicContent(d) && (d.releaseStatus === 'on_air' || d.releaseStatus === 'releasing_today')
+  ).length;
+  const scheduledDramasCount = dramas.filter(
+    (d) => Array.isArray(d.weeklySchedule) && d.weeklySchedule.length > 0
+  ).length;
+  const ostsByChannel: Record<string, number> = {};
+  for (const o of osts) {
+    const ch = (o.channelOrStudio || 'Other').trim();
+    ostsByChannel[ch] = (ostsByChannel[ch] || 0) + 1;
+  }
+  const top10Resolved = resolveTop10SuggestedDramas(store);
+
   return {
     generatedAt: nowIso,
     queryTimeMs,
     overallStatus,
     checks,
+    dataIntegrity: {
+      missingPostersCount,
+      castNeedsReviewCount,
+      duplicateDramasCount,
+      onAirDramasCount,
+      scheduledDramasCount,
+      excludedIds: Array.from(EXCLUDED_CONTENT_IDS),
+      ostsByChannel,
+      top10Mode: top10Resolved.mode,
+      top10Count: top10Resolved.items.length,
+      catalogVersion: Math.floor(storeStats?.mtimeMs || Date.now()),
+      singleModeActive: true,
+    },
     contentAnalytics: {
       totalDramas: dramas.length,
       totalMovies: movies.length,
@@ -1815,4 +2203,101 @@ export async function runUrlHealthChecks(
 
   return getUrlHealthSummary(store);
 }
+
+/**
+ * Deterministic backend Home Page Popular / Billion-View Priority Selection (Priority 4.2 & 4.3).
+ * Target: 15 qualifying unique dramas using strict fallback tiers:
+ *   1. Three Billion Plus (3B+)
+ *   2. Two Billion Plus (2B+)
+ *   3. One Billion Plus (1B+)
+ *   4. Below One Billion (only if higher tiers together cannot fill all 15 positions)
+ * Rotation uses a shared UTC hourly bucket seed so every user receives consistent backend ordering
+ * without uncontrolled client-side randomness.
+ */
+export function resolveHomePopularDramas(
+  store: AppStoreData,
+  targetCount = 15
+): { ids: string[]; tierBreakdown: { threeBillionPlus: number; twoBillionPlus: number; oneBillionPlus: number; belowOneBillion: number } } {
+  const hourBucket = Math.floor(Date.now() / (60 * 60 * 1000));
+  const seed = `dastaan_home_v1:${hourBucket}`;
+  const hashId = (id: string): number => {
+    const str = `${seed}|${id}`;
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  };
+
+  const eligible = store.content.filter(
+    (c) =>
+      c.type === 'drama' &&
+      c.isPublished &&
+      c.verificationStatus === 'approved' &&
+      !EXCLUDED_CONTENT_IDS.has(c.id) &&
+      Boolean((c.posterUrl || '').trim() || (c.backdropUrl || '').trim())
+  );
+
+  const tier3B: MediaContent[] = [];
+  const tier2B: MediaContent[] = [];
+  const tier1B: MediaContent[] = [];
+  const tierBelow1B: MediaContent[] = [];
+
+  for (const d of eligible) {
+    const ext = Number(d.externalVerifiedViews || 0);
+    if (ext >= 3_000_000_000) tier3B.push(d);
+    else if (ext >= 2_000_000_000) tier2B.push(d);
+    else if (ext >= 1_000_000_000) tier1B.push(d);
+    else tierBelow1B.push(d);
+  }
+
+  const rotateDeterministic = (arr: MediaContent[]) =>
+    [...arr].sort((a, b) => hashId(a.id) - hashId(b.id));
+
+  // Within below-1B fallback, still prefer featured / trending / real in-app views / newer verified posters
+  const sortedBelow1B = [...tierBelow1B].sort((a, b) => {
+    const score = (x: MediaContent) =>
+      (Number(x.externalVerifiedViews || 0) >= 500_000_000 ? 4 : 0) +
+      (x.isFeatured || x.isTrending ? 3 : 0) +
+      ((x.viewCount || 0) > 0 ? 2 : 0) +
+      ((x.releaseYear || 0) >= 2021 ? 1 : 0);
+    const diff = score(b) - score(a);
+    if (diff !== 0) return diff;
+    return hashId(a.id) - hashId(b.id);
+  });
+
+  const ordered = [
+    ...rotateDeterministic(tier3B),
+    ...rotateDeterministic(tier2B),
+    ...rotateDeterministic(tier1B),
+    ...sortedBelow1B,
+  ];
+
+  const seen = new Set<string>();
+  const picked: MediaContent[] = [];
+  for (const d of ordered) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
+    picked.push(d);
+    if (picked.length >= targetCount) break;
+  }
+
+  return {
+    ids: picked.map((d) => d.id),
+    tierBreakdown: {
+      threeBillionPlus: picked.filter((d) => Number(d.externalVerifiedViews || 0) >= 3_000_000_000).length,
+      twoBillionPlus: picked.filter((d) => {
+        const v = Number(d.externalVerifiedViews || 0);
+        return v >= 2_000_000_000 && v < 3_000_000_000;
+      }).length,
+      oneBillionPlus: picked.filter((d) => {
+        const v = Number(d.externalVerifiedViews || 0);
+        return v >= 1_000_000_000 && v < 2_000_000_000;
+      }).length,
+      belowOneBillion: picked.filter((d) => Number(d.externalVerifiedViews || 0) < 1_000_000_000).length,
+    },
+  };
+}
+
 

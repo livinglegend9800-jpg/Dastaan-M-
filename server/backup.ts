@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import zlib from 'zlib';
 import type {
   BackupDashboardStatus,
   BackupPointSummary,
@@ -12,6 +13,7 @@ import type {
 import {
   downloadCloudBackupBundle,
   getCloudProvidersStatus,
+  inspectCloudBackupSlotMetadata,
   uploadCloudBackupBundle,
   verifyCloudBackupBundleReadability,
 } from './cloudBackup';
@@ -31,10 +33,12 @@ import { extractStableVideoKey, resolvePublicationStatus } from './episodeIndex'
 
 const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
 const MANIFEST_PATH = path.resolve(BACKUPS_DIR, 'manifest.json');
-const PRIMARY_BACKUP_FILE = 'latest-complete-backup.json';
-const PREVIOUS_GOOD_BACKUP_FILE = 'previous-good-backup.json';
+const PRIMARY_BACKUP_FILE = 'latest-complete-backup.json.gz';
+const PREVIOUS_GOOD_BACKUP_FILE = 'previous-good-backup.json.gz';
+const LEGACY_PRIMARY_BACKUP_FILE = 'latest-complete-backup.json';
 const PRIMARY_BACKUP_PATH = path.resolve(BACKUPS_DIR, PRIMARY_BACKUP_FILE);
 const PREVIOUS_GOOD_BACKUP_PATH = path.resolve(BACKUPS_DIR, PREVIOUS_GOOD_BACKUP_FILE);
+const LEGACY_PRIMARY_BACKUP_PATH = path.resolve(BACKUPS_DIR, LEGACY_PRIMARY_BACKUP_FILE);
 const PRIMARY_BACKUP_LABEL = 'LATEST BACKUP';
 const PRIMARY_BACKUP_ID = 'primary_latest_complete';
 const OWNER_EMAIL = 'livinglegend9800@gmail.com';
@@ -46,6 +50,9 @@ let autoBackupTimer: ReturnType<typeof setTimeout> | null = null;
 let autoBackupInFlight = false;
 let autoBackupPending = false;
 let lastAutoBackupActorEmail = OWNER_EMAIL;
+let lastAutoCloudUploadAtMs = 0;
+const AUTO_BACKUP_DEBOUNCE_MS = 15_000;
+const AUTO_CLOUD_UPLOAD_COOLDOWN_MS = 5 * 60_000;
 
 export function setCachedOwnerFirebaseToken(token: string | null | undefined): void {
   if (token && typeof token === 'string' && token.length > 20) {
@@ -58,7 +65,7 @@ export function getCachedOwnerFirebaseToken(): string | null {
 }
 
 export function scheduleAutoLatestBackup(actorEmail = OWNER_EMAIL): void {
-  lastAutoBackupActorEmail = actorEmail || OWNER_EMAIL;
+  lastAutoBackupActorEmail = typeof actorEmail === 'string' && actorEmail.trim() ? actorEmail.trim() : OWNER_EMAIL;
   if (autoBackupTimer) {
     clearTimeout(autoBackupTimer);
   }
@@ -70,12 +77,17 @@ export function scheduleAutoLatestBackup(actorEmail = OWNER_EMAIL): void {
     }
     autoBackupInFlight = true;
     try {
-      await saveOrUpdatePermanentBackup(lastAutoBackupActorEmail, cachedOwnerFirebaseToken, {
+      const allowCloudSyncNow = Date.now() - lastAutoCloudUploadAtMs >= AUTO_CLOUD_UPLOAD_COOLDOWN_MS;
+      await saveOrUpdatePermanentBackup(lastAutoBackupActorEmail, allowCloudSyncNow ? cachedOwnerFirebaseToken : null, {
         allowEmptyOverwrite: false,
         isAutoUpdate: true,
+        skipCloudUpload: !allowCloudSyncNow,
       });
+      if (allowCloudSyncNow && cachedOwnerFirebaseToken) {
+        lastAutoCloudUploadAtMs = Date.now();
+      }
     } catch {
-      // Non-fatal if empty-overwrite safety guard intentionally declined overwriting populated backup
+      // Non-fatal if safety guard intentionally declined overwriting populated backup
     } finally {
       autoBackupInFlight = false;
       if (autoBackupPending) {
@@ -83,7 +95,7 @@ export function scheduleAutoLatestBackup(actorEmail = OWNER_EMAIL): void {
         scheduleAutoLatestBackup(lastAutoBackupActorEmail);
       }
     }
-  }, 1500);
+  }, AUTO_BACKUP_DEBOUNCE_MS);
 }
 
 registerAfterStoreSaveHook(() => {
@@ -295,12 +307,27 @@ function parseBackupFilePayload(rawText: string): {
   }
 }
 
+function readFileTextAuto(fp: string): string {
+  const buf = fs.readFileSync(fp);
+  if (fp.endsWith('.gz') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)) {
+    return zlib.gunzipSync(buf).toString('utf8');
+  }
+  return buf.toString('utf8');
+}
+
+function resolveExistingPrimaryPath(): string | null {
+  if (fs.existsSync(PRIMARY_BACKUP_PATH)) return PRIMARY_BACKUP_PATH;
+  if (fs.existsSync(LEGACY_PRIMARY_BACKUP_PATH)) return LEGACY_PRIMARY_BACKUP_PATH;
+  return null;
+}
+
 function atomicWriteJson(targetPath: string, payload: unknown): { sizeBytes: number; sha256: string; serialized: string } {
   ensureBackupsDir();
   const compact = JSON.stringify(payload);
   const serialized = compact.length > 150_000 ? compact : JSON.stringify(payload, null, 2);
   JSON.parse(serialized);
-  const buf = Buffer.from(serialized, 'utf8');
+  const rawBuf = Buffer.from(serialized, 'utf8');
+  const buf = targetPath.endsWith('.gz') ? zlib.gzipSync(rawBuf, { level: 6 }) : rawBuf;
   const sha256 = computeSha256(buf);
   const nonce = crypto.randomBytes(4).toString('hex');
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${nonce}.tmp`;
@@ -324,9 +351,10 @@ function discoverInternalBackupFiles(): BackupPointSummary[] {
       .readdirSync(BACKUPS_DIR)
       .filter(
         (name) =>
-          name.endsWith('.json') &&
+          (name.endsWith('.json') || name.endsWith('.json.gz')) &&
           name !== 'manifest.json' &&
           name !== PRIMARY_BACKUP_FILE &&
+          name !== LEGACY_PRIMARY_BACKUP_FILE &&
           !name.startsWith('pre-master-upgrade-jobs-') &&
           !name.endsWith('.tmp')
       );
@@ -337,14 +365,18 @@ function discoverInternalBackupFiles(): BackupPointSummary[] {
         const stat = fs.statSync(fullPath);
         if (!stat.isFile() || stat.size === 0) continue;
         const buf = fs.readFileSync(fullPath);
-        const parsed = parseBackupFilePayload(buf.toString('utf8'));
+        const text =
+          fileName.endsWith('.gz') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)
+            ? zlib.gunzipSync(buf).toString('utf8')
+            : buf.toString('utf8');
+        const parsed = parseBackupFilePayload(text);
         if (!parsed.ok || !parsed.store) continue;
         const data = parsed.store;
         discovered.push({
           id: `bak_${computeSha256(fileName).slice(0, 12)}`,
           fileName,
           label:
-            fileName === PREVIOUS_GOOD_BACKUP_FILE
+            fileName === PREVIOUS_GOOD_BACKUP_FILE || fileName === 'previous-good-backup.json'
               ? 'Internal Previous-Good Rollback'
               : fileName,
           reason: fileName.includes('manual')
@@ -374,19 +406,24 @@ function discoverInternalBackupFiles(): BackupPointSummary[] {
 }
 
 function hydratePrimaryFromDiskIfMissing(manifest: BackupManifest): PrimaryBackupMeta | null {
-  if (fs.existsSync(PRIMARY_BACKUP_PATH)) {
+  const existingPath = resolveExistingPrimaryPath();
+  if (existingPath) {
     try {
-      const stat = fs.statSync(PRIMARY_BACKUP_PATH);
+      const stat = fs.statSync(existingPath);
       if (stat.isFile() && stat.size > 0) {
-        const buf = fs.readFileSync(PRIMARY_BACKUP_PATH);
+        const buf = fs.readFileSync(existingPath);
         const actualSha = computeSha256(buf);
-        const parsed = parseBackupFilePayload(buf.toString('utf8'));
+        const text =
+          existingPath.endsWith('.gz') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)
+            ? zlib.gunzipSync(buf).toString('utf8')
+            : buf.toString('utf8');
+        const parsed = parseBackupFilePayload(text);
         if (parsed.ok && parsed.store) {
           const existingMeta = manifest.primaryMeta;
           const counts = computeStoreEntityCounts(parsed.store, countMediaFilesOnDisk());
           return {
             id: PRIMARY_BACKUP_ID,
-            fileName: PRIMARY_BACKUP_FILE,
+            fileName: path.basename(existingPath),
             label: PRIMARY_BACKUP_LABEL,
             createdAt:
               parsed.envelope?.createdAt || existingMeta?.createdAt || stat.mtime.toISOString(),
@@ -573,12 +610,17 @@ function runIntegrityAuditSync(manifest: BackupManifest): IntegrityCheckReport {
   let zeroRecordBackupDetected = false;
   let backupCounts: IntegrityCheckReport['backupCounts'] | undefined;
 
-  if (manifest.primaryMeta && fs.existsSync(PRIMARY_BACKUP_PATH)) {
+  const primaryDiskPath = resolveExistingPrimaryPath();
+  if (manifest.primaryMeta && primaryDiskPath) {
     backupExists = true;
     try {
-      const buf = fs.readFileSync(PRIMARY_BACKUP_PATH);
+      const buf = fs.readFileSync(primaryDiskPath);
       const hash = computeSha256(buf);
-      const parsed = parseBackupFilePayload(buf.toString('utf8'));
+      const text =
+        primaryDiskPath.endsWith('.gz') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)
+          ? zlib.gunzipSync(buf).toString('utf8')
+          : buf.toString('utf8');
+      const parsed = parseBackupFilePayload(text);
       const checksumOk = hash === manifest.primaryMeta.sha256;
       if (!checksumOk || !parsed.ok || !parsed.store) {
         issues.push('LATEST BACKUP checksum or schema validation failed.');
@@ -862,16 +904,18 @@ export function mergeStoreRecordsSafe(
 export async function saveOrUpdatePermanentBackup(
   actorEmail: string,
   firebaseIdToken?: string | null,
-  options?: { allowEmptyOverwrite?: boolean; allowSmallerOverwrite?: boolean; isAutoUpdate?: boolean }
+  options?: { allowEmptyOverwrite?: boolean; allowSmallerOverwrite?: boolean; isAutoUpdate?: boolean; skipCloudUpload?: boolean }
 ): Promise<{
   backup: BackupPointSummary;
   cloudWarnings: string[];
   status: BackupDashboardStatus;
 }> {
+  const safeActorEmail =
+    typeof actorEmail === 'string' && actorEmail.trim() ? actorEmail.trim().slice(0, 200) : OWNER_EMAIL;
   if (firebaseIdToken) {
     setCachedOwnerFirebaseToken(firebaseIdToken);
   }
-  const effectiveFbToken = firebaseIdToken || cachedOwnerFirebaseToken;
+  const effectiveFbToken = options?.skipCloudUpload ? null : (firebaseIdToken || cachedOwnerFirebaseToken);
 
   const prepared = await withStoreLock(() => {
     ensureBackupsDir();
@@ -905,13 +949,21 @@ export async function saveOrUpdatePermanentBackup(
       );
     }
 
-    // Preserve previous good primary backup internally BEFORE replacing
+    // Preserve previous good primary backup internally (gzipped) BEFORE replacing
     let previousEnvelopeRaw: string | null = null;
-    if (fs.existsSync(PRIMARY_BACKUP_PATH)) {
+    const existingPrimaryPath = resolveExistingPrimaryPath();
+    if (existingPrimaryPath) {
       try {
-        previousEnvelopeRaw = fs.readFileSync(PRIMARY_BACKUP_PATH, 'utf8');
+        const rawBytes = fs.readFileSync(existingPrimaryPath);
+        const isGz =
+          existingPrimaryPath.endsWith('.gz') ||
+          (rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b);
+        previousEnvelopeRaw = isGz
+          ? zlib.gunzipSync(rawBytes).toString('utf8')
+          : rawBytes.toString('utf8');
+        const gzBytes = isGz ? rawBytes : zlib.gzipSync(rawBytes, { level: 6 });
         const tmpPrev = `${PREVIOUS_GOOD_BACKUP_PATH}.${process.pid}.${Date.now()}.tmp`;
-        fs.writeFileSync(tmpPrev, previousEnvelopeRaw, 'utf8');
+        fs.writeFileSync(tmpPrev, gzBytes);
         fs.renameSync(tmpPrev, PREVIOUS_GOOD_BACKUP_PATH);
       } catch {
         // non-fatal previous-good preservation failure
@@ -929,7 +981,7 @@ export async function saveOrUpdatePermanentBackup(
       id: PRIMARY_BACKUP_ID,
       label: PRIMARY_BACKUP_LABEL,
       createdAt: nowIso,
-      actorEmail,
+      actorEmail: safeActorEmail,
       counts,
       mediaManifest,
       store: cleanStoreForBackup,
@@ -938,9 +990,16 @@ export async function saveOrUpdatePermanentBackup(
     const { sizeBytes, sha256, serialized } = atomicWriteJson(PRIMARY_BACKUP_PATH, envelope);
 
     // Verify sandbox readability right after write
-    const readBack = parseBackupFilePayload(fs.readFileSync(PRIMARY_BACKUP_PATH, 'utf8'));
+    const readBack = parseBackupFilePayload(readFileTextAuto(PRIMARY_BACKUP_PATH));
     if (!readBack.ok || !readBack.store) {
       throw new Error('LATEST BACKUP write verification failed integrity check.');
+    }
+
+    // Remove legacy uncompressed duplicates ONLY AFTER the gzipped backups verified cleanly
+    for (const legacyFile of [LEGACY_PRIMARY_BACKUP_PATH, path.resolve(BACKUPS_DIR, 'previous-good-backup.json')]) {
+      if (fs.existsSync(legacyFile)) {
+        try { fs.unlinkSync(legacyFile); } catch { /* ignore */ }
+      }
     }
 
     const primaryMeta: PrimaryBackupMeta = {
@@ -984,9 +1043,10 @@ export async function saveOrUpdatePermanentBackup(
         createdAt: prepared.primaryMeta.createdAt,
         counts: prepared.primaryMeta.counts,
       }),
-      actorEmail,
+      actorEmail: safeActorEmail,
     },
-    effectiveFbToken
+    effectiveFbToken,
+    { allowSmallerCloudOverwrite: Boolean(options?.allowSmallerOverwrite) }
   );
 
   // Verify cloud readability when uploaded
@@ -1020,7 +1080,7 @@ export async function saveOrUpdatePermanentBackup(
       liveStore.auditLogs = [
         {
           id: `audit_${crypto.randomBytes(6).toString('hex')}`,
-          actorEmail,
+          actorEmail: safeActorEmail,
           action: 'save_primary_backup',
           targetType: 'system' as const,
           targetId: PRIMARY_BACKUP_ID,
@@ -1064,12 +1124,19 @@ export async function restoreFromPermanentBackup(
 
   // Prefer Cloud Backup when available, fall back to local verified primary mirror
   const cloudRes = await downloadCloudBackupBundle('latest_complete', firebaseIdToken);
+  const localPrimaryPath = resolveExistingPrimaryPath();
+  let localPrimaryRawSha: string | undefined;
   if (cloudRes.ok && cloudRes.envelopeJson && cloudRes.source) {
     rawEnvelopeJson = cloudRes.envelopeJson;
     restoredFromSource = cloudRes.source;
     expectedCloudSha = cloudRes.expectedSha256;
-  } else if (fs.existsSync(PRIMARY_BACKUP_PATH)) {
-    rawEnvelopeJson = fs.readFileSync(PRIMARY_BACKUP_PATH, 'utf8');
+  } else if (localPrimaryPath) {
+    const rawFileBuf = fs.readFileSync(localPrimaryPath);
+    localPrimaryRawSha = computeSha256(rawFileBuf);
+    rawEnvelopeJson =
+      localPrimaryPath.endsWith('.gz') || (rawFileBuf.length >= 2 && rawFileBuf[0] === 0x1f && rawFileBuf[1] === 0x8b)
+        ? zlib.gunzipSync(rawFileBuf).toString('utf8')
+        : rawFileBuf.toString('utf8');
     restoredFromSource = 'local';
   }
 
@@ -1079,7 +1146,7 @@ export async function restoreFromPermanentBackup(
     );
   }
 
-  const bufSha = computeSha256(Buffer.from(rawEnvelopeJson, 'utf8'));
+  const bufSha = localPrimaryRawSha || computeSha256(Buffer.from(rawEnvelopeJson, 'utf8'));
   const manifestSnap = loadManifest();
   if (expectedCloudSha && expectedCloudSha !== bufSha && restoredFromSource === 'firestore') {
     // Compare against payload SHA only if exact wrapper bytes match; envelope JSON checksum may differ on whitespace if re-serialized
@@ -1239,7 +1306,7 @@ export async function createVerifiedBackup(
     const store = storeSnapshot ? migrateStoreData(storeSnapshot) : loadStore();
     const nowIso = new Date().toISOString();
     const safeStamp = nowIso.replace(/[:.]/g, '-');
-    const fileName = `backup-${reason}-${safeStamp}-${crypto.randomBytes(3).toString('hex')}.json`;
+    const fileName = `backup-${reason}-${safeStamp}-${crypto.randomBytes(3).toString('hex')}.json.gz`;
     const filePath = path.resolve(BACKUPS_DIR, fileName);
     if (!filePath.startsWith(BACKUPS_DIR + path.sep)) {
       throw new Error('Invalid backup path.');
@@ -1359,7 +1426,11 @@ export async function runRecoveryTest(
       throw new Error(`SHA-256 verification failed for "${targetFileName}".`);
     }
 
-    const parsed = parseBackupFilePayload(rawBuf.toString('utf8'));
+    const decodedText =
+      targetPath.endsWith('.gz') || (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b)
+        ? zlib.gunzipSync(rawBuf).toString('utf8')
+        : rawBuf.toString('utf8');
+    const parsed = parseBackupFilePayload(decodedText);
     if (!parsed.ok || !parsed.store) {
       throw new Error(`Backup structure invalid: ${parsed.errors.join(' ')}`);
     }
@@ -1483,7 +1554,11 @@ export async function restoreFromBackupId(
       throw new Error('Checksum verification failed. Restore aborted.');
     }
 
-    const parsed = parseBackupFilePayload(rawBuf.toString('utf8'));
+    const decodedText =
+      fp.endsWith('.gz') || (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b)
+        ? zlib.gunzipSync(rawBuf).toString('utf8')
+        : rawBuf.toString('utf8');
+    const parsed = parseBackupFilePayload(decodedText);
     if (!parsed.ok || !parsed.store) {
       throw new Error(`Invalid backup format: ${parsed.errors.join(' ')}`);
     }
@@ -1742,7 +1817,7 @@ export function getBackupDashboardStatus(
 
 export interface RecoverySourceEntry {
   source: string;
-  kind: 'live_store' | 'shadow_store' | 'backup' | 'episode_shard' | 'checkpoint';
+  kind: 'live_store' | 'shadow_store' | 'backup' | 'cloud_backup' | 'episode_shard' | 'checkpoint';
   exists: boolean;
   sizeBytes: number;
   contentCount: number;
@@ -1752,6 +1827,8 @@ export interface RecoverySourceEntry {
   recoverableContentIds: string[];
   recoverableEpisodeCount: number;
   recoverableDemoPlaceholderCount: number;
+  cloudSlot?: 'latest_complete' | 'previous_good';
+  createdAt?: string;
   notes: string;
 }
 
@@ -1769,6 +1846,14 @@ export interface RecoveryScanReport {
   mediaFilesOnDisk: number;
   missingLocalMediaRefs: string[];
   sources: RecoverySourceEntry[];
+  cloudLargerSlotAvailable?: {
+    slot: 'latest_complete' | 'previous_good';
+    contentCount: number;
+    dramasCount: number;
+    moviesCount: number;
+    episodesCount: number;
+    createdAt?: string;
+  } | null;
   totalNonDemoRecoverableContent: number;
   totalNonDemoRecoverableEpisodes: number;
   totalDemoPlaceholderEpisodes: number;
@@ -1806,7 +1891,13 @@ function extractLooseBackupArrays(rawText: string): {
   }
 }
 
-export function scanAllRecoverySources(): RecoveryScanReport {
+export async function scanAllRecoverySources(
+  firebaseIdToken?: string | null
+): Promise<RecoveryScanReport> {
+  if (firebaseIdToken) {
+    setCachedOwnerFirebaseToken(firebaseIdToken);
+  }
+  const effectiveFbToken = firebaseIdToken || cachedOwnerFirebaseToken;
   const store = loadStore();
   const liveContentIds = new Set(store.content.map((c) => c.id));
   const liveEpisodeIds = new Set(store.episodes.map((e) => e.id));
@@ -1895,26 +1986,30 @@ export function scanAllRecoverySources(): RecoveryScanReport {
     notes: 'Active live database.',
   });
 
-  // Shadow store
-  if (fs.existsSync(shadowPath)) {
-    const stat = fs.statSync(shadowPath);
-    const arrays = extractLooseBackupArrays(fs.readFileSync(shadowPath, 'utf8'));
+  // Shadow store (supports .json.gz and legacy .json)
+  const shadowGzPath = shadowPath.endsWith('.gz') ? shadowPath : `${shadowPath}.gz`;
+  const effectiveShadowPath = fs.existsSync(shadowGzPath) ? shadowGzPath : shadowPath;
+  if (fs.existsSync(effectiveShadowPath)) {
+    const stat = fs.statSync(effectiveShadowPath);
+    const arrays = extractLooseBackupArrays(readFileTextAuto(effectiveShadowPath));
     if (arrays) {
-      sources.push(analyzeArrays('data/dastaan-store.shadow.json', 'shadow_store', stat.size, arrays));
+      sources.push(analyzeArrays(`data/${path.basename(effectiveShadowPath)}`, 'shadow_store', stat.size, arrays));
     }
   }
 
-  // All backup JSON files
+  // All backup JSON / JSON.GZ files on disk
+  const diskBackupFiles = new Set<string>();
   if (fs.existsSync(BACKUPS_DIR)) {
     const files = fs
       .readdirSync(BACKUPS_DIR)
-      .filter((f) => f.endsWith('.json') && f !== 'manifest.json')
+      .filter((f) => (f.endsWith('.json') || f.endsWith('.json.gz')) && f !== 'manifest.json')
       .sort();
     for (const file of files) {
+      diskBackupFiles.add(file);
       const full = path.resolve(BACKUPS_DIR, file);
       if (!full.startsWith(BACKUPS_DIR + path.sep)) continue;
       const stat = fs.statSync(full);
-      const arrays = extractLooseBackupArrays(fs.readFileSync(full, 'utf8'));
+      const arrays = extractLooseBackupArrays(readFileTextAuto(full));
       if (arrays) {
         sources.push(analyzeArrays(`backups/${file}`, 'backup', stat.size, arrays));
       } else {
@@ -1932,6 +2027,74 @@ export function scanAllRecoverySources(): RecoveryScanReport {
           recoverableDemoPlaceholderCount: 0,
           notes: 'Unreadable or non-store JSON file.',
         });
+      }
+    }
+  }
+
+  // Report historical larger checkpoints recorded in manifest.json that are absent from container disk
+  const manifest = loadManifest();
+  for (const rp of manifest.restorePoints) {
+    if (diskBackupFiles.has(rp.fileName)) continue;
+    if ((rp.counts?.content || 0) > store.content.length || (rp.counts?.episodes || 0) > store.episodes.length) {
+      sources.push({
+        source: `backups/${rp.fileName}`,
+        kind: 'backup',
+        exists: false,
+        sizeBytes: rp.sizeBytes || 0,
+        contentCount: rp.counts.content,
+        episodesCount: rp.counts.episodes,
+        promosCount: rp.counts.promos,
+        channelsCount: rp.counts.channels,
+        recoverableContentIds: [],
+        recoverableEpisodeCount: Math.max(0, rp.counts.episodes - store.episodes.length),
+        recoverableDemoPlaceholderCount: 0,
+        createdAt: rp.createdAt,
+        notes: `Recorded in manifest (${rp.counts.dramas} dramas, ${rp.counts.movies} movies, ${rp.counts.episodes} episodes at ${rp.createdAt}), but file is not on local container disk. Check Firestore Cloud Backup.`,
+      });
+    }
+  }
+
+  // Inspect Firestore & R2 cloud backup slots when authenticated
+  let cloudLargerSlotAvailable: RecoveryScanReport['cloudLargerSlotAvailable'] = null;
+  for (const slot of ['latest_complete', 'previous_good'] as const) {
+    const meta = await inspectCloudBackupSlotMetadata(slot, effectiveFbToken);
+    if (meta.exists) {
+      const cCount = Number(meta.counts?.content || 0);
+      const eCount = Number(meta.counts?.episodes || 0);
+      const estMissingContent = Math.max(0, cCount - store.content.length);
+      const estMissingEps = Math.max(0, eCount - store.episodes.length);
+      sources.push({
+        source: `${meta.source.toUpperCase()} cloud:${slot}`,
+        kind: 'cloud_backup',
+        exists: true,
+        sizeBytes: meta.sizeBytes || 0,
+        contentCount: cCount,
+        episodesCount: eCount,
+        promosCount: Number(meta.counts?.promos || 0),
+        channelsCount: Number(meta.counts?.channels || 0),
+        recoverableContentIds: [],
+        recoverableEpisodeCount: estMissingEps,
+        recoverableDemoPlaceholderCount: 0,
+        cloudSlot: slot,
+        notes:
+          estMissingContent > 0 || estMissingEps > 0
+            ? `Cloud slot holds larger catalog (${cCount} titles, ${eCount} episodes — +${estMissingContent} titles / +${estMissingEps} episodes vs local). Use Safe Merge from Cloud Backup!`
+            : `Cloud slot matches or is older than live store (${cCount} titles, ${eCount} episodes).`,
+      });
+      if (
+        (cCount > store.content.length || eCount > store.episodes.length) &&
+        (!cloudLargerSlotAvailable ||
+          eCount > cloudLargerSlotAvailable.episodesCount ||
+          cCount > cloudLargerSlotAvailable.contentCount)
+      ) {
+        cloudLargerSlotAvailable = {
+          slot,
+          contentCount: cCount,
+          dramasCount: Number(meta.counts?.dramas || 0),
+          moviesCount: Number(meta.counts?.movies || 0),
+          episodesCount: eCount,
+          createdAt: meta.createdAt,
+        };
       }
     }
   }
@@ -2035,14 +2198,19 @@ export function scanAllRecoverySources(): RecoveryScanReport {
   let maxRecoverableEps = 0;
   let maxDemoEps = 0;
   for (const s of sources) {
+    if (!s.exists) continue;
     for (const id of s.recoverableContentIds) uniqueRecoverableContent.add(id);
     if (s.recoverableEpisodeCount > maxRecoverableEps) maxRecoverableEps = s.recoverableEpisodeCount;
     if (s.recoverableDemoPlaceholderCount > maxDemoEps) maxDemoEps = s.recoverableDemoPlaceholderCount;
   }
 
-  const honestSummary =
-    uniqueRecoverableContent.size === 0 && maxRecoverableEps === 0
-      ? `Scanned ${sources.length} local storage/backup source(s). Live database holds all ${store.content.length} title(s) and ${store.episodes.length} episode(s) present on disk. No additional unpublished real episodes exist in local stores, shadow copies, backups, shards, or checkpoints${maxDemoEps > 0 ? ` (${maxDemoEps} early Dec 3 demo placeholder episode(s) were ignored)` : ''}.`
+  const missingManifestLarger = sources.find((s) => !s.exists && s.contentCount > store.content.length);
+  const honestSummary = cloudLargerSlotAvailable
+    ? `Firestore cloud backup (${cloudLargerSlotAvailable.slot}) holds ${cloudLargerSlotAvailable.contentCount} titles (${cloudLargerSlotAvailable.dramasCount} dramas, ${cloudLargerSlotAvailable.moviesCount} movies) and ${cloudLargerSlotAvailable.episodesCount} episodes — click "Safe Merge from Cloud Backup" to restore missing records without losing live changes.`
+    : uniqueRecoverableContent.size === 0 && maxRecoverableEps === 0
+      ? missingManifestLarger
+        ? `Local disk holds ${store.content.length} titles and ${store.episodes.length} episodes. Manifest references a larger ${missingManifestLarger.createdAt || '10:43Z'} snapshot (${missingManifestLarger.contentCount} titles, ${missingManifestLarger.episodesCount} episodes) that is absent from local disk${effectiveFbToken ? ' (not found larger in Firestore either)' : ' — sign in with Google in the Owner Panel to check Firestore Cloud Backup'}.`
+        : `Scanned ${sources.length} storage/backup source(s). Live database holds all ${store.content.length} title(s) and ${store.episodes.length} episode(s) available.`
       : `Found up to ${uniqueRecoverableContent.size} missing real title(s) and ${maxRecoverableEps} missing real episode(s) available for safe non-destructive merge restore.`;
 
   return {
@@ -2059,6 +2227,7 @@ export function scanAllRecoverySources(): RecoveryScanReport {
     mediaFilesOnDisk,
     missingLocalMediaRefs,
     sources,
+    cloudLargerSlotAvailable,
     totalNonDemoRecoverableContent: uniqueRecoverableContent.size,
     totalNonDemoRecoverableEpisodes: maxRecoverableEps,
     totalDemoPlaceholderEpisodes: maxDemoEps,
@@ -2070,7 +2239,7 @@ export function scanAllRecoverySources(): RecoveryScanReport {
 export async function restoreMissingFromBackupMerge(
   backupId: string | undefined,
   actorEmail: string,
-  options?: { includeDemoPlaceholders?: boolean }
+  options?: { includeDemoPlaceholders?: boolean; firebaseIdToken?: string | null }
 ): Promise<{
   ok: boolean;
   sourceFileName: string;
@@ -2083,9 +2252,24 @@ export async function restoreMissingFromBackupMerge(
   conflictsPreserved: number;
   liveTotalsAfter: { content: number; episodes: number; promos: number; channels: number };
 }> {
+  if (options?.firebaseIdToken) {
+    setCachedOwnerFirebaseToken(options.firebaseIdToken);
+  }
+  const effectiveFbToken = options?.firebaseIdToken || cachedOwnerFirebaseToken;
   const preRestoreInternal = await ensureVerifiedPreOperationBackup('pre_restore');
 
-  return withStoreLock(() => {
+  let decodedText = '';
+  let sourceLabel = PRIMARY_BACKUP_FILE;
+
+  if (backupId === 'cloud_latest' || backupId === 'cloud_previous') {
+    const slot = backupId === 'cloud_previous' ? 'previous_good' : 'latest_complete';
+    const cloudDl = await downloadCloudBackupBundle(slot, effectiveFbToken);
+    if (!cloudDl.ok || !cloudDl.envelopeJson) {
+      throw new Error(cloudDl.error || `Could not download ${slot} cloud backup.`);
+    }
+    decodedText = cloudDl.envelopeJson;
+    sourceLabel = `${(cloudDl.source || 'cloud').toUpperCase()}:${slot}`;
+  } else {
     const manifest = loadManifest();
     let targetPath = PRIMARY_BACKUP_PATH;
     if (backupId && backupId !== PRIMARY_BACKUP_ID && backupId !== 'latest') {
@@ -2098,9 +2282,12 @@ export async function restoreMissingFromBackupMerge(
     if (!targetPath.startsWith(BACKUPS_DIR + path.sep) || !fs.existsSync(targetPath)) {
       throw new Error('Backup file is missing from disk.');
     }
+    decodedText = readFileTextAuto(targetPath);
+    sourceLabel = path.basename(targetPath);
+  }
 
-    const rawBuf = fs.readFileSync(targetPath);
-    const arrays = extractLooseBackupArrays(rawBuf.toString('utf8'));
+  return withStoreLock(() => {
+    const arrays = extractLooseBackupArrays(decodedText);
     if (!arrays) {
       throw new Error('Backup file could not be parsed cleanly.');
     }
@@ -2184,12 +2371,12 @@ export async function restoreMissingFromBackupMerge(
       if (!Array.isArray(store.auditLogs)) store.auditLogs = [];
       store.auditLogs.unshift({
         id: `audit_${crypto.randomBytes(6).toString('hex')}`,
-        actorEmail,
+        actorEmail: typeof actorEmail === 'string' ? actorEmail : OWNER_EMAIL,
         action: 'safe_merge_restore',
         targetType: 'system',
-        targetId: path.basename(targetPath),
-        targetTitle: path.basename(targetPath),
-        summary: `Non-destructive merge restore recovered ${recoveredContent} title(s), ${recoveredEpisodes} episode(s), ${recoveredPromos} promo(s), ${recoveredChannels} channel(s); preserved ${conflictsPreserved} existing live record(s).`,
+        targetId: sourceLabel,
+        targetTitle: sourceLabel,
+        summary: `Non-destructive merge restore from ${sourceLabel} recovered ${recoveredContent} title(s), ${recoveredEpisodes} episode(s), ${recoveredPromos} promo(s), ${recoveredChannels} channel(s); preserved ${conflictsPreserved} existing live record(s).`,
         timestamp: new Date().toISOString(),
       });
       saveStore(store, { skipAutoBackupHook: true });
@@ -2197,7 +2384,7 @@ export async function restoreMissingFromBackupMerge(
 
     return {
       ok: true,
-      sourceFileName: path.basename(targetPath),
+      sourceFileName: sourceLabel,
       preRestoreBackupFile: preRestoreInternal.fileName,
       recoveredContent,
       recoveredEpisodes,

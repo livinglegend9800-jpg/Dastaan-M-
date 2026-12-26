@@ -1,15 +1,22 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import type {
+  ActorProfileRecord,
+  AryPlaybackEvent,
+  AryProbeResultItem,
   AuditLogEntry,
   Episode,
+  LiveBroadcastConfig,
   LiveChannel,
   MediaContent,
+  MediaSourceRecord,
   NotificationItem,
   PromoCategory,
   PromoPlaylistSource,
   SmartCollection,
+  Top10SuggestedConfig,
   UpcomingPromo,
   UploadJobItem,
   UrlHealthRecord,
@@ -83,6 +90,21 @@ export interface AppStoreData {
   auditLogs: AuditLogEntry[];
   uploadJobs: UploadJobItem[];
   urlHealthChecks?: UrlHealthRecord[];
+  actorProfiles?: Record<string, ActorProfileRecord>;
+  mediaSources?: MediaSourceRecord[];
+  /** Server-side-only API credentials keyed by sourceId (NEVER serialized to public or admin GET responses). */
+  sourceSecrets?: Record<string, string>;
+  /** Top 10 Suggested Dramas configuration (Auto vs Manual mode persisted in backend). */
+  top10SuggestedConfig?: Top10SuggestedConfig;
+  /** Permanent DASTAAN M+ LIVE digital broadcast scheduler configuration & history. */
+  liveBroadcast?: LiveBroadcastConfig;
+  /** Rolling ARY Digital playback telemetry events for Owner Health diagnostics. */
+  aryPlaybackEvents?: AryPlaybackEvent[];
+  /** Latest real server-side ARY oEmbed availability probe results. */
+  aryLastProbeResults?: AryProbeResultItem[];
+  aryLastProbedAt?: string;
+  /** When true, full episodes array is stored losslessly in data/dastaan-episodes.json.gz to keep store slim. */
+  episodesExternal?: boolean;
   analytics: {
     guestSessions: number;
     totalPlays: number;
@@ -100,17 +122,46 @@ export interface AppStoreData {
 export const CURRENT_STORE_SCHEMA_VERSION = 3;
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'dastaan-store.json');
+const EPISODES_GZ_PATH = path.resolve(DATA_DIR, 'dastaan-episodes.json.gz');
 const SHADOW_STORE_PATH = path.resolve(DATA_DIR, 'dastaan-store.shadow.json');
+const SHADOW_STORE_GZ_PATH = path.resolve(DATA_DIR, 'dastaan-store.shadow.json.gz');
 const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
 const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const AUTO_SYNC_JOBS_PATH = path.resolve(DATA_DIR, 'autosync-jobs.json');
 
-if (!STORE_PATH.startsWith(DATA_DIR + path.sep) || !SHADOW_STORE_PATH.startsWith(DATA_DIR + path.sep)) {
+if (
+  !STORE_PATH.startsWith(DATA_DIR + path.sep) ||
+  !EPISODES_GZ_PATH.startsWith(DATA_DIR + path.sep) ||
+  !SHADOW_STORE_PATH.startsWith(DATA_DIR + path.sep) ||
+  !SHADOW_STORE_GZ_PATH.startsWith(DATA_DIR + path.sep)
+) {
   throw new Error('Invalid store path resolution');
 }
 
-// Fast mtime/size-validated memory cache so repeated reads never re-parse multi-MB JSON files
-let storeCache: { data: AppStoreData; mtimeMs: number; size: number } | null = null;
+// Fast mtime/size-validated memory cache so repeated reads never re-parse multi-MB JSON/gzip files
+let storeCache: { data: AppStoreData; mtimeMs: number; size: number; epMtimeMs: number; epSize: number } | null = null;
+
+function readFileTextMaybeGz(filePath: string): string {
+  const buf = fs.readFileSync(filePath);
+  if (filePath.endsWith('.gz') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)) {
+    return zlib.gunzipSync(buf).toString('utf8');
+  }
+  return buf.toString('utf8');
+}
+
+function hydrateExternalEpisodes(obj: Partial<AppStoreData>): Partial<AppStoreData> {
+  const shouldLoadExternal =
+    Boolean(obj.episodesExternal) ||
+    ((!Array.isArray(obj.episodes) || obj.episodes.length === 0) && fs.existsSync(EPISODES_GZ_PATH));
+  if (shouldLoadExternal && fs.existsSync(EPISODES_GZ_PATH)) {
+    const rawEps = readFileTextMaybeGz(EPISODES_GZ_PATH);
+    const parsedEps = JSON.parse(rawEps) as unknown;
+    if (Array.isArray(parsedEps)) {
+      return { ...obj, episodes: parsedEps as Episode[], episodesExternal: true };
+    }
+  }
+  return obj;
+}
 
 function readFileStatSafe(fp: string): { mtimeMs: number; size: number } | null {
   try {
@@ -123,7 +174,12 @@ function readFileStatSafe(fp: string): { mtimeMs: number; size: number } | null 
 
 export function getStoreFileStats(): { sizeBytes: number; mtimeMs: number } | null {
   const st = readFileStatSafe(STORE_PATH);
-  return st ? { sizeBytes: st.size, mtimeMs: st.mtimeMs } : null;
+  const epSt = readFileStatSafe(EPISODES_GZ_PATH);
+  if (!st) return null;
+  return {
+    sizeBytes: st.size + (epSt?.size || 0),
+    mtimeMs: Math.max(st.mtimeMs, epSt?.mtimeMs || 0),
+  };
 }
 
 export function getDataDirPath(): string {
@@ -134,8 +190,12 @@ export function getStoreFilePath(): string {
   return STORE_PATH;
 }
 
+export function getEpisodesFilePath(): string {
+  return EPISODES_GZ_PATH;
+}
+
 export function getShadowStoreFilePath(): string {
-  return SHADOW_STORE_PATH;
+  return fs.existsSync(SHADOW_STORE_GZ_PATH) ? SHADOW_STORE_GZ_PATH : SHADOW_STORE_PATH;
 }
 
 export function getMediaDirPath(): string {
@@ -164,6 +224,36 @@ const DEFAULT_STORE: AppStoreData = {
   notifications: [],
   auditLogs: [],
   uploadJobs: [],
+  top10SuggestedConfig: {
+    mode: 'auto',
+    dramaIds: [],
+  },
+  liveBroadcast: {
+    channelId: 'ch_dastaan_live',
+    channelName: 'DASTAAN M+ LIVE',
+    mode: 'auto',
+    enabled: true,
+    broadcastRightsConfirmed: false,
+    broadcastRightsNote: 'Owner must verify broadcast/embedding rights for each scheduled source before external redistribution.',
+    currentEpisodeId: null,
+    currentContentId: null,
+    currentStartedAt: null,
+    manualQueueEpisodeIds: [],
+    schedule: [],
+    autoIncludeChannels: [],
+    autoCursorIndex: 0,
+    satelliteReadyMeta: {
+      feedFormat: 'HLS / Adaptive Web Stream (MPEG-TS / SRT ready)',
+      targetTransport: 'Digital OTT (Future DTH/Cable/IPTV Playout Compatible)',
+      slateFallbackEnabled: true,
+      epgEnabled: true,
+      notes: 'Architecture separates schedule/EPG control from delivery transport so future licensed satellite/cable playout encoders can consume the same schedule API.',
+    },
+    history: [],
+    updatedAt: new Date(0).toISOString(),
+  },
+  aryPlaybackEvents: [],
+  aryLastProbeResults: [],
   analytics: {
     guestSessions: 0,
     totalPlays: 0,
@@ -287,6 +377,58 @@ export function migrateStoreData(parsed: Partial<AppStoreData>): AppStoreData {
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
     uploadJobs: Array.isArray(parsed.uploadJobs) ? parsed.uploadJobs : [],
     urlHealthChecks: Array.isArray(parsed.urlHealthChecks) ? parsed.urlHealthChecks : [],
+    top10SuggestedConfig:
+      parsed.top10SuggestedConfig &&
+      typeof parsed.top10SuggestedConfig === 'object' &&
+      (parsed.top10SuggestedConfig.mode === 'auto' || parsed.top10SuggestedConfig.mode === 'manual')
+        ? {
+            mode: parsed.top10SuggestedConfig.mode,
+            dramaIds: Array.isArray(parsed.top10SuggestedConfig.dramaIds)
+              ? parsed.top10SuggestedConfig.dramaIds.filter((id) => typeof id === 'string')
+              : [],
+            updatedAt: parsed.top10SuggestedConfig.updatedAt,
+          }
+        : { mode: 'auto', dramaIds: [] },
+    liveBroadcast:
+      parsed.liveBroadcast && typeof parsed.liveBroadcast === 'object'
+        ? {
+            ...structuredClone(DEFAULT_STORE.liveBroadcast!),
+            ...parsed.liveBroadcast,
+            channelId: 'ch_dastaan_live',
+            channelName: 'DASTAAN M+ LIVE',
+            mode: parsed.liveBroadcast.mode === 'manual' ? 'manual' : 'auto',
+            enabled: parsed.liveBroadcast.enabled !== false,
+            broadcastRightsConfirmed: Boolean(parsed.liveBroadcast.broadcastRightsConfirmed),
+            manualQueueEpisodeIds: Array.isArray(parsed.liveBroadcast.manualQueueEpisodeIds)
+              ? parsed.liveBroadcast.manualQueueEpisodeIds.filter((id) => typeof id === 'string')
+              : [],
+            schedule: Array.isArray(parsed.liveBroadcast.schedule)
+              ? parsed.liveBroadcast.schedule.filter((item) => item && typeof item === 'object')
+              : [],
+            autoIncludeChannels: Array.isArray(parsed.liveBroadcast.autoIncludeChannels)
+              ? parsed.liveBroadcast.autoIncludeChannels.filter((c) => typeof c === 'string')
+              : [],
+            autoCursorIndex:
+              typeof parsed.liveBroadcast.autoCursorIndex === 'number' &&
+              Number.isFinite(parsed.liveBroadcast.autoCursorIndex)
+                ? Math.max(0, Math.floor(parsed.liveBroadcast.autoCursorIndex))
+                : 0,
+            satelliteReadyMeta: {
+              ...structuredClone(DEFAULT_STORE.liveBroadcast!.satelliteReadyMeta),
+              ...(parsed.liveBroadcast.satelliteReadyMeta || {}),
+            },
+            history: Array.isArray(parsed.liveBroadcast.history)
+              ? parsed.liveBroadcast.history.slice(0, 60)
+              : [],
+          }
+        : structuredClone(DEFAULT_STORE.liveBroadcast!),
+    aryPlaybackEvents: Array.isArray(parsed.aryPlaybackEvents)
+      ? parsed.aryPlaybackEvents.slice(0, 250)
+      : [],
+    aryLastProbeResults: Array.isArray(parsed.aryLastProbeResults)
+      ? parsed.aryLastProbeResults.slice(0, 100)
+      : [],
+    aryLastProbedAt: typeof parsed.aryLastProbedAt === 'string' ? parsed.aryLastProbedAt : undefined,
     analytics: {
       ...DEFAULT_STORE.analytics,
       ...(parsed.analytics || {}),
@@ -318,13 +460,17 @@ export function validateStoreStructure(
   };
 }
 
-function tryReadValidStoreFromFile(filePath: string): AppStoreData | null {
+function tryReadValidStoreFromFile(filePath: string, withExternalEpisodes = false): AppStoreData | null {
   try {
     if (!fs.existsSync(filePath)) return null;
-    const raw = fs.readFileSync(filePath, 'utf8');
+    const raw = readFileTextMaybeGz(filePath);
     if (!raw.trim()) return null;
     const parsed = JSON.parse(raw) as unknown;
-    const checked = validateStoreStructure(parsed);
+    const hydrated =
+      withExternalEpisodes && parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? hydrateExternalEpisodes(parsed as Partial<AppStoreData>)
+        : parsed;
+    const checked = validateStoreStructure(hydrated);
     if (!checked.ok || !checked.data) return null;
     return checked.data;
   } catch {
@@ -347,21 +493,23 @@ function scorePopulatedStore(s: AppStoreData): number {
 function recoverStoreFromShadowOrBackups(): { data: AppStoreData; recoveredFrom: string } | null {
   const candidates: { name: string; full: string; mtimeMs: number; score: number; data: AppStoreData }[] = [];
 
-  const shadow = tryReadValidStoreFromFile(SHADOW_STORE_PATH);
-  if (shadow) {
-    let mtime = 0;
-    try {
-      mtime = fs.statSync(SHADOW_STORE_PATH).mtimeMs;
-    } catch {
-      mtime = 0;
+  for (const sp of [SHADOW_STORE_GZ_PATH, SHADOW_STORE_PATH]) {
+    const shadow = tryReadValidStoreFromFile(sp);
+    if (shadow) {
+      let mtime = 0;
+      try {
+        mtime = fs.statSync(sp).mtimeMs;
+      } catch {
+        mtime = 0;
+      }
+      candidates.push({
+        name: path.basename(sp),
+        full: sp,
+        mtimeMs: mtime,
+        score: scorePopulatedStore(shadow),
+        data: shadow,
+      });
     }
-    candidates.push({
-      name: path.basename(SHADOW_STORE_PATH),
-      full: SHADOW_STORE_PATH,
-      mtimeMs: mtime,
-      score: scorePopulatedStore(shadow),
-      data: shadow,
-    });
   }
 
   if (fs.existsSync(BACKUPS_DIR)) {
@@ -370,7 +518,7 @@ function recoverStoreFromShadowOrBackups(): { data: AppStoreData; recoveredFrom:
         .readdirSync(BACKUPS_DIR)
         .filter(
           (name) =>
-            name.endsWith('.json') &&
+            (name.endsWith('.json') || name.endsWith('.json.gz')) &&
             name !== 'manifest.json' &&
             name !== 'primary-backup-meta.json' &&
             !name.startsWith('pre-master-upgrade-jobs-') &&
@@ -382,7 +530,7 @@ function recoverStoreFromShadowOrBackups(): { data: AppStoreData; recoveredFrom:
         try {
           const stat = fs.statSync(full);
           if (!stat.isFile() || stat.size === 0) continue;
-          const rawParsed = JSON.parse(fs.readFileSync(full, 'utf8')) as unknown;
+          const rawParsed = JSON.parse(readFileTextMaybeGz(full)) as unknown;
           // Support both raw AppStoreData and wrapped CompleteBackupEnvelope ({ store: AppStoreData })
           const maybeEnvelope =
             rawParsed && typeof rawParsed === 'object' && 'store' in rawParsed
@@ -390,7 +538,8 @@ function recoverStoreFromShadowOrBackups(): { data: AppStoreData; recoveredFrom:
               : rawParsed;
           const checked = validateStoreStructure(maybeEnvelope);
           if (checked.ok && checked.data) {
-            const isPrimaryFile = name === 'latest-complete-backup.json';
+            const isPrimaryFile =
+              name === 'latest-complete-backup.json.gz' || name === 'latest-complete-backup.json';
             candidates.push({
               name,
               full,
@@ -416,13 +565,30 @@ function recoverStoreFromShadowOrBackups(): { data: AppStoreData; recoveredFrom:
 
 export function loadStoreReadOnly(): AppStoreData {
   const st = readFileStatSafe(STORE_PATH);
-  if (storeCache && st && storeCache.mtimeMs === st.mtimeMs && storeCache.size === st.size) {
+  const epSt = readFileStatSafe(EPISODES_GZ_PATH);
+  const epMtimeMs = epSt?.mtimeMs || 0;
+  const epSize = epSt?.size || 0;
+  if (
+    storeCache &&
+    st &&
+    storeCache.mtimeMs === st.mtimeMs &&
+    storeCache.size === st.size &&
+    storeCache.epMtimeMs === epMtimeMs &&
+    storeCache.epSize === epSize
+  ) {
     return storeCache.data;
   }
   const loaded = loadStore();
   const afterSt = readFileStatSafe(STORE_PATH);
+  const afterEp = readFileStatSafe(EPISODES_GZ_PATH);
   if (afterSt) {
-    storeCache = { data: loaded, mtimeMs: afterSt.mtimeMs, size: afterSt.size };
+    storeCache = {
+      data: loaded,
+      mtimeMs: afterSt.mtimeMs,
+      size: afterSt.size,
+      epMtimeMs: afterEp?.mtimeMs || 0,
+      epSize: afterEp?.size || 0,
+    };
   }
   return loaded;
 }
@@ -448,13 +614,24 @@ export function loadStore(): AppStoreData {
       throw new Error('Store file is empty.');
     }
     const parsed = JSON.parse(raw) as unknown;
-    const checked = validateStoreStructure(parsed);
+    const hydrated =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? hydrateExternalEpisodes(parsed as Partial<AppStoreData>)
+        : parsed;
+    const checked = validateStoreStructure(hydrated);
     if (!checked.ok || !checked.data) {
       throw new Error(`Invalid primary store: ${checked.errors.join(' ')}`);
     }
     const currentSt = readFileStatSafe(STORE_PATH);
+    const currentEp = readFileStatSafe(EPISODES_GZ_PATH);
     if (currentSt) {
-      storeCache = { data: checked.data, mtimeMs: currentSt.mtimeMs, size: currentSt.size };
+      storeCache = {
+        data: checked.data,
+        mtimeMs: currentSt.mtimeMs,
+        size: currentSt.size,
+        epMtimeMs: currentEp?.mtimeMs || 0,
+        epSize: currentEp?.size || 0,
+      };
     }
     const isPrimaryCatalogEmpty =
       checked.data.content.length === 0 &&
@@ -478,9 +655,12 @@ export function loadStore(): AppStoreData {
         return recovered.data;
       }
     }
-    if (!fs.existsSync(SHADOW_STORE_PATH)) {
+    if (!fs.existsSync(SHADOW_STORE_GZ_PATH)) {
       try {
-        fs.copyFileSync(STORE_PATH, SHADOW_STORE_PATH);
+        const gz = zlib.gzipSync(Buffer.from(JSON.stringify(checked.data), 'utf8'), { level: 6 });
+        const tmpShadow = path.resolve(DATA_DIR, `dastaan-store.shadow.${process.pid}.${Date.now()}.gz.tmp`);
+        fs.writeFileSync(tmpShadow, gz);
+        fs.renameSync(tmpShadow, SHADOW_STORE_GZ_PATH);
       } catch {
         // non-fatal shadow seed error
       }
@@ -518,7 +698,12 @@ export function loadStore(): AppStoreData {
 
 export function saveStore(
   data: AppStoreData,
-  options?: { allowEmpty?: boolean; allowCatalogDrop?: boolean; skipAutoBackupHook?: boolean }
+  options?: {
+    allowEmpty?: boolean;
+    allowCatalogDrop?: boolean;
+    skipAutoBackupHook?: boolean;
+    skipEpisodesWrite?: boolean;
+  }
 ): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -529,13 +714,23 @@ export function saveStore(
     promoPlaylistSources: Array.isArray(data.promoPlaylistSources) ? data.promoPlaylistSources : [],
   };
 
+  const canSkipEpisodesWrite = Boolean(
+    options?.skipEpisodesWrite && fs.existsSync(EPISODES_GZ_PATH)
+  );
+
   // Zero-Data-Loss guard: refuse accidental domain-level wipes or massive unexplained catalog drops
   if (fs.existsSync(STORE_PATH)) {
     const stNow = readFileStatSafe(STORE_PATH);
+    const epNow = readFileStatSafe(EPISODES_GZ_PATH);
     const existing =
-      storeCache && stNow && storeCache.mtimeMs === stNow.mtimeMs && storeCache.size === stNow.size
+      storeCache &&
+      stNow &&
+      storeCache.mtimeMs === stNow.mtimeMs &&
+      storeCache.size === stNow.size &&
+      storeCache.epMtimeMs === (epNow?.mtimeMs || 0) &&
+      storeCache.epSize === (epNow?.size || 0)
         ? storeCache.data
-        : tryReadValidStoreFromFile(STORE_PATH);
+        : tryReadValidStoreFromFile(STORE_PATH, true);
     if (existing) {
       const hadRecords =
         existing.users.length > 0 ||
@@ -589,30 +784,57 @@ export function saveStore(
         }
       }
 
-      // Snapshot valid live store to shadow copy BEFORE replacing STORE_PATH
-      try {
-        const shadowTmp = path.resolve(
-          DATA_DIR,
-          `dastaan-store.shadow.${process.pid}.${Date.now()}.tmp`
-        );
-        fs.copyFileSync(STORE_PATH, shadowTmp);
-        fs.renameSync(shadowTmp, SHADOW_STORE_PATH);
-      } catch {
-        // non-fatal shadow copy update
+      // Snapshot valid live store as gzipped shadow copy (~1.5 MB vs 21 MB raw) BEFORE replacing STORE_PATH.
+      // Skip expensive re-gzip on fast metadata-only saves when a valid shadow snapshot already exists.
+      if (!canSkipEpisodesWrite || !fs.existsSync(SHADOW_STORE_GZ_PATH)) {
+        try {
+          const shadowBuf = zlib.gzipSync(Buffer.from(JSON.stringify(existing), 'utf8'), { level: 6 });
+          const shadowTmp = path.resolve(
+            DATA_DIR,
+            `dastaan-store.shadow.${process.pid}.${Date.now()}.gz.tmp`
+          );
+          fs.writeFileSync(shadowTmp, shadowBuf);
+          fs.renameSync(shadowTmp, SHADOW_STORE_GZ_PATH);
+          if (fs.existsSync(SHADOW_STORE_PATH)) {
+            try { fs.unlinkSync(SHADOW_STORE_PATH); } catch { /* ignore */ }
+          }
+        } catch {
+          // non-fatal shadow copy update
+        }
       }
     }
   }
 
   const nonce = crypto.randomBytes(4).toString('hex');
+
+  // 1. Write full episodes array losslessly to gzipped external file (~1.2 MB for 26k episodes, ~6.7 MB for 150k!)
+  // When skipEpisodesWrite is requested and EPISODES_GZ_PATH exists, preserve it untouched for ~100x faster metadata writes.
+  let expectedEpSize: number | null = null;
+  if (!canSkipEpisodesWrite) {
+    const epsGzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(normalized.episodes), 'utf8'), { level: 6 });
+    expectedEpSize = epsGzBuf.length;
+    const epsExpectedSha = crypto.createHash('sha256').update(epsGzBuf).digest('hex');
+    const epsTmpPath = path.resolve(DATA_DIR, `dastaan-episodes.${process.pid}.${Date.now()}.${nonce}.gz.tmp`);
+    fs.writeFileSync(epsTmpPath, epsGzBuf);
+    const epsReadbackSha = crypto.createHash('sha256').update(fs.readFileSync(epsTmpPath)).digest('hex');
+    if (epsReadbackSha !== epsExpectedSha) {
+      try { fs.unlinkSync(epsTmpPath); } catch { /* ignore */ }
+      throw new Error('DLP verification failed: episodes gzip SHA-256 mismatch.');
+    }
+    fs.renameSync(epsTmpPath, EPISODES_GZ_PATH);
+  }
+
+  // 2. Write slim metadata store (~1.8 MB) without duplicating episodes array
+  const slimPayload: AppStoreData = {
+    ...normalized,
+    episodes: [],
+    episodesExternal: true,
+  };
   const tmpPath = path.resolve(
     DATA_DIR,
     `dastaan-store.${process.pid}.${Date.now()}.${nonce}.tmp`
   );
-  const useCompact = normalized.episodes.length > 500 || normalized.content.length > 150;
-  const serialized = useCompact
-    ? JSON.stringify(normalized)
-    : JSON.stringify(normalized, null, 2);
-
+  const serialized = JSON.stringify(slimPayload);
   const buf = Buffer.from(serialized, 'utf8');
   const expectedSha = crypto.createHash('sha256').update(buf).digest('hex');
   fs.writeFileSync(tmpPath, buf);
@@ -629,10 +851,22 @@ export function saveStore(
   fs.renameSync(tmpPath, STORE_PATH);
 
   const finalStat = readFileStatSafe(STORE_PATH);
-  if (!finalStat || finalStat.size !== buf.length) {
+  const finalEpStat = readFileStatSafe(EPISODES_GZ_PATH);
+  if (
+    !finalStat ||
+    finalStat.size !== buf.length ||
+    !finalEpStat ||
+    (expectedEpSize !== null && finalEpStat.size !== expectedEpSize)
+  ) {
     throw new Error('DLP read-back verification failed after atomic store save.');
   }
-  storeCache = { data: normalized, mtimeMs: finalStat.mtimeMs, size: finalStat.size };
+  storeCache = {
+    data: normalized,
+    mtimeMs: finalStat.mtimeMs,
+    size: finalStat.size,
+    epMtimeMs: finalEpStat.mtimeMs,
+    epSize: finalEpStat.size,
+  };
 
   if (!options?.skipAutoBackupHook && afterStoreSaveHook) {
     try {

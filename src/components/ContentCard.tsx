@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { Bookmark, Info, Play, Tv } from 'lucide-react';
+import React from 'react';
+import { Bookmark, Info, Play } from 'lucide-react';
 import type { MediaContent } from '../types';
 import type { Translations } from '../i18n';
-import { buildResponsiveMediaUrl } from '../utils/mediaUrl';
+import { StandardPoster } from './StandardPoster';
 
 interface ContentCardProps {
   item: MediaContent;
@@ -15,10 +15,6 @@ interface ContentCardProps {
   priority?: boolean;
 }
 
-// Shared in-memory image status cache so revisiting pages paints cached posters instantaneously
-const loadedPosterUrls = new Set<string>();
-const failedPosterUrls = new Set<string>();
-
 const ContentCardInner: React.FC<ContentCardProps> = ({
   item,
   t,
@@ -29,43 +25,6 @@ const ContentCardInner: React.FC<ContentCardProps> = ({
   progressPercent,
   priority = false,
 }) => {
-  const primaryCandidate = buildResponsiveMediaUrl(item.posterUrl, 360);
-  const originalCandidate = buildResponsiveMediaUrl(item.posterOriginalUrl, 360);
-
-  const [imgStage, setImgStage] = useState<'primary' | 'original' | 'failed'>(() => {
-    if (primaryCandidate && !failedPosterUrls.has(primaryCandidate)) return 'primary';
-    if (originalCandidate && !failedPosterUrls.has(originalCandidate)) return 'original';
-    return primaryCandidate || originalCandidate ? 'primary' : 'failed';
-  });
-  const [imgLoaded, setImgLoaded] = useState<boolean>(() => {
-    const initial =
-      primaryCandidate && !failedPosterUrls.has(primaryCandidate)
-        ? primaryCandidate
-        : originalCandidate;
-    return Boolean(initial && loadedPosterUrls.has(initial));
-  });
-
-  useEffect(() => {
-    const nextStage =
-      primaryCandidate && !failedPosterUrls.has(primaryCandidate)
-        ? 'primary'
-        : originalCandidate && !failedPosterUrls.has(originalCandidate)
-          ? 'original'
-          : primaryCandidate || originalCandidate
-            ? 'primary'
-            : 'failed';
-    setImgStage(nextStage);
-    const nextSrc = nextStage === 'primary' ? primaryCandidate : nextStage === 'original' ? originalCandidate : '';
-    setImgLoaded(Boolean(nextSrc && loadedPosterUrls.has(nextSrc)));
-  }, [item.id, primaryCandidate, originalCandidate]);
-
-  const activePosterSrc =
-    imgStage === 'primary'
-      ? primaryCandidate
-      : imgStage === 'original'
-        ? originalCandidate
-        : '';
-
   const displayTitle = item.titleConfirmed ? item.title : t.labels.comingSoonTitle;
   const releaseDisplay =
     item.releaseDateConfirmed && item.releaseDate
@@ -95,7 +54,7 @@ const ContentCardInner: React.FC<ContentCardProps> = ({
     }
     if (item.releaseStatus === 'finished') {
       return {
-        label: t.statuses.finished,
+        label: item.type === 'movie' ? t.statuses.released : t.statuses.finished,
         cls: 'border-[#8295AD]/45 bg-[#071426]/85 text-[#DCEBFA]',
       };
     }
@@ -107,55 +66,22 @@ const ContentCardInner: React.FC<ContentCardProps> = ({
 
   return (
     <article className="group relative flex flex-col rounded-2xl dm-card dm-card-hover overflow-hidden w-full max-w-[230px] mx-auto min-w-0 focus-within:border-[#19BDF2]">
-      {/* Uncropped Portrait Poster Stage */}
+      {/* Standardized 2:3 Portrait Poster Stage (Shaidai & Zabt Reference Standard) */}
       <div
         role="button"
         tabIndex={0}
         data-tv-focusable="true"
         aria-label={`${displayTitle} ${t.actions.details}`}
         onClick={() => onDetails(item)}
-        className="relative aspect-[2/3] w-full bg-[radial-gradient(ellipse_at_top,#17325C_0%,#101F38_60%,#071426_100%)] overflow-hidden cursor-pointer"
+        className="relative w-full cursor-pointer"
       >
-        {/* Lightweight shimmer shown only until image finishes decoding */}
-        {activePosterSrc && !imgLoaded && (
-          <div aria-hidden="true" className="absolute inset-0 dm-poster-shimmer pointer-events-none" />
-        )}
-        {activePosterSrc ? (
-          <img
-            src={activePosterSrc}
-            alt={displayTitle}
-            width={240}
-            height={360}
-            loading={priority ? 'eager' : 'lazy'}
-            decoding={priority ? 'sync' : 'async'}
-            fetchPriority={priority ? 'high' : 'low'}
-            referrerPolicy="no-referrer"
-            onLoad={() => {
-              loadedPosterUrls.add(activePosterSrc);
-              failedPosterUrls.delete(activePosterSrc);
-              setImgLoaded(true);
-            }}
-            onError={() => {
-              failedPosterUrls.add(activePosterSrc);
-              if (imgStage === 'primary' && originalCandidate && originalCandidate !== primaryCandidate) {
-                setImgLoaded(loadedPosterUrls.has(originalCandidate));
-                setImgStage('original');
-              } else {
-                setImgStage('failed');
-              }
-            }}
-            className={`relative z-0 h-full w-full object-contain transition-opacity duration-200 group-hover:scale-[1.02] ${
-              imgLoaded ? 'opacity-100' : 'opacity-0'
-            }`}
-          />
-        ) : (
-          <div className="h-full w-full flex flex-col items-center justify-center p-4 text-center bg-gradient-to-b from-[#101F38] to-[#071426]">
-            <Tv className="h-8 w-8 text-[#19BDF2]/80 mb-2" />
-            <span className="text-xs font-medium text-[#8295AD] line-clamp-2">
-              {displayTitle}
-            </span>
-          </div>
-        )}
+        <StandardPoster
+          posterUrl={item.posterUrl}
+          originalPosterUrl={item.posterOriginalUrl}
+          title={displayTitle}
+          widthHint={480}
+          priority={priority}
+        >
 
         {/* Deep Cinematic Scrim */}
         <div className="absolute inset-x-0 bottom-0 h-32 bg-gradient-to-t from-[#071426] via-[#071426]/75 to-transparent pointer-events-none" />
@@ -209,6 +135,7 @@ const ContentCardInner: React.FC<ContentCardProps> = ({
             />
           </div>
         )}
+        </StandardPoster>
       </div>
 
       {/* Compact Glass Action Strip */}

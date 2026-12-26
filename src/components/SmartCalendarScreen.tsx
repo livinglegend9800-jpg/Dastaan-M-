@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bookmark, Calendar, Clock, Loader2, Sparkles, Tv } from 'lucide-react';
+import { Bookmark, Calendar, Clock, Loader2, Tv } from 'lucide-react';
 import { apiFetch, safeParseJson } from '../api';
 import type { MediaContent } from '../types';
 import { buildResponsiveMediaUrl } from '../utils/mediaUrl';
@@ -15,6 +15,7 @@ interface CalendarDramaEntry {
   releaseYear?: number;
   dateConfirmed?: boolean;
   broadcastSchedule?: string;
+  weeklySchedule?: Array<{ day: string; time?: string }>;
   castNames: string[];
   isSavedByUser: boolean;
 }
@@ -50,6 +51,7 @@ interface SmartCalendarPayload {
   finishedDramas: CalendarDramaEntry[];
   recentEpisodeReleases: CalendarEpisodeEntry[];
   promoReleases: CalendarPromoEntry[];
+  channels?: string[];
 }
 
 interface SmartCalendarScreenProps {
@@ -68,8 +70,11 @@ export const SmartCalendarScreen: React.FC<SmartCalendarScreenProps> = ({
   const [data, setData] = useState<SmartCalendarPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [channelFilter, setChannelFilter] = useState<string>('all');
 
   const contentMap = useMemo(() => new Map(content.map((c) => [c.id, c])), [content]);
+  const matchesChannel = (ch?: string) =>
+    channelFilter === 'all' || (ch || '').trim().toLowerCase() === channelFilter.toLowerCase();
 
   useEffect(() => {
     let cancelled = false;
@@ -135,18 +140,28 @@ export const SmartCalendarScreen: React.FC<SmartCalendarScreenProps> = ({
           </span>
           {d.channelOrStudio && <span className="text-[#8295AD] truncate">{d.channelOrStudio}</span>}
         </div>
-        <p className="text-[11px] text-[#DCEBFA] flex items-center gap-1">
-          <Clock className="h-3 w-3 text-[#19BDF2] shrink-0" />
-          <span className="truncate">
+        <div className="space-y-0.5 text-[11px] text-[#DCEBFA]">
+          <p className="flex items-center gap-1">
+            <Clock className="h-3 w-3 text-[#19BDF2] shrink-0" />
+            <span className="truncate">
+              {Array.isArray(d.weeklySchedule) && d.weeklySchedule.length > 0
+                ? d.weeklySchedule
+                    .map((w) => (w.time ? `${w.day.slice(0, 3)} ${w.time}` : w.day.slice(0, 3)))
+                    .join(', ')
+                : d.broadcastSchedule
+                  ? d.broadcastSchedule
+                  : 'Schedule not announced'}
+            </span>
+          </p>
+          <p className="text-[10px] text-[#8295AD] truncate tabular-nums">
+            Premiere:{' '}
             {d.dateConfirmed && d.releaseDate
               ? d.releaseDate
-              : d.broadcastSchedule
-                ? d.broadcastSchedule
-                : d.releaseYear
-                  ? `${d.releaseYear} · Schedule not announced`
-                  : 'Schedule not verified'}
-          </span>
-        </p>
+              : d.releaseYear
+                ? String(d.releaseYear)
+                : 'Not verified'}
+          </p>
+        </div>
         {d.castNames.length > 0 && (
           <p className="text-[10px] text-[#8295AD] truncate">
             Cast: {d.castNames.join(', ')}
@@ -165,7 +180,7 @@ export const SmartCalendarScreen: React.FC<SmartCalendarScreenProps> = ({
             <span>Smart Release Calendar</span>
           </h1>
           <p className="text-xs sm:text-sm text-[#8295AD]">
-            Verified Pakistani drama schedules, airing days, upcoming releases, and official promos.
+            Central Release Calendar for verified upcoming Pakistani dramas, currently airing schedules, and weekly broadcast timings.
           </p>
         </div>
 
@@ -194,6 +209,36 @@ export const SmartCalendarScreen: React.FC<SmartCalendarScreenProps> = ({
         </div>
       </div>
 
+      {data && Array.isArray(data.channels) && data.channels.length > 0 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          <button
+            type="button"
+            onClick={() => setChannelFilter('all')}
+            className={`min-h-[30px] px-3 rounded-full text-[11px] font-semibold border whitespace-nowrap cursor-pointer ${
+              channelFilter === 'all'
+                ? 'bg-[#19BDF2] border-[#19BDF2] text-[#04101F]'
+                : 'bg-[#071426]/80 border-white/10 text-[#8295AD] hover:text-white'
+            }`}
+          >
+            All Channels
+          </button>
+          {data.channels.map((ch) => (
+            <button
+              key={ch}
+              type="button"
+              onClick={() => setChannelFilter(ch)}
+              className={`min-h-[30px] px-3 rounded-full text-[11px] font-semibold border whitespace-nowrap cursor-pointer ${
+                channelFilter === ch
+                  ? 'bg-[#19BDF2] border-[#19BDF2] text-[#04101F]'
+                  : 'bg-[#071426]/80 border-white/10 text-[#8295AD] hover:text-white'
+              }`}
+            >
+              {ch}
+            </button>
+          ))}
+        </div>
+      )}
+
       {loading ? (
         <div className="dm-card rounded-2xl p-6 flex items-center gap-2 text-xs text-[#DCEBFA]">
           <Loader2 className="h-4 w-4 animate-spin text-[#19BDF2]" />
@@ -201,13 +246,15 @@ export const SmartCalendarScreen: React.FC<SmartCalendarScreenProps> = ({
         </div>
       ) : data ? (
         <div className="space-y-7">
-          {(statusFilter === 'all' || statusFilter === 'on_air') && data.currentlyAiring.length > 0 && (
+          {(statusFilter === 'all' || statusFilter === 'on_air') && data.currentlyAiring.filter((d) => matchesChannel(d.channelOrStudio)).length > 0 && (
             <section className="space-y-3">
               <h2 className="font-display text-lg font-bold text-white">Currently On Air</h2>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {data.currentlyAiring.map((d) =>
-                  renderDramaCard(d, 'On Air', 'border-[#19BDF2]/65 bg-[#19BDF2]/10 text-[#19BDF2]')
-                )}
+                {data.currentlyAiring
+                  .filter((d) => matchesChannel(d.channelOrStudio))
+                  .map((d) =>
+                    renderDramaCard(d, 'On Air', 'border-[#19BDF2]/65 bg-[#19BDF2]/10 text-[#19BDF2]')
+                  )}
               </div>
             </section>
           )}
@@ -215,15 +262,17 @@ export const SmartCalendarScreen: React.FC<SmartCalendarScreenProps> = ({
           {(statusFilter === 'all' || statusFilter === 'upcoming') && (
             <section className="space-y-3">
               <h2 className="font-display text-lg font-bold text-white">Upcoming Dramas</h2>
-              {data.upcomingDramas.length === 0 ? (
+              {data.upcomingDramas.filter((d) => matchesChannel(d.channelOrStudio)).length === 0 ? (
                 <p className="text-xs text-[#8295AD]">
                   No upcoming dramas with verified release entries yet.
                 </p>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {data.upcomingDramas.map((d) =>
-                    renderDramaCard(d, 'Upcoming', 'border-amber-400/50 bg-amber-400/10 text-amber-200')
-                  )}
+                  {data.upcomingDramas
+                    .filter((d) => matchesChannel(d.channelOrStudio))
+                    .map((d) =>
+                      renderDramaCard(d, 'Upcoming', 'border-amber-400/50 bg-amber-400/10 text-amber-200')
+                    )}
                 </div>
               )}
             </section>
@@ -250,43 +299,6 @@ export const SmartCalendarScreen: React.FC<SmartCalendarScreenProps> = ({
                     <span className="text-[10px] font-mono text-[#19BDF2] shrink-0">
                       {ep.releaseDate}
                     </span>
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
-
-          {statusFilter === 'all' && data.promoReleases.length > 0 && (
-            <section className="space-y-3">
-              <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-[#19BDF2]" />
-                <span>Latest Official Promos</span>
-              </h2>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {data.promoReleases.slice(0, 9).map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => p.linkedContentId && openDramaById(p.linkedContentId)}
-                    className="rounded-2xl bg-[#0A1930]/90 border border-white/10 hover:border-[#19BDF2] p-3 text-left flex gap-3 cursor-pointer"
-                  >
-                    {p.thumbnailUrl && (
-                      <img
-                        src={buildResponsiveMediaUrl(p.thumbnailUrl, 320)}
-                        alt={p.title}
-                        loading="lazy"
-                        className="w-24 aspect-video rounded-lg object-cover shrink-0 bg-[#071426]"
-                      />
-                    )}
-                    <div className="min-w-0 space-y-1">
-                      <p className="text-[10px] font-bold uppercase text-[#19BDF2]">
-                        {p.category === 'upcoming_drama' ? 'Drama Promo' : 'Episode Promo'}
-                      </p>
-                      <p className="text-xs font-bold text-white line-clamp-2">{p.title}</p>
-                      <p className="text-[10px] text-[#8295AD] truncate">
-                        {p.channelName || p.dramaTitle}
-                      </p>
-                    </div>
                   </button>
                 ))}
               </div>

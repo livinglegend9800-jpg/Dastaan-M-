@@ -888,17 +888,32 @@ export interface FirestoreCatalogOverlay {
   version: number;
 }
 
+let lastOverlayFetchAt = 0;
+let lastOverlayKnownVersion = -1;
+const OVERLAY_COOLDOWN_MS = 60_000;
+
 export async function fetchPublishedCatalogOverlayFromFirestore(
   knownVersion = 0
 ): Promise<FirestoreCatalogOverlay | null> {
   if (!db) return null;
+  const now = Date.now();
+  // Avoid hammering Firestore with repeated overlay checks during rapid refreshes/focus events
+  if (lastOverlayFetchAt > 0 && now - lastOverlayFetchAt < OVERLAY_COOLDOWN_MS && knownVersion === lastOverlayKnownVersion) {
+    return null;
+  }
   const firestore = db;
   try {
-    // Check single metadata doc FIRST so unchanged refreshes cost only 1 read instead of scanning collections
+    lastOverlayFetchAt = now;
+    lastOverlayKnownVersion = knownVersion;
+    // Check single metadata doc FIRST so unchanged/empty overlays cost at most 1 read
     const metaSnap = await getDoc(doc(firestore, 'catalog_meta', 'live')).catch(() => null);
     const metaData = metaSnap?.exists() ? metaSnap.data() : null;
     const version = metaData && typeof metaData.version === 'number' ? metaData.version : 0;
-    if (knownVersion > 0 && version > 0 && version === knownVersion) {
+    // Never scan 4 collections (up to 800 reads!) when catalog_meta/live doesn't exist yet
+    if (version <= 0) {
+      return null;
+    }
+    if (knownVersion > 0 && version === knownVersion) {
       return {
         unchanged: true,
         content: [],
@@ -964,16 +979,18 @@ export async function fetchPublishedCatalogOverlayFromFirestore(
             // fallback to scalar doc fields
           }
         }
-        const ts = data.updatedAt?.toDate?.()?.toISOString?.() || new Date().toISOString();
+        // Only emit scalar fallback when full doc metadata (title + poster) is present; avoid partial title-only stubs
+        if (!data.title || typeof data.title !== 'string') continue;
+        const ts = data.updatedAt?.toDate?.()?.toISOString?.() || '';
         content.push({
           id: data.id || d.id,
           type: data.type || 'drama',
-          title: data.title || 'Untitled',
+          title: data.title,
           titleConfirmed: Boolean(data.titleConfirmed ?? true),
           description: data.description || '',
           channelOrStudio: data.channelOrStudio || '',
           genres: Array.isArray(data.genres) ? data.genres : [],
-          cast: [],
+          cast: Array.isArray(data.cast) ? data.cast : [],
           posterUrl: data.posterUrl || '',
           backdropUrl: data.backdropUrl || '',
           releaseStatus: data.releaseStatus || 'finished',
@@ -985,7 +1002,7 @@ export async function fetchPublishedCatalogOverlayFromFirestore(
           verificationStatus: 'approved',
           isPublished: true,
           sourceReference: data.sourceReference || 'firestore_live',
-          viewCount: 0,
+          viewCount: typeof data.viewCount === 'number' ? data.viewCount : 0,
           createdAt: ts,
           updatedAt: ts,
         });
@@ -1073,10 +1090,10 @@ export function subscribeToCatalogChangesFromFirestore(
         const ver = typeof snap.data()?.version === 'number' ? snap.data()!.version : 0;
         if (first) {
           first = false;
-          if (ver > 0) onUpdate(ver);
+          // Do NOT trigger a second catalog fetch immediately on initial mount snapshot
           return;
         }
-        onUpdate(ver);
+        if (ver > 0) onUpdate(ver);
       },
       () => {
         // Non-blocking: SSE and manual refresh continue working seamlessly

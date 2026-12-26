@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" style="background-color:#071426;color:#DCEBFA;">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -16,21 +16,28 @@
     <meta name="apple-mobile-web-app-title" content="Dastaan M+" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link
-      rel="preload"
-      as="image"
-      href="/assets/aistudio/file_000000003230820b97ef748f246cda6c_6c3e0a5a.png"
-      fetchpriority="high"
-    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Arabic:wght@400;500;600;700&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Arabic:wght@400;500;600;700&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
   </head>
-  <body class="bg-[#071426] text-[#DCEBFA] antialiased selection:bg-[#19BDF2]/30 selection:text-white">
-    <div id="root"></div>
+  <body style="margin:0;background-color:#071426;color:#DCEBFA;" class="bg-[#071426] text-[#DCEBFA] antialiased selection:bg-[#19BDF2]/30 selection:text-white">
+    <div id="root">
+      <div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:radial-gradient(ellipse at top,#10264B 0%,#0A1930 48%,#071426 100%);color:#DCEBFA;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center;">
+        <div style="font-size:28px;font-weight:700;letter-spacing:-0.02em;">Dastaan <span style="color:#19BDF2;">M+</span></div>
+        <div style="margin-top:10px;font-size:12px;color:#8295AD;letter-spacing:0.04em;">Loading experience...</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

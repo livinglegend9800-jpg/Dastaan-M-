@@ -1,0 +1,349 @@
+{
+  "executedAt": "2026-12-26T08:54:38.342Z",
+  "recoveredFromBackup": "backups/backup-pre_delete-2026-12-26T08-17-32-689Z-61de17.json.gz",
+  "addedContentFromBackup": 965,
+  "addedEpisodesFromBackup": 39888,
+  "addedPromosFromBackup": 955,
+  "beforeCleanup": {
+    "content": 1529,
+    "episodes": 61995,
+    "promos": 1001
+  },
+  "removedCounts": {
+    "scene_clip_playlist": 344,
+    "ramadan_transmission": 13,
+    "non_drama_promo_or_talkshow": 3,
+    "pre_2016_drama_non_protected": 20
+  },
+  "removedContentTotal": 380,
+  "removedEpisodesTotal": 8505,
+  "protectedPre2016Kept": [
+    "Kitni Girhain Baaki Hain (2011)",
+    "Chup Raho (2014)"
+  ],
+  "pre2024LowViewsRule": "Skipped automatic deletion because only 5 dramas have verified view counts stored; rule forbids deleting unverified records or inventing view counts.",
+  "afterCleanup": {
+    "content": 1149,
+    "dramas": 957,
+    "movies": 185,
+    "osts": 7,
+    "publishedContent": 981,
+    "savedDraftContent": 124,
+    "unpublishedContent": 44,
+    "episodes": 53490,
+    "publishedEpisodes": 47058,
+    "savedDraftEpisodes": 6320,
+    "unpublishedEpisodes": 112,
+    "promos": 1001
+  },
+  "removedSampleTitles": [
+    {
+      "title": "Humsafar",
+      "ch": "HUM TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Zindagi Gulzar Hai",
+      "ch": "HUM TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Wonderland",
+      "ch": "Green Entertainment",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Breaking News",
+      "ch": "Green Entertainment",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Shararat",
+      "ch": "Green Entertainment",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Khuda Gawah",
+      "ch": "Green Entertainment",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Dastoor",
+      "ch": "Green Entertainment",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Bashar Momin",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Malika-e-Aliya",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Khushiyan",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Rani",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Meri Zaat Zarra-e-Benishan",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Doraha",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Khan!",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "She",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Uraan (2010 TV series)",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Khuda aur Mohabbat",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Nikah (serial)",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Bojh",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Tapish",
+      "ch": "Geo TV",
+      "reason": "pre_2016_drama_non_protected"
+    },
+    {
+      "title": "Episode 6 Scenes | Dastakhat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 50 Scenes | Pehli Mohabbat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 20 Scenes | Hijr",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 61 Scenes | FINAL | Judwaa",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 51 Scenes | Pehli Mohabbat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 9 Scenes | Shirin Farhad",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 52 Scenes | Pehli Mohabbat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 53 Scenes | Pehli Mohabbat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 10 Scenes | Shirin Farhad",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 8 Scenes | Ilzam e Ishq",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 21 Scenes | Meri Tanhai",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 7 Scenes | Dastakhat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 54 Scenes | Pehli Mohabbat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 13 Scenes | Agar Tum Sath Ho",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 55 Scenes | Pehli Mohabbat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 56 Scenes | Pehli Mohabbat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 8 Scenes | Dastakhat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 9 Scenes | Dastakhat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 8 Scenes | Raaja Rani",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    },
+    {
+      "title": "Episode 10 Scenes | Dastakhat",
+      "ch": "HUM TV",
+      "reason": "scene_clip_playlist"
+    }
+  ],
+  "updatedAt": "2026-12-26T08:56:28.827Z",
+  "restoredMisdatedModernDramas": [
+    {
+      "title": "Wonderland",
+      "oldWikiYear": 2013,
+      "eps": 13
+    },
+    {
+      "title": "Breaking News",
+      "oldWikiYear": 2002,
+      "eps": 24
+    },
+    {
+      "title": "Shararat",
+      "oldWikiYear": 2003,
+      "eps": 90
+    },
+    {
+      "title": "Khuda Gawah",
+      "oldWikiYear": 2007,
+      "eps": 100
+    },
+    {
+      "title": "Dastoor",
+      "oldWikiYear": 1997,
+      "eps": 94
+    },
+    {
+      "title": "Rani",
+      "oldWikiYear": 2011,
+      "eps": 44
+    },
+    {
+      "title": "Khan!",
+      "oldWikiYear": 1975,
+      "eps": 161
+    },
+    {
+      "title": "Uraan (2010 TV series)",
+      "oldWikiYear": 2010,
+      "eps": 44
+    },
+    {
+      "title": "Khuda aur Mohabbat",
+      "oldWikiYear": 2011,
+      "eps": 39
+    },
+    {
+      "title": "Nikah (serial)",
+      "oldWikiYear": 2015,
+      "eps": 97
+    },
+    {
+      "title": "Bojh",
+      "oldWikiYear": 2015,
+      "eps": 77
+    },
+    {
+      "title": "Tapish",
+      "oldWikiYear": 1989,
+      "eps": 35
+    },
+    {
+      "title": "Daam-e-Mohabbat",
+      "oldWikiYear": 2011,
+      "eps": 69
+    },
+    {
+      "title": "Deewar",
+      "oldWikiYear": 1998,
+      "eps": 84
+    },
+    {
+      "title": "Bulbulay",
+      "oldWikiYear": 2009,
+      "eps": 744
+    },
+    {
+      "title": "Ghar Jamai",
+      "oldWikiYear": 1997,
+      "eps": 101
+    },
+    {
+      "title": "Mein Hari Piya",
+      "oldWikiYear": 2013,
+      "eps": 63
+    },
+    {
+      "title": "What's New",
+      "oldWikiYear": 2002,
+      "eps": 4692
+    },
+    {
+      "title": "Shikwa",
+      "oldWikiYear": 2014,
+      "eps": 101
+    },
+    {
+      "title": "Mahnoor",
+      "oldWikiYear": 2004,
+      "eps": 65
+    },
+    {
+      "title": "What's New Scooby-Doo?",
+      "oldWikiYear": 2002,
+      "eps": 285
+    }
+  ]
+}

@@ -89,6 +89,14 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
     totalNonDemoRecoverableEpisodes: number;
     totalDemoPlaceholderEpisodes: number;
     missingLocalMediaRefs: string[];
+    cloudLargerSlotAvailable?: {
+      slot: 'latest_complete' | 'previous_good';
+      contentCount: number;
+      dramasCount: number;
+      moviesCount: number;
+      episodesCount: number;
+      createdAt?: string;
+    } | null;
   } | null>(null);
   const [mergingMissing, setMergingMissing] = useState(false);
 
@@ -150,7 +158,9 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
     setErrorMsg(null);
     try {
       const resp = await apiFetch('/api/admin/recovery/scan', {
-        headers: effectiveToken ? { Authorization: `Bearer ${effectiveToken}` } : undefined,
+        token: effectiveToken,
+        includeFirebaseToken: true,
+        skipCache: true,
       });
       const parsed = await safeParseJson<{
         ok?: boolean;
@@ -161,11 +171,19 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
           totalNonDemoRecoverableEpisodes: number;
           totalDemoPlaceholderEpisodes: number;
           missingLocalMediaRefs: string[];
+          cloudLargerSlotAvailable?: {
+            slot: 'latest_complete' | 'previous_good';
+            contentCount: number;
+            dramasCount: number;
+            moviesCount: number;
+            episodesCount: number;
+            createdAt?: string;
+          } | null;
         };
       }>(resp);
       if (resp.ok && parsed.ok && parsed.data?.report) {
         setRecoveryScanSummary(parsed.data.report);
-        showNotice('Forensic recovery scan complete across all local stores and backups.');
+        showNotice('Forensic recovery scan complete across local stores, backups, and cloud slots.');
       } else {
         setErrorMsg(parsed.data?.error || 'Recovery scan failed.');
       }
@@ -174,17 +192,15 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
     }
   };
 
-  const handleSafeMergeRestore = async () => {
+  const handleSafeMergeRestore = async (targetBackupId = 'latest') => {
     setMergingMissing(true);
     setErrorMsg(null);
     try {
       const resp = await apiFetch('/api/admin/backups/restore-merge', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(effectiveToken ? { Authorization: `Bearer ${effectiveToken}` } : {}),
-        },
-        body: JSON.stringify({ backupId: 'latest', includeDemoPlaceholders: false }),
+        token: effectiveToken,
+        includeFirebaseToken: true,
+        body: JSON.stringify({ backupId: targetBackupId, includeDemoPlaceholders: false }),
       });
       const parsed = await safeParseJson<{
         ok?: boolean;
@@ -604,7 +620,7 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
                     <button
                       type="button"
                       disabled={mergingMissing}
-                      onClick={handleSafeMergeRestore}
+                      onClick={() => void handleSafeMergeRestore('latest')}
                       className="dm-row-btn min-h-[36px] px-3.5 rounded-full text-[11px] font-semibold text-emerald-200 border-emerald-500/35 hover:border-emerald-400 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       {mergingMissing ? (
@@ -614,6 +630,25 @@ export const AdminBackupDashboard: React.FC<AdminBackupDashboardProps> = ({
                       )}
                       <span>{mergingMissing ? 'Merging...' : 'Safe Merge Missing Only'}</span>
                     </button>
+                    {recoveryScanSummary?.cloudLargerSlotAvailable && (
+                      <button
+                        type="button"
+                        disabled={mergingMissing}
+                        onClick={() =>
+                          void handleSafeMergeRestore(
+                            recoveryScanSummary.cloudLargerSlotAvailable?.slot === 'previous_good'
+                              ? 'cloud_previous'
+                              : 'cloud_latest'
+                          )
+                        }
+                        className="dm-row-btn min-h-[36px] px-3.5 rounded-full text-[11px] font-semibold text-[#38BDF8] border-[#0EA5E9]/50 hover:border-[#38BDF8] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Cloud className="h-3.5 w-3.5" />
+                        <span>
+                          Merge from Cloud ({recoveryScanSummary.cloudLargerSlotAvailable.contentCount} titles / {recoveryScanSummary.cloudLargerSlotAvailable.episodesCount} eps)
+                        </span>
+                      </button>
+                    )}
                   </div>
                   {recoveryScanSummary && (
                     <div className="rounded-xl bg-[#071426]/90 border border-[#19BDF2]/30 px-3 py-2.5 text-[11px] text-[#DCEBFA] space-y-1">

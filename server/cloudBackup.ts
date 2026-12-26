@@ -295,6 +295,125 @@ export interface CloudUploadMetadata {
   actorEmail?: string;
 }
 
+export interface CloudSlotSummary {
+  slot: CloudBackupSlot;
+  exists: boolean;
+  source: 'r2' | 'firestore' | 'none';
+  label?: string;
+  sha256?: string;
+  sizeBytes?: number;
+  createdAt?: string;
+  counts?: {
+    content?: number;
+    dramas?: number;
+    movies?: number;
+    osts?: number;
+    episodes?: number;
+    publishedContent?: number;
+    publishedEpisodes?: number;
+    promos?: number;
+    channels?: number;
+  };
+  error?: string;
+}
+
+export async function inspectCloudBackupSlotMetadata(
+  slot: CloudBackupSlot,
+  firebaseIdToken?: string | null
+): Promise<CloudSlotSummary> {
+  const fsInfo = getFirestoreBaseInfo();
+  if (fsInfo && firebaseIdToken && firebaseIdToken.length > 20) {
+    try {
+      const docId = SLOT_DOC_IDS[slot];
+      const metaResp = await fetch(
+        `${fsInfo.docsBaseUrl}/system_backups/${encodeURIComponent(docId)}`,
+        {
+          headers: { Authorization: `Bearer ${firebaseIdToken}` },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      if (metaResp.ok) {
+        const docJson = (await metaResp.json()) as {
+          fields?: {
+            label?: { stringValue?: string };
+            sha256?: { stringValue?: string };
+            sizeBytes?: { integerValue?: string };
+            summaryJson?: { stringValue?: string };
+          };
+          updateTime?: string;
+        };
+        let parsedSummary: { createdAt?: string; counts?: CloudSlotSummary['counts'] } = {};
+        try {
+          if (docJson.fields?.summaryJson?.stringValue) {
+            parsedSummary = JSON.parse(docJson.fields.summaryJson.stringValue);
+          }
+        } catch {
+          // ignore invalid summaryJson
+        }
+        return {
+          slot,
+          exists: true,
+          source: 'firestore',
+          label: docJson.fields?.label?.stringValue,
+          sha256: docJson.fields?.sha256?.stringValue,
+          sizeBytes: Number(docJson.fields?.sizeBytes?.integerValue || '0') || undefined,
+          createdAt: parsedSummary.createdAt || docJson.updateTime,
+          counts: parsedSummary.counts,
+        };
+      }
+      if (metaResp.status === 404) {
+        return { slot, exists: false, source: 'firestore' };
+      }
+      return {
+        slot,
+        exists: false,
+        source: 'firestore',
+        error: `Firestore metadata check returned HTTP ${metaResp.status}.`,
+      };
+    } catch (err) {
+      return {
+        slot,
+        exists: false,
+        source: 'firestore',
+        error: err instanceof Error ? err.message : 'Firestore metadata check failed.',
+      };
+    }
+  }
+
+  const r2 = getR2Config();
+  if (r2) {
+    try {
+      const metaResp = await signedR2Request(r2, 'GET', `${SLOT_DOC_IDS[slot]}.meta.json`);
+      if (metaResp.ok) {
+        const json = (await metaResp.json()) as {
+          label?: string;
+          sha256?: string;
+          sizeBytes?: number;
+          updatedAt?: string;
+        };
+        return {
+          slot,
+          exists: true,
+          source: 'r2',
+          label: json.label,
+          sha256: json.sha256,
+          sizeBytes: json.sizeBytes,
+          createdAt: json.updatedAt,
+        };
+      }
+    } catch {
+      // ignore R2 metadata check failure
+    }
+  }
+
+  return {
+    slot,
+    exists: false,
+    source: 'none',
+    error: 'Owner Google sign-in or R2 credentials required to inspect cloud backups.',
+  };
+}
+
 export interface CloudUploadResult {
   r2Uploaded: boolean;
   firestoreUploaded: boolean;
@@ -306,12 +425,47 @@ export async function uploadCloudBackupBundle(
   slot: CloudBackupSlot,
   envelopeJson: string,
   meta: CloudUploadMetadata,
-  firebaseIdToken?: string | null
+  firebaseIdToken?: string | null,
+  options?: { allowSmallerCloudOverwrite?: boolean }
 ): Promise<CloudUploadResult> {
   const uploadedProviders: ('local' | 'r2' | 'firestore')[] = ['local'];
   const warnings: string[] = [];
   let r2Uploaded = false;
   let firestoreUploaded = false;
+
+  // Guard against overwriting a larger remote Firestore backup slot with a smaller snapshot unless explicitly allowed
+  if (!options?.allowSmallerCloudOverwrite && firebaseIdToken && firebaseIdToken.length > 20) {
+    try {
+      let localCounts: { content?: number; episodes?: number } = {};
+      try {
+        localCounts = (JSON.parse(meta.summaryJson) as { counts?: { content?: number; episodes?: number } })?.counts || {};
+      } catch {
+        localCounts = {};
+      }
+      const remoteMeta = await inspectCloudBackupSlotMetadata(slot, firebaseIdToken);
+      const remoteContent = Number(remoteMeta.counts?.content || 0);
+      const remoteEpisodes = Number(remoteMeta.counts?.episodes || 0);
+      const localContent = Number(localCounts.content || 0);
+      const localEpisodes = Number(localCounts.episodes || 0);
+      if (
+        remoteMeta.exists &&
+        ((remoteContent >= 20 && localContent < Math.floor(remoteContent * 0.85)) ||
+          (remoteEpisodes >= 200 && localEpisodes < Math.floor(remoteEpisodes * 0.85)))
+      ) {
+        warnings.push(
+          `Cloud Safety Guard preserved larger ${slot} Firestore backup (${remoteContent} titles, ${remoteEpisodes} episodes) instead of overwriting it with ${localContent} titles / ${localEpisodes} episodes.`
+        );
+        return {
+          r2Uploaded: false,
+          firestoreUploaded: false,
+          uploadedProviders,
+          warnings,
+        };
+      }
+    } catch {
+      // non-fatal guard check
+    }
+  }
 
   const rawBuf = Buffer.from(envelopeJson, 'utf8');
   const gzBuf = zlib.gzipSync(rawBuf, { level: 6 });

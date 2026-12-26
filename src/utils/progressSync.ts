@@ -73,7 +73,13 @@ export async function flushOfflineProgressQueue(token?: string | null): Promise<
   if (queue.length === 0) return 0;
   const remaining: ProgressSyncPayload[] = [];
   let flushed = 0;
-  for (const item of queue) {
+  let rateLimited = false;
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    if (rateLimited) {
+      remaining.push(item);
+      continue;
+    }
     try {
       const resp = await apiFetch('/api/user/progress', {
         method: 'POST',
@@ -85,6 +91,9 @@ export async function flushOfflineProgressQueue(token?: string | null): Promise<
       });
       if (resp.ok) {
         flushed += 1;
+      } else if (resp.status === 429) {
+        remaining.push(item);
+        rateLimited = true;
       } else if (resp.status >= 500) {
         remaining.push(item);
       }

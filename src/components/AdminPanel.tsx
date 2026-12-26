@@ -48,6 +48,8 @@ import {
   deletePromoPlaylistSourceNow,
   exchangeGoogleSessionToken,
   fetchAdminEpisodesPage,
+  importOwnerImageUrl,
+  isApiRateLimited,
   publishAllDramaEpisodesNow,
   publishContentNow,
   publishEpisodeNow,
@@ -63,6 +65,7 @@ import {
   unpublishContentNow,
   unpublishEpisodeNow,
   updatePromoCategoryNow,
+  uploadOwnerImageFile,
 } from '../api';
 import {
   bumpFirestoreCatalogLiveMeta,
@@ -95,10 +98,15 @@ import type {
   UploadJobItem,
   UploadJobMode,
   UserSession,
+  WeeklyDayName,
+  WeeklyScheduleEntry,
 } from '../types';
 import { getCastImageSrc, getNextImageLoadStage, type ImageLoadStage } from '../utils/imageFallback';
 import { AdminBackupDashboard } from './AdminBackupDashboard';
+import { DramaSearchPicker } from './DramaSearchPicker';
+import { LiveBroadcastAdminPanel } from './LiveBroadcastAdminPanel';
 import { OwnerHealthPanel } from './OwnerHealthPanel';
+import { SearchableDramaSelect } from './SearchableDramaSelect';
 import { AdminMetadataRecoveryModal } from './AdminMetadataRecoveryModal';
 import { BrandLogo, OFFICIAL_LOGO_URL } from './BrandLogo';
 import { type PlayerTarget, VideoPlayerScreen } from './VideoPlayerModal';
@@ -328,6 +336,8 @@ interface AdminPanelProps {
   authBooting?: boolean;
   onNavigate: (screen: AppScreen) => void;
   onCatalogUpdated: () => void;
+  onBannersUpdated?: (ids: string[]) => void;
+  onContentItemUpdated?: (item: MediaContent) => void;
 }
 
 function parseCastInput(text: string): CastMember[] {
@@ -378,6 +388,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   authBooting = false,
   onNavigate,
   onCatalogUpdated,
+  onBannersUpdated,
+  onContentItemUpdated,
 }) => {
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminEmail, setAdminEmail] = useState<string | null>(null);
@@ -441,6 +453,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [showLoginPasscodeRecovery, setShowLoginPasscodeRecovery] = useState(false);
   const [onAirScheduleEdits, setOnAirScheduleEdits] = useState<Record<string, string>>({});
   const [savingScheduleId, setSavingScheduleId] = useState<string | null>(null);
+  const [savingContent, setSavingContent] = useState(false);
+  const [onAirQuickAddId, setOnAirQuickAddId] = useState('');
 
   // Content form state
   const [contentType, setContentType] = useState<'drama' | 'movie' | 'ost'>('drama');
@@ -458,10 +472,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [formCastStages, setFormCastStages] = useState<Record<number, ImageLoadStage>>({});
   const [posterUrl, setPosterUrl] = useState('');
   const [backdropUrl, setBackdropUrl] = useState('');
+  const [importingMediaKind, setImportingMediaKind] = useState<string | null>(null);
   const [releaseDate, setReleaseDate] = useState('');
   const [releaseDateConfirmed, setReleaseDateConfirmed] = useState(false);
   const [releaseStatus, setReleaseStatus] = useState<ReleaseStatus>('finished');
   const [broadcastSchedule, setBroadcastSchedule] = useState('');
+  const [weeklySchedule, setWeeklySchedule] = useState<WeeklyScheduleEntry[]>([]);
   const [durationMinutes, setDurationMinutes] = useState('');
   const [audioLangsText, setAudioLangsText] = useState('Urdu, English');
   const [subLangsText, setSubLangsText] = useState('English');
@@ -891,7 +907,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           setFileAttachDramaId((prev) => prev || firstDrama.id);
           setUrlCopyDramaId((prev) => prev || firstDrama.id);
         }
+      } else {
+        setErrorMsg('Could not load administrator catalog. You can still manage LIVE or retry.');
       }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Network error while loading administrator catalog.'
+      );
     } finally {
       setLoadingCatalog(false);
     }
@@ -927,15 +951,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
       try {
         while (completeSyncPollRef.current === pollSession) {
-          await new Promise((r) => setTimeout(r, 1200));
+          const delayMs =
+            consecutiveFailures > 0
+              ? Math.min(30_000, 3_500 * Math.pow(2, consecutiveFailures))
+              : 3_500;
+          await new Promise((r) => setTimeout(r, delayMs));
           if (completeSyncPollRef.current !== pollSession) return;
+          if (
+            (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
+            isApiRateLimited()
+          ) {
+            continue;
+          }
           try {
             const pollResp = await apiFetch(`/api/admin/auto-sync/complete/${jobId}`, {
               token: effectiveToken,
+              skipCache: true,
             });
+            if (pollResp.status === 429) {
+              consecutiveFailures = Math.min(4, consecutiveFailures + 1);
+              continue;
+            }
             if (!pollResp.ok) {
               consecutiveFailures += 1;
-              if (consecutiveFailures >= 5) {
+              if (consecutiveFailures >= 6) {
                 setErrorMsg('Lost connection while monitoring Auto-Sync job.');
                 break;
               }
@@ -962,7 +1001,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             }
           } catch {
             consecutiveFailures += 1;
-            if (consecutiveFailures >= 5) {
+            if (consecutiveFailures >= 6) {
               setErrorMsg('Network error polling Auto-Sync progress. Refresh or click Resume.');
               break;
             }
@@ -1093,10 +1132,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const shouldPoll = uploadSummary.active > 0 || screen === 'admin_upload_import';
     if (!shouldPoll) return;
     const interval = setInterval(() => {
-      if (uploadSummary.active > 0) {
+      if (
+        uploadSummary.active > 0 &&
+        document.visibilityState === 'visible' &&
+        !isApiRateLimited()
+      ) {
         loadUploadJobs(true);
       }
-    }, 3000);
+    }, 5000);
     return () => clearInterval(interval);
   }, [adminEmail, screen, uploadSummary.active, loadUploadJobs]);
 
@@ -1850,6 +1893,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setReleaseDateConfirmed(false);
     setReleaseStatus('finished');
     setBroadcastSchedule('');
+    setWeeklySchedule([]);
     setDurationMinutes('');
     setSourceReference('');
     setVideoKind('cloudflare_stream');
@@ -1868,24 +1912,61 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   const handleSaveBanners = async (nextBannerIds: string[]) => {
+    if (bannerBusy) return;
+    const cleanNext = Array.from(new Set(nextBannerIds.filter((id) => typeof id === 'string' && id.trim())));
+    const prevIds = data?.bannerDramaIds || [];
     setBannerBusy(true);
     setErrorMsg(null);
+    // Instant optimistic update in AdminPanel AND parent App shell so navigating Home reflects banners immediately
+    const optimisticSet = new Set(cleanNext);
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            bannerDramaIds: cleanNext,
+            content: prev.content.map((c) => {
+              const shouldBe = optimisticSet.has(c.id);
+              return c.isFeatured === shouldBe ? c : { ...c, isFeatured: shouldBe };
+            }),
+          }
+        : prev
+    );
+    onBannersUpdated?.(cleanNext);
     try {
       const resp = await apiFetch('/api/admin/banners', {
         method: 'PUT',
         token: effectiveToken,
-        body: JSON.stringify({ bannerDramaIds: nextBannerIds }),
+        body: JSON.stringify({ bannerDramaIds: cleanNext, mode: 'replace' }),
       });
-      const parsed = await safeParseJson<{ error?: string }>(resp);
+      const parsed = await safeParseJson<{ error?: string; bannerDramaIds?: string[] }>(resp);
       if (!parsed.ok) {
+        setData((prev) => (prev ? { ...prev, bannerDramaIds: prevIds } : prev));
+        onBannersUpdated?.(prevIds);
         setErrorMsg(parsed.error || 'Failed to update Home Screen banners.');
         return;
       }
-      bumpFirestoreCatalogLiveMeta('banners_updated', { bannerDramaIds: nextBannerIds }).catch(() => {});
-      showNotice(`Home Screen banners published live (${nextBannerIds.length} active).`);
-      await loadAdminCatalog();
-      onCatalogUpdated();
+      const persistedIds = Array.isArray(parsed.data?.bannerDramaIds)
+        ? parsed.data.bannerDramaIds
+        : cleanNext;
+      const persistedSet = new Set(persistedIds);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              bannerDramaIds: persistedIds,
+              content: prev.content.map((c) => {
+                const shouldBe = persistedSet.has(c.id);
+                return c.isFeatured === shouldBe ? c : { ...c, isFeatured: shouldBe };
+              }),
+            }
+          : prev
+      );
+      onBannersUpdated?.(persistedIds);
+      bumpFirestoreCatalogLiveMeta('banners_updated', { bannerDramaIds: persistedIds }).catch(() => {});
+      showNotice(`Home Screen banners saved live (${persistedIds.length} active).`);
     } catch {
+      setData((prev) => (prev ? { ...prev, bannerDramaIds: prevIds } : prev));
+      onBannersUpdated?.(prevIds);
       setErrorMsg('Network error updating Home Screen banners.');
     } finally {
       setBannerBusy(false);
@@ -1893,6 +1974,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   const handleQuickStatusChange = async (item: MediaContent, nextStatus: ReleaseStatus) => {
+    if (statusBusyId) return;
     setStatusBusyId(item.id);
     setErrorMsg(null);
     try {
@@ -1909,15 +1991,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setErrorMsg(parsed.error || 'Failed to update drama status.');
         return;
       }
-      if (parsed.data?.item) {
-        publishContentToFirestore(parsed.data.item).catch(() => {});
+      const updatedItem = parsed.data?.item;
+      if (updatedItem) {
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                content: prev.content.map((c) => (c.id === updatedItem.id ? updatedItem : c)),
+              }
+            : prev
+        );
+        onContentItemUpdated?.(updatedItem);
+        publishContentToFirestore(updatedItem).catch(() => {});
       }
       if (nextStatus === 'finished') {
         setOnAirScheduleEdits((prev) => ({ ...prev, [item.id]: '' }));
       }
       showNotice(`Updated "${item.title}" status to ${nextStatus.replace('_', ' ').toUpperCase()}.`);
-      await loadAdminCatalog();
-      onCatalogUpdated();
     } catch {
       setErrorMsg('Network error updating status.');
     } finally {
@@ -1925,9 +2015,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const handleSaveBroadcastSchedule = async (item: MediaContent) => {
-    if (item.releaseStatus !== 'on_air') return;
-    const schedule = (onAirScheduleEdits[item.id] ?? item.broadcastSchedule ?? '').trim();
+  const handleSaveBroadcastSchedule = async (item: MediaContent, overrideSchedule?: string) => {
+    if (item.releaseStatus !== 'on_air' && item.releaseStatus !== 'releasing_today') return;
+    const schedule = (overrideSchedule ?? onAirScheduleEdits[item.id] ?? item.broadcastSchedule ?? '').trim();
     setSavingScheduleId(item.id);
     setErrorMsg(null);
     try {
@@ -1941,16 +2031,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setErrorMsg(parsed.error || 'Failed to save broadcast schedule.');
         return;
       }
-      if (parsed.data?.item) {
-        publishContentToFirestore(parsed.data.item).catch(() => {});
+      const updatedItem = parsed.data?.item;
+      if (updatedItem) {
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                content: prev.content.map((c) => (c.id === updatedItem.id ? updatedItem : c)),
+              }
+            : prev
+        );
+        onContentItemUpdated?.(updatedItem);
+        publishContentToFirestore(updatedItem).catch(() => {});
       }
+      setOnAirScheduleEdits((prev) => ({ ...prev, [item.id]: schedule }));
       showNotice(
         schedule
           ? `Saved schedule "${schedule}" for "${item.title}".`
           : `Cleared schedule for "${item.title}".`
       );
-      await loadAdminCatalog();
-      onCatalogUpdated();
     } catch {
       setErrorMsg('Network error saving broadcast schedule.');
     } finally {
@@ -2187,124 +2286,146 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleSaveContent = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingContent) return;
     setErrorMsg(null);
-    const isActiveOrCompleted =
-      releaseStatus === 'on_air' || releaseStatus === 'finished' || releaseStatus === 'released';
-    const effectiveTitleConfirmed = isActiveOrCompleted ? true : titleConfirmed;
-    const effectiveDateConfirmed = Boolean(releaseDate && (isActiveOrCompleted || releaseDateConfirmed));
-    const hasVideo = Boolean(videoUrl.trim() || videoCfId.trim()) && videoKind !== 'none';
-    const allowsSchedule =
-      contentType === 'drama' && (releaseStatus === 'on_air' || releaseStatus === 'released');
+    setSavingContent(true);
+    try {
+      const isActiveOrCompleted =
+        releaseStatus === 'on_air' ||
+        releaseStatus === 'releasing_today' ||
+        releaseStatus === 'finished' ||
+        releaseStatus === 'released';
+      const effectiveTitleConfirmed = isActiveOrCompleted ? true : titleConfirmed;
+      const effectiveDateConfirmed = Boolean(releaseDate && (isActiveOrCompleted || releaseDateConfirmed));
+      const hasVideo = Boolean(videoUrl.trim() || videoCfId.trim()) && videoKind !== 'none';
+      const allowsSchedule =
+        contentType === 'drama' &&
+        (releaseStatus === 'on_air' || releaseStatus === 'releasing_today' || releaseStatus === 'released');
 
-    const cleanedCast = castMembers
-      .map((c) => ({
-        name: c.name.trim(),
-        ...(c.role?.trim() ? { role: c.role.trim() } : {}),
-        ...(c.imageUrl?.trim() ? { imageUrl: c.imageUrl.trim() } : {}),
-      }))
-      .filter((c) => c.name.length > 0);
+      const cleanedCast = castMembers
+        .map((c) => ({
+          name: c.name.trim(),
+          ...(c.role?.trim() ? { role: c.role.trim() } : {}),
+          ...(c.imageUrl?.trim() ? { imageUrl: c.imageUrl.trim() } : {}),
+        }))
+        .filter((c) => c.name.length > 0);
 
-    const payload = {
-      type: contentType,
-      title,
-      titleConfirmed: effectiveTitleConfirmed,
-      channelOrStudio,
-      director: director.trim() || undefined,
-      producer: producer.trim() || undefined,
-      description,
-      genres: genresText
-        .split(',')
-        .map((g) => g.trim())
-        .filter(Boolean),
-      cast: cleanedCast.length > 0 ? cleanedCast : parseCastInput(castText),
-      posterUrl,
-      backdropUrl,
-      releaseDate: effectiveDateConfirmed ? releaseDate : undefined,
-      releaseDateConfirmed: effectiveDateConfirmed,
-      releaseStatus,
-      broadcastSchedule: allowsSchedule && broadcastSchedule.trim() ? broadcastSchedule.trim() : undefined,
-      releaseYear: releaseDate ? Number(releaseDate.slice(0, 4)) : undefined,
-      releaseYearConfirmed: Boolean(effectiveDateConfirmed && releaseDate),
-      durationMinutes: durationMinutes ? Number(durationMinutes) : undefined,
-      durationConfirmed: Boolean(durationMinutes),
-      audioLanguages: audioLangsText
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      subtitleLanguages: subLangsText
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      ...(introStartSeconds.trim() !== '' && Number.isFinite(Number(introStartSeconds))
-        ? { introStartSeconds: Math.max(0, Math.floor(Number(introStartSeconds))) }
-        : {}),
-      ...(introEndSeconds.trim() !== '' && Number.isFinite(Number(introEndSeconds))
-        ? { introEndSeconds: Math.max(0, Math.floor(Number(introEndSeconds))) }
-        : {}),
-      source: hasVideo
-        ? {
-            kind: videoCfId.trim() && !videoUrl.trim() ? 'cloudflare_stream' : videoKind,
-            url: videoUrl.trim(),
-            ...(videoCfId.trim() ? { cloudflareVideoId: videoCfId.trim() } : {}),
-            availableQualities: ['auto'],
-            subtitles: [],
-            audioTracks: [],
-          }
-        : undefined,
-      teaserSource: teaserUrl.trim()
-        ? {
-            kind: teaserUrl.includes('youtube') || teaserUrl.includes('youtu.be') ? 'embed' : 'hls',
-            url: teaserUrl.trim(),
-            availableQualities: ['auto'],
-            subtitles: [],
-            audioTracks: [],
-          }
-        : undefined,
-      linkedPlaylistUrl: linkedPlaylistUrl.trim() || undefined,
-      sourceReference,
-      scheduledPublishAt: scheduledPublishAt || undefined,
-      expiresAt: expiresAt || undefined,
-      isFeatured,
-      isTrending,
-      isRecommended,
-      ...(!editingContentId
-        ? {
-            publishImmediately: publishNowOnSubmit,
-            saveMode: publishNowOnSubmit ? 'publish' : 'draft',
-          }
-        : {}),
-    };
+      const payload = {
+        type: contentType,
+        title,
+        titleConfirmed: effectiveTitleConfirmed,
+        channelOrStudio,
+        director: director.trim() || undefined,
+        producer: producer.trim() || undefined,
+        description,
+        genres: genresText
+          .split(',')
+          .map((g) => g.trim())
+          .filter(Boolean),
+        cast: cleanedCast.length > 0 ? cleanedCast : parseCastInput(castText),
+        posterUrl,
+        backdropUrl,
+        releaseDate: effectiveDateConfirmed ? releaseDate : undefined,
+        releaseDateConfirmed: effectiveDateConfirmed,
+        releaseStatus,
+        weeklySchedule: contentType === 'drama' ? weeklySchedule : undefined,
+        broadcastSchedule:
+          contentType === 'drama' && weeklySchedule.length > 0
+            ? weeklySchedule
+                .map((w) => (w.time ? `${w.day.slice(0, 3)} ${w.time}` : w.day.slice(0, 3)))
+                .join(', ')
+            : allowsSchedule && broadcastSchedule.trim()
+              ? broadcastSchedule.trim()
+              : undefined,
+        releaseYear: releaseDate ? Number(releaseDate.slice(0, 4)) : undefined,
+        releaseYearConfirmed: Boolean(effectiveDateConfirmed && releaseDate),
+        durationMinutes: durationMinutes ? Number(durationMinutes) : undefined,
+        durationConfirmed: Boolean(durationMinutes),
+        audioLanguages: audioLangsText
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        subtitleLanguages: subLangsText
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        ...(introStartSeconds.trim() !== '' && Number.isFinite(Number(introStartSeconds))
+          ? { introStartSeconds: Math.max(0, Math.floor(Number(introStartSeconds))) }
+          : {}),
+        ...(introEndSeconds.trim() !== '' && Number.isFinite(Number(introEndSeconds))
+          ? { introEndSeconds: Math.max(0, Math.floor(Number(introEndSeconds))) }
+          : {}),
+        source: hasVideo
+          ? {
+              kind: videoCfId.trim() && !videoUrl.trim() ? 'cloudflare_stream' : videoKind,
+              url: videoUrl.trim(),
+              ...(videoCfId.trim() ? { cloudflareVideoId: videoCfId.trim() } : {}),
+              availableQualities: ['auto'],
+              subtitles: [],
+              audioTracks: [],
+            }
+          : undefined,
+        teaserSource: teaserUrl.trim()
+          ? {
+              kind: teaserUrl.includes('youtube') || teaserUrl.includes('youtu.be') ? 'embed' : 'hls',
+              url: teaserUrl.trim(),
+              availableQualities: ['auto'],
+              subtitles: [],
+              audioTracks: [],
+            }
+          : undefined,
+        linkedPlaylistUrl: linkedPlaylistUrl.trim() || undefined,
+        sourceReference,
+        scheduledPublishAt: scheduledPublishAt || undefined,
+        expiresAt: expiresAt || undefined,
+        isFeatured,
+        isTrending,
+        isRecommended,
+        ...(!editingContentId
+          ? {
+              publishImmediately: publishNowOnSubmit,
+              saveMode: publishNowOnSubmit ? 'publish' : 'draft',
+            }
+          : {}),
+      };
 
-    const url = editingContentId ? `/api/admin/content/${editingContentId}` : '/api/admin/content';
-    const method = editingContentId ? 'PUT' : 'POST';
-    const resp = await apiFetch(url, {
-      method,
-      token: effectiveToken,
-      body: JSON.stringify(payload),
-    });
-    const parsed = await safeParseJson<{
-      error?: string;
-      item?: MediaContent;
-      persisted?: boolean;
-      persistedAt?: string;
-    }>(resp);
-    if (!parsed.ok || (!editingContentId && parsed.data?.persisted === false)) {
-      setErrorMsg(parsed.error || 'Failed to save content permanently.');
-      return;
+      const url = editingContentId ? `/api/admin/content/${editingContentId}` : '/api/admin/content';
+      const method = editingContentId ? 'PUT' : 'POST';
+      const resp = await apiFetch(url, {
+        method,
+        token: effectiveToken,
+        body: JSON.stringify(payload),
+      });
+      const parsed = await safeParseJson<{
+        error?: string;
+        item?: MediaContent;
+        persisted?: boolean;
+        persistedAt?: string;
+        deduplicated?: boolean;
+      }>(resp);
+      if (!parsed.ok || (!editingContentId && parsed.data?.persisted === false)) {
+        setErrorMsg(parsed.error || 'Failed to save content permanently.');
+        return;
+      }
+      if (parsed.data?.item) {
+        onContentItemUpdated?.(parsed.data.item);
+        publishContentToFirestore(parsed.data.item).catch(() => {});
+      }
+      showNotice(
+        editingContentId
+          ? 'Changes saved permanently to backend database!'
+          : parsed.data?.deduplicated
+            ? 'Existing drama found and updated cleanly (duplicate prevented)!'
+            : publishNowOnSubmit
+              ? 'Saved permanently & published live to all users!'
+              : 'Saved permanently as Draft in backend database (not published yet — survives refresh).'
+      );
+      resetContentForm();
+      await loadAdminCatalog();
+      onCatalogUpdated();
+    } finally {
+      setSavingContent(false);
     }
-    if (parsed.data?.item) {
-      publishContentToFirestore(parsed.data.item).catch(() => {});
-    }
-    showNotice(
-      editingContentId
-        ? 'Changes saved permanently to backend database!'
-        : publishNowOnSubmit
-          ? 'Saved permanently & published live to all users!'
-          : 'Saved permanently as Draft in backend database (not published yet — survives refresh).'
-    );
-    resetContentForm();
-    await loadAdminCatalog();
-    onCatalogUpdated();
   };
 
   const handleAutoSyncDrama = async (drama: MediaContent, playlistOverride?: string) => {
@@ -2742,6 +2863,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     { id: 'admin_episodes', label: 'Episodes & Channels', icon: <Layers className="h-4 w-4" /> },
     { id: 'admin_upload_import', label: 'Upload & Import', icon: <CloudUpload className="h-4 w-4" /> },
     { id: 'admin_analytics', label: 'Analytics', icon: <BarChart3 className="h-4 w-4" /> },
+    { id: 'admin_live_broadcast', label: 'DASTAAN M+ LIVE BROADCAST', icon: <Radio className="h-4 w-4" /> },
     { id: 'admin_health', label: 'System Health', icon: <Activity className="h-4 w-4" /> },
   ];
 
@@ -4302,10 +4424,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   onChange={(e) => {
                     const next = e.target.value as ReleaseStatus;
                     setReleaseStatus(next);
-                    if (next === 'on_air' || next === 'finished' || next === 'released') {
+                    if (
+                      next === 'on_air' ||
+                      next === 'releasing_today' ||
+                      next === 'finished' ||
+                      next === 'released'
+                    ) {
                       setTitleConfirmed(true);
                     }
-                    if (next !== 'on_air' && next !== 'released') {
+                    if (next !== 'on_air' && next !== 'releasing_today' && next !== 'released') {
                       setBroadcastSchedule('');
                     }
                   }}
@@ -4367,18 +4494,162 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   placeholder="Genres (comma-separated)"
                   className="h-10 px-3 rounded-xl bg-[#060D1A]/70 border border-white/15 text-xs text-white"
                 />
-                <input
-                  value={posterUrl}
-                  onChange={(e) => setPosterUrl(e.target.value)}
-                  placeholder="Poster Image URL"
-                  className="h-10 px-3 rounded-xl bg-[#060D1A]/70 border border-white/15 text-xs text-white"
-                />
-                <input
-                  value={backdropUrl}
-                  onChange={(e) => setBackdropUrl(e.target.value)}
-                  placeholder="Backdrop Image URL"
-                  className="h-10 px-3 rounded-xl bg-[#060D1A]/70 border border-white/15 text-xs text-white"
-                />
+                <div className="flex items-center gap-1.5">
+                  {posterUrl.trim() && (
+                    <div className="h-10 w-7 rounded-md overflow-hidden border border-white/15 bg-[#04101F] shrink-0">
+                      <img
+                        src={posterUrl.trim()}
+                        alt="Poster preview"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    </div>
+                  )}
+                  <input
+                    value={posterUrl}
+                    onChange={(e) => setPosterUrl(e.target.value)}
+                    placeholder="Poster Image URL (direct JPG/PNG/WebP)"
+                    className="h-10 flex-1 min-w-0 px-3 rounded-xl bg-[#060D1A]/70 border border-white/15 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={importingMediaKind !== null || !posterUrl.trim() || posterUrl.trim().startsWith('/api/media/files/')}
+                    onClick={async () => {
+                      const targetUrl = posterUrl.trim();
+                      if (!targetUrl) return;
+                      setImportingMediaKind('poster');
+                      setErrorMsg(null);
+                      try {
+                        const result = await importOwnerImageUrl(targetUrl, 'poster', effectiveToken);
+                        if (!result.ok || !result.url) {
+                          setErrorMsg(result.error || 'Could not import poster URL.');
+                        } else {
+                          setPosterUrl(result.url);
+                          showNotice(result.message || 'Poster saved permanently.');
+                        }
+                      } catch {
+                        setErrorMsg('Network error importing poster URL.');
+                      } finally {
+                        setImportingMediaKind(null);
+                      }
+                    }}
+                    className="h-10 px-2.5 rounded-xl bg-[#0F76B8]/30 hover:bg-[#0F76B8]/50 border border-[#38BDF8]/40 text-[11px] font-semibold text-[#7DD3FC] whitespace-nowrap disabled:opacity-40 cursor-pointer"
+                  >
+                    {importingMediaKind === 'poster' ? 'Saving...' : posterUrl.trim().startsWith('/api/media/files/') ? 'Saved' : 'Save URL'}
+                  </button>
+                  <label
+                    className={`h-10 px-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-[11px] font-semibold text-emerald-200 whitespace-nowrap inline-flex items-center gap-1 cursor-pointer ${
+                      importingMediaKind !== null ? 'opacity-40 pointer-events-none' : ''
+                    }`}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>{importingMediaKind === 'upload_poster' ? 'Uploading...' : 'Upload'}</span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/jpg,image/png,image/webp,image/gif,image/avif"
+                      disabled={importingMediaKind !== null}
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        setImportingMediaKind('upload_poster');
+                        setErrorMsg(null);
+                        try {
+                          const result = await uploadOwnerImageFile(file, 'poster', effectiveToken);
+                          if (!result.ok || !result.url) {
+                            setErrorMsg(result.error || 'Could not upload poster file.');
+                          } else {
+                            setPosterUrl(result.url);
+                            showNotice(result.message || 'Poster uploaded permanently.');
+                          }
+                        } catch {
+                          setErrorMsg('Network error uploading poster file.');
+                        } finally {
+                          setImportingMediaKind(null);
+                        }
+                      }}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {backdropUrl.trim() && (
+                    <div className="h-10 w-14 rounded-md overflow-hidden border border-white/15 bg-[#04101F] shrink-0">
+                      <img
+                        src={backdropUrl.trim()}
+                        alt="Backdrop preview"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    </div>
+                  )}
+                  <input
+                    value={backdropUrl}
+                    onChange={(e) => setBackdropUrl(e.target.value)}
+                    placeholder="Backdrop / Cover Image URL (direct JPG/PNG/WebP)"
+                    className="h-10 flex-1 min-w-0 px-3 rounded-xl bg-[#060D1A]/70 border border-white/15 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={importingMediaKind !== null || !backdropUrl.trim() || backdropUrl.trim().startsWith('/api/media/files/')}
+                    onClick={async () => {
+                      const targetUrl = backdropUrl.trim();
+                      if (!targetUrl) return;
+                      setImportingMediaKind('backdrop');
+                      setErrorMsg(null);
+                      try {
+                        const result = await importOwnerImageUrl(targetUrl, 'backdrop', effectiveToken);
+                        if (!result.ok || !result.url) {
+                          setErrorMsg(result.error || 'Could not import backdrop URL.');
+                        } else {
+                          setBackdropUrl(result.url);
+                          showNotice(result.message || 'Backdrop saved permanently.');
+                        }
+                      } catch {
+                        setErrorMsg('Network error importing backdrop URL.');
+                      } finally {
+                        setImportingMediaKind(null);
+                      }
+                    }}
+                    className="h-10 px-2.5 rounded-xl bg-[#0F76B8]/30 hover:bg-[#0F76B8]/50 border border-[#38BDF8]/40 text-[11px] font-semibold text-[#7DD3FC] whitespace-nowrap disabled:opacity-40 cursor-pointer"
+                  >
+                    {importingMediaKind === 'backdrop' ? 'Saving...' : backdropUrl.trim().startsWith('/api/media/files/') ? 'Saved' : 'Save URL'}
+                  </button>
+                  <label
+                    className={`h-10 px-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-[11px] font-semibold text-emerald-200 whitespace-nowrap inline-flex items-center gap-1 cursor-pointer ${
+                      importingMediaKind !== null ? 'opacity-40 pointer-events-none' : ''
+                    }`}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>{importingMediaKind === 'upload_backdrop' ? 'Uploading...' : 'Upload'}</span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/jpg,image/png,image/webp,image/gif,image/avif"
+                      disabled={importingMediaKind !== null}
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        setImportingMediaKind('upload_backdrop');
+                        setErrorMsg(null);
+                        try {
+                          const result = await uploadOwnerImageFile(file, 'backdrop', effectiveToken);
+                          if (!result.ok || !result.url) {
+                            setErrorMsg(result.error || 'Could not upload backdrop file.');
+                          } else {
+                            setBackdropUrl(result.url);
+                            showNotice(result.message || 'Backdrop uploaded permanently.');
+                          }
+                        } catch {
+                          setErrorMsg('Network error uploading backdrop file.');
+                        } finally {
+                          setImportingMediaKind(null);
+                        }
+                      }}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
                 <input
                   value={teaserUrl}
                   onChange={(e) => setTeaserUrl(e.target.value)}
@@ -4397,16 +4668,83 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   placeholder="Subtitle Languages"
                   className="h-10 px-3 rounded-xl bg-[#060D1A]/70 border border-white/15 text-xs text-white"
                 />
-                {contentType === 'drama' &&
-                  (releaseStatus === 'on_air' || releaseStatus === 'released') && (
-                    <input
-                      value={broadcastSchedule}
-                      onChange={(e) => setBroadcastSchedule(e.target.value)}
-                      placeholder="Broadcast Schedule (e.g. Mon–Fri at 8:00 PM)"
-                      maxLength={120}
-                      className="h-10 px-3 rounded-xl bg-[#060D1A]/70 border border-white/15 text-xs text-white"
-                    />
-                  )}
+                {contentType === 'drama' && (
+                  <div className="sm:col-span-2 lg:col-span-3 rounded-xl bg-[#060D1A]/75 border border-white/15 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] font-semibold text-[#19BDF2]">
+                        Weekly Broadcast Schedule (Monday–Sunday) — saved even if drama is not On Air
+                      </p>
+                      {weeklySchedule.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setWeeklySchedule([])}
+                          className="text-[10px] text-red-300 hover:underline cursor-pointer"
+                        >
+                          Clear schedule
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                      {(
+                        [
+                          'Monday',
+                          'Tuesday',
+                          'Wednesday',
+                          'Thursday',
+                          'Friday',
+                          'Saturday',
+                          'Sunday',
+                        ] as WeeklyDayName[]
+                      ).map((day) => {
+                        const existing = weeklySchedule.find((w) => w.day === day);
+                        const checked = Boolean(existing);
+                        return (
+                          <div
+                            key={day}
+                            className={`rounded-lg border p-2 space-y-1.5 transition-colors ${
+                              checked
+                                ? 'bg-[#19BDF2]/15 border-[#19BDF2]/60'
+                                : 'bg-[#04101F]/70 border-white/10'
+                            }`}
+                          >
+                            <label className="flex items-center gap-1.5 text-[11px] font-semibold text-white cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setWeeklySchedule((prev) => [
+                                      ...prev.filter((w) => w.day !== day),
+                                      { day, time: '8:00 PM' },
+                                    ]);
+                                  } else {
+                                    setWeeklySchedule((prev) => prev.filter((w) => w.day !== day));
+                                  }
+                                }}
+                                className="accent-[#19BDF2]"
+                              />
+                              <span>{day.slice(0, 3)}</span>
+                            </label>
+                            {checked && (
+                              <input
+                                value={existing?.time || ''}
+                                onChange={(e) =>
+                                  setWeeklySchedule((prev) =>
+                                    prev.map((w) =>
+                                      w.day === day ? { ...w, time: e.target.value } : w
+                                    )
+                                  )
+                                }
+                                placeholder="8:00 PM"
+                                className="w-full h-7 px-1.5 rounded bg-[#071426] border border-white/15 text-[10px] text-white"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 {(contentType === 'drama' || contentType === 'ost') && (
                   <input
                     value={linkedPlaylistUrl}
@@ -4671,17 +5009,97 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               placeholder="Character / Role"
                               className="h-9 px-2.5 rounded-lg bg-[#060D1A]/75 border border-slate-400/20 text-xs text-white"
                             />
-                            <input
-                              value={member.imageUrl || ''}
-                              onChange={(e) => {
-                                const next = castMembers.map((m, i) =>
-                                  i === cIdx ? { ...m, imageUrl: e.target.value } : m
-                                );
-                                applyCastList(next);
-                              }}
-                              placeholder="Verified Photo URL"
-                              className="h-9 px-2.5 rounded-lg bg-[#060D1A]/75 border border-slate-400/20 text-xs text-slate-200"
-                            />
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <input
+                                value={member.imageUrl || ''}
+                                onChange={(e) => {
+                                  const next = castMembers.map((m, i) =>
+                                    i === cIdx ? { ...m, imageUrl: e.target.value } : m
+                                  );
+                                  applyCastList(next);
+                                  setFormCastStages((prev) => ({ ...prev, [cIdx]: 'direct' }));
+                                }}
+                                placeholder="Photo URL (JPG/PNG/WebP)"
+                                className="h-9 flex-1 min-w-0 px-2.5 rounded-lg bg-[#060D1A]/75 border border-slate-400/20 text-xs text-slate-200"
+                              />
+                              <button
+                                type="button"
+                                disabled={
+                                  importingMediaKind !== null ||
+                                  !(member.imageUrl || '').trim() ||
+                                  (member.imageUrl || '').trim().startsWith('/api/media/files/')
+                                }
+                                onClick={async () => {
+                                  const targetUrl = (member.imageUrl || '').trim();
+                                  if (!targetUrl) return;
+                                  setImportingMediaKind(`cast_${cIdx}`);
+                                  setErrorMsg(null);
+                                  try {
+                                    const result = await importOwnerImageUrl(targetUrl, 'cast', effectiveToken);
+                                    if (!result.ok || !result.url) {
+                                      setErrorMsg(result.error || 'Could not validate cast photo URL.');
+                                    } else {
+                                      const next = castMembers.map((m, i) =>
+                                        i === cIdx ? { ...m, imageUrl: result.url } : m
+                                      );
+                                      applyCastList(next);
+                                      setFormCastStages((prev) => ({ ...prev, [cIdx]: 'direct' }));
+                                      showNotice(result.message || 'Cast photo validated and stored permanently.');
+                                    }
+                                  } catch {
+                                    setErrorMsg('Network error importing cast photo URL.');
+                                  } finally {
+                                    setImportingMediaKind(null);
+                                  }
+                                }}
+                                className="h-9 px-2 rounded-lg bg-[#0F76B8]/30 hover:bg-[#0F76B8]/50 border border-[#38BDF8]/40 text-[10px] font-semibold text-[#7DD3FC] whitespace-nowrap disabled:opacity-40 cursor-pointer"
+                              >
+                                {importingMediaKind === `cast_${cIdx}`
+                                  ? '...'
+                                  : (member.imageUrl || '').trim().startsWith('/api/media/files/')
+                                    ? 'Saved'
+                                    : 'Save URL'}
+                              </button>
+                              <label
+                                className={`h-9 px-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-[10px] font-semibold text-emerald-200 whitespace-nowrap inline-flex items-center gap-1 cursor-pointer ${
+                                  importingMediaKind !== null ? 'opacity-40 pointer-events-none' : ''
+                                }`}
+                                title="Upload portrait image file"
+                              >
+                                <Upload className="h-3 w-3" />
+                                <span>{importingMediaKind === `upload_cast_${cIdx}` ? '...' : 'Upload'}</span>
+                                <input
+                                  type="file"
+                                  accept="image/jpeg,image/jpg,image/png,image/webp,image/gif,image/avif"
+                                  disabled={importingMediaKind !== null}
+                                  onChange={async (e) => {
+                                    const file = e.target.files?.[0];
+                                    e.target.value = '';
+                                    if (!file) return;
+                                    setImportingMediaKind(`upload_cast_${cIdx}`);
+                                    setErrorMsg(null);
+                                    try {
+                                      const result = await uploadOwnerImageFile(file, 'cast', effectiveToken);
+                                      if (!result.ok || !result.url) {
+                                        setErrorMsg(result.error || 'Could not upload cast photo.');
+                                      } else {
+                                        const next = castMembers.map((m, i) =>
+                                          i === cIdx ? { ...m, imageUrl: result.url } : m
+                                        );
+                                        applyCastList(next);
+                                        setFormCastStages((prev) => ({ ...prev, [cIdx]: 'direct' }));
+                                        showNotice(result.message || 'Cast photo uploaded permanently.');
+                                      }
+                                    } catch {
+                                      setErrorMsg('Network error uploading cast photo.');
+                                    } finally {
+                                      setImportingMediaKind(null);
+                                    }
+                                  }}
+                                  className="sr-only"
+                                />
+                              </label>
+                            </div>
                           </div>
                           <button
                             type="button"
@@ -4767,15 +5185,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               <button
                 type="submit"
-                className="dm-pill-cta min-h-[42px] px-5 rounded-full font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                disabled={savingContent}
+                className="dm-pill-cta min-h-[42px] px-5 rounded-full font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
               >
                 <Plus className="h-4 w-4" />
                 <span>
-                {editingContentId
-                  ? 'Save Changes Permanently'
-                  : publishNowOnSubmit
-                    ? 'Save & Publish Live'
-                    : 'Save Permanently (Draft)'}
+                {savingContent
+                  ? 'Saving...'
+                  : editingContentId
+                    ? 'Save Changes Permanently'
+                    : publishNowOnSubmit
+                      ? 'Save & Publish Live'
+                      : 'Save Permanently (Draft)'}
                 </span>
               </button>
             </form>
@@ -4791,8 +5212,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               );
               const qOwner = ownerSearchQuery.trim().toLowerCase();
               const onAirDramasOnly = data.content.filter(
-                (item) => item.type === 'drama' && item.releaseStatus === 'on_air'
+                (item) =>
+                  item.type === 'drama' &&
+                  (item.releaseStatus === 'on_air' || item.releaseStatus === 'releasing_today')
               );
+              const eligibleToMarkOnAir = data.content
+                .filter(
+                  (item) =>
+                    item.type === 'drama' &&
+                    item.releaseStatus !== 'on_air' &&
+                    item.releaseStatus !== 'releasing_today'
+                )
+                .sort((a, b) => a.title.localeCompare(b.title));
               const classifyPromo = (p: UpcomingPromo): PromoCategory =>
                 p.promoCategory ||
                 (!p.episodeNumber &&
@@ -4828,7 +5259,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       ) {
                         if (item.type !== ownerSearchCategory) return false;
                       } else if (ownerSearchCategory === 'on_air') {
-                        if (item.type !== 'drama' || item.releaseStatus !== 'on_air') return false;
+                        if (
+                          item.type !== 'drama' ||
+                          (item.releaseStatus !== 'on_air' &&
+                            item.releaseStatus !== 'releasing_today')
+                        ) {
+                          return false;
+                        }
                       } else if (ownerSearchCategory === 'banner') {
                         if (!effectiveBannerList.includes(item.id)) return false;
                       }
@@ -4912,7 +5349,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             id: 'on_air',
                             label: `On Air Dramas (${onAirDramasOnly.length})`,
                           },
-                          { id: 'promo', label: `Promos (${data.promos.length})` },
                           {
                             id: 'ost',
                             label: `OSTs (${data.content.filter((c) => c.type === 'ost').length})`,
@@ -4937,7 +5373,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
 
                   {ownerSearchCategory === 'on_air' && (
-                    <div className="dm-card rounded-2xl p-4 space-y-2 border-[#0EA5E9]/35">
+                    <div className="dm-card rounded-2xl p-4 space-y-3 border-[#0EA5E9]/35">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <h3 className="font-display font-semibold text-sm text-white flex items-center gap-2">
                           <Radio className="h-4 w-4 text-[#0EA5E9]" />
@@ -4947,6 +5383,38 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           Edit broadcast schedule, refresh playlist episodes, or mark Finished directly.
                         </span>
                       </div>
+                      {eligibleToMarkOnAir.length > 0 && (
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-2 border-t border-white/10">
+                          <select
+                            aria-label="Select existing drama to mark On Air"
+                            value={onAirQuickAddId}
+                            onChange={(e) => setOnAirQuickAddId(e.target.value)}
+                            className="flex-1 h-9 px-3 rounded-lg bg-[#060D1A]/75 border border-white/15 text-xs text-white"
+                          >
+                            <option value="">Mark an existing drama as On Air (no duplicate)...</option>
+                            {eligibleToMarkOnAir.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.title}
+                                {d.channelOrStudio ? ` · ${d.channelOrStudio}` : ''}
+                                {d.releaseYear ? ` (${d.releaseYear})` : ''}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={!onAirQuickAddId || Boolean(statusBusyId)}
+                            onClick={async () => {
+                              const picked = eligibleToMarkOnAir.find((d) => d.id === onAirQuickAddId);
+                              if (!picked) return;
+                              await handleQuickStatusChange(picked, 'on_air');
+                              setOnAirQuickAddId('');
+                            }}
+                            className="min-h-[36px] px-4 rounded-lg dm-pill-cta font-semibold text-xs whitespace-nowrap cursor-pointer disabled:opacity-50"
+                          >
+                            Add to On Air
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -4971,7 +5439,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             audioTracks: [],
                           };
                     const inBanner = effectiveBannerList.includes(item.id);
-                    const isStrictlyOnAir = item.releaseStatus === 'on_air';
+                    const isStrictlyOnAir =
+                      item.releaseStatus === 'on_air' || item.releaseStatus === 'releasing_today';
 
                     return (
                       <div key={item.id} className="dm-card p-4 rounded-2xl flex flex-col gap-3">
@@ -5229,6 +5698,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   setReleaseDateConfirmed(item.releaseDateConfirmed);
                                   setReleaseStatus(item.releaseStatus);
                                   setBroadcastSchedule(item.broadcastSchedule || '');
+                                  setWeeklySchedule(
+                                    Array.isArray(item.weeklySchedule) ? item.weeklySchedule : []
+                                  );
                                   setDurationMinutes(
                                     item.durationMinutes ? String(item.durationMinutes) : ''
                                   );
@@ -5292,6 +5764,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 setReleaseDateConfirmed(item.releaseDateConfirmed);
                                 setReleaseStatus(item.releaseStatus);
                                 setBroadcastSchedule(item.broadcastSchedule || '');
+                                setWeeklySchedule(
+                                  Array.isArray(item.weeklySchedule) ? item.weeklySchedule : []
+                                );
                                 setDurationMinutes(
                                   item.durationMinutes ? String(item.durationMinutes) : ''
                                 );
@@ -5790,22 +6265,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <select
+                <SearchableDramaSelect
                   required
                   value={epContentId}
-                  onChange={(e) => setEpContentId(e.target.value)}
+                  onChange={(id) => setEpContentId(id)}
                   disabled={Boolean(editingEpisodeId)}
-                  className="h-10 px-3 rounded-xl bg-[#060D1A]/70 border border-slate-400/20 text-xs text-white"
-                >
-                  <option value="">Select Drama *</option>
-                  {data.content
-                    .filter((c) => c.type === 'drama')
-                    .map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.title}
-                      </option>
-                    ))}
-                </select>
+                  items={data.content.filter((c) => c.type === 'drama')}
+                  placeholder="Select Drama *"
+                  searchPlaceholder="Search drama title or channel..."
+                  selectClassName="h-10 px-3 rounded-xl bg-[#060D1A]/70 border border-slate-400/20 text-xs text-white"
+                />
                 <input
                   type="number"
                   min={1}
@@ -6785,21 +7254,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <option value="upcoming_episode">Upcoming Episode Promo</option>
                   <option value="upcoming_drama">Upcoming Drama Promo</option>
                 </select>
-                <select
+                <SearchableDramaSelect
                   required
                   value={promoContentId}
-                  onChange={(e) => setPromoContentId(e.target.value)}
-                  className="dm-input h-10 px-3 rounded-xl text-xs"
-                >
-                  <option value="">Select Drama *</option>
-                  {data.content
-                    .filter((c) => c.type === 'drama')
-                    .map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.title}
-                      </option>
-                    ))}
-                </select>
+                  onChange={(id) => setPromoContentId(id)}
+                  items={data.content.filter((c) => c.type === 'drama')}
+                  placeholder="Select Drama *"
+                  searchPlaceholder="Search drama title or channel..."
+                  selectClassName="dm-input h-10 px-3 rounded-xl text-xs"
+                />
                 <input
                   required
                   value={promoTitle}
@@ -7511,21 +7974,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   {singleEpDramaMode === 'existing' ? (
-                    <select
-                      required
+                    <DramaSearchPicker
                       value={singleEpContentId}
-                      onChange={(e) => setSingleEpContentId(e.target.value)}
-                      className="dm-input h-10 px-3 rounded-xl text-xs sm:col-span-2"
-                    >
-                      <option value="">Select Target Drama *</option>
-                      {data.content
-                        .filter((c) => c.type === 'drama')
-                        .map((d) => (
-                          <option key={d.id} value={d.id}>
-                            {d.title}
-                          </option>
-                        ))}
-                    </select>
+                      onChange={setSingleEpContentId}
+                      fallbackDramas={data.content.filter((c) => c.type === 'drama')}
+                      authToken={effectiveToken}
+                      className="sm:col-span-2"
+                    />
                   ) : (
                     <>
                       <input
@@ -8561,22 +9016,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </select>
 
                         {playlistTargetMode === 'existing' ? (
-                          <select
+                          <SearchableDramaSelect
                             value={playlistTargetDramaId}
-                            onChange={(e) => setPlaylistTargetDramaId(e.target.value)}
-                            className="dm-input h-10 px-3 rounded-xl text-xs sm:col-span-2"
-                          >
-                            <option value="">
-                              {playlistImportKind === 'ost' ? 'Select Target OST *' : 'Select Target Drama *'}
-                            </option>
-                            {data.content
-                              .filter((c) => c.type === playlistImportKind)
-                              .map((d) => (
-                                <option key={d.id} value={d.id}>
-                                  {d.title}
-                                </option>
-                              ))}
-                          </select>
+                            onChange={(id) => setPlaylistTargetDramaId(id)}
+                            items={data.content.filter((c) => c.type === playlistImportKind)}
+                            placeholder={playlistImportKind === 'ost' ? 'Select Target OST *' : 'Select Target Drama *'}
+                            searchPlaceholder={playlistImportKind === 'ost' ? 'Search OST title or channel...' : 'Search drama title or channel...'}
+                            className="sm:col-span-2"
+                            selectClassName="dm-input h-10 px-3 rounded-xl text-xs"
+                          />
                         ) : (
                           <input
                             value={playlistNewDramaTitle}
@@ -9471,20 +9919,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                   {fileAttachMode === 'new_episode' && (
                     <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-1">
-                      <select
+                      <SearchableDramaSelect
                         value={fileAttachDramaId}
-                        onChange={(e) => setFileAttachDramaId(e.target.value)}
-                        className="dm-input h-9 px-3 rounded-lg text-xs sm:col-span-2"
-                      >
-                        <option value="">Select Drama *</option>
-                        {data.content
-                          .filter((c) => c.type === 'drama')
-                          .map((d) => (
-                            <option key={d.id} value={d.id}>
-                              {d.title}
-                            </option>
-                          ))}
-                      </select>
+                        onChange={(id) => setFileAttachDramaId(id)}
+                        items={data.content.filter((c) => c.type === 'drama')}
+                        placeholder="Select Drama *"
+                        searchPlaceholder="Search drama title or channel..."
+                        className="sm:col-span-2"
+                        selectClassName="dm-input h-9 px-3 rounded-lg text-xs"
+                      />
                       <input
                         type="number"
                         min={1}
@@ -9644,20 +10087,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                     {urlCopyAttachMode === 'existing_drama' && (
                       <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-                        <select
+                        <SearchableDramaSelect
                           value={urlCopyDramaId}
-                          onChange={(e) => setUrlCopyDramaId(e.target.value)}
-                          className="dm-input h-9 px-3 rounded-lg text-xs sm:col-span-2"
-                        >
-                          <option value="">Select Drama *</option>
-                          {data.content
-                            .filter((c) => c.type === 'drama')
-                            .map((d) => (
-                              <option key={d.id} value={d.id}>
-                                {d.title}
-                              </option>
-                            ))}
-                        </select>
+                          onChange={(id) => setUrlCopyDramaId(id)}
+                          items={data.content.filter((c) => c.type === 'drama')}
+                          placeholder="Select Drama *"
+                          searchPlaceholder="Search drama title or channel..."
+                          className="sm:col-span-2"
+                          selectClassName="dm-input h-9 px-3 rounded-lg text-xs"
+                        />
                         <input
                           type="number"
                           min={1}
@@ -10328,6 +10766,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           );
         })()}
+
+        {/* 5B. DASTAAN M+ LIVE BROADCAST CONTROL STUDIO */}
+        {screen === 'admin_live_broadcast' && (
+          <LiveBroadcastAdminPanel
+            effectiveToken={effectiveToken || ''}
+            catalog={data?.content || []}
+            showNotice={showNotice}
+            setErrorMsg={setErrorMsg}
+          />
+        )}
 
         {/* 6. SYSTEM HEALTH & URL DIAGNOSTICS (Owner-only) */}
         {data && screen === 'admin_health' && (

@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { getFreshFirebaseIdToken } from './firebase';
+import { markRequestStart, recordStartupRequest } from './utils/startupDiagnostics';
 import type {
   BackupDashboardStatus,
   BackupPointSummary,
@@ -48,12 +49,125 @@ export function setCustomApiBaseUrl(url: string) {
   }
 }
 
+// --- Request Management: Deduplication, Short-TTL Cache & Rate-Limit Backoff ---
+const inFlightGetRequests = new Map<string, Promise<{ status: number; statusText: string; headers: Headers; body: string }>>();
+const shortTtlCache = new Map<string, { expiresAt: number; status: number; statusText: string; headers: Headers; body: string }>();
+let globalRateLimitUntil = 0;
+
+const CACHE_TTLS_MS: Record<string, number> = {
+  '/api/health': 30_000,
+  '/api/people': 60_000,
+  '/api/catalog/version': 10_000,
+  '/api/recommendations': 25_000,
+  '/api/calendar': 30_000,
+  '/api/collections': 25_000,
+  '/api/admin/analytics/health': 10_000,
+  '/api/admin/backups/status': 12_000,
+  '/api/admin/catalog': 8_000,
+  '/api/admin/actors': 10_000,
+  '/api/admin/posters': 10_000,
+  '/api/admin/sources': 15_000,
+};
+
+const MAX_CONCURRENT_API_REQUESTS = 4;
+let activeApiRequests = 0;
+const apiRequestQueue: (() => void)[] = [];
+
+async function acquireRequestSlot(): Promise<() => void> {
+  if (activeApiRequests < MAX_CONCURRENT_API_REQUESTS) {
+    activeApiRequests += 1;
+    return () => {
+      activeApiRequests = Math.max(0, activeApiRequests - 1);
+      const next = apiRequestQueue.shift();
+      if (next) next();
+    };
+  }
+  await new Promise<void>((resolve) => {
+    apiRequestQueue.push(resolve);
+  });
+  activeApiRequests += 1;
+  return () => {
+    activeApiRequests = Math.max(0, activeApiRequests - 1);
+    const next = apiRequestQueue.shift();
+    if (next) next();
+  };
+}
+
+function resolveCacheTtlMs(path: string): number {
+  if (CACHE_TTLS_MS[path]) return CACHE_TTLS_MS[path];
+  const basePath = path.split('?')[0];
+  return CACHE_TTLS_MS[basePath] || 0;
+}
+
+export function isApiRateLimited(): boolean {
+  return Date.now() < globalRateLimitUntil;
+}
+
+export function getRateLimitRemainingSec(): number {
+  return Math.max(0, Math.ceil((globalRateLimitUntil - Date.now()) / 1000));
+}
+
+export function invalidateApiCache(prefix?: string): void {
+  if (!prefix) {
+    shortTtlCache.clear();
+    return;
+  }
+  for (const key of shortTtlCache.keys()) {
+    if (key.includes(prefix)) shortTtlCache.delete(key);
+  }
+}
+
+function parseRetryAfterMs(headerVal: string | null, attempt: number): number {
+  if (headerVal) {
+    const secs = Number(headerVal);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(30_000, Math.max(1000, secs * 1000));
+    }
+    const dateMs = Date.parse(headerVal);
+    if (Number.isFinite(dateMs)) {
+      return Math.min(30_000, Math.max(1000, dateMs - Date.now()));
+    }
+  }
+  const base = 1200 * Math.pow(2, attempt);
+  const jitter = Math.floor(Math.random() * 400);
+  return Math.min(15_000, base + jitter);
+}
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+function sanitizeSnapshotHeaders(source: Headers): Headers {
+  const clean = new Headers(source);
+  // fetch() already transparently decoded the body, so copying gzip/length headers corrupts cloned Responses
+  clean.delete('content-encoding');
+  clean.delete('content-length');
+  clean.delete('transfer-encoding');
+  return clean;
+}
+
+function buildResponseFromSnapshot(snap: { status: number; statusText: string; headers: Headers; body: string }): Response {
+  const safeStatus = snap.status >= 200 && snap.status <= 599 ? snap.status : 500;
+  const responseBody = NULL_BODY_STATUSES.has(safeStatus) ? null : snap.body;
+  return new Response(responseBody, {
+    status: safeStatus,
+    statusText: snap.statusText,
+    headers: sanitizeSnapshotHeaders(snap.headers),
+  });
+}
+
 export async function apiFetch(
   path: string,
-  init: RequestInit & { token?: string | null; includeFirebaseToken?: boolean } = {}
+  init: RequestInit & {
+    token?: string | null;
+    includeFirebaseToken?: boolean;
+    skipCache?: boolean;
+    maxRetries?: number;
+    timeoutMs?: number;
+  } = {}
 ): Promise<Response> {
   const base = getApiBaseUrl();
   const url = path.startsWith('http') ? path : `${base}${path}`;
+  const method = (init.method || 'GET').toUpperCase();
+  const isGet = method === 'GET' && !init.body;
   const headers = new Headers(init.headers || {});
   headers.set('X-Requested-With', 'DastaanMPlus');
   if (init.token) {
@@ -68,11 +182,168 @@ export async function apiFetch(
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(url, {
-    ...init,
-    headers,
-    credentials: isNativeAndroidApp() ? 'omit' : 'include',
-  });
+
+  // Respect short global cooldown when the edge proxy just returned 429
+  const isAuthMutation = method !== 'GET' && path.startsWith('/api/auth/');
+  if (isGet && Date.now() < globalRateLimitUntil && !init.skipCache) {
+    const retryAfterSec = getRateLimitRemainingSec();
+    return new Response(
+      JSON.stringify({ error: `Temporarily rate limited. Please retry in ${retryAfterSec}s.` }),
+      {
+        status: 429,
+        headers: {
+          'Content-Type': 'application/json',
+          'Retry-After': String(retryAfterSec),
+        },
+      }
+    );
+  }
+
+  const authDedupePart = init.token ? `:tok:${init.token.slice(-10)}` : '';
+  const dedupeKey = isGet ? `${url}${authDedupePart}` : '';
+  // Allow short-TTL caching on authenticated admin/user GETs because dedupeKey already isolates by token tail
+  // and any write mutation automatically clears relevant caches.
+  const ttlMs = isGet && !init.skipCache ? resolveCacheTtlMs(path) : 0;
+
+  if (ttlMs > 0 && dedupeKey) {
+    const cached = shortTtlCache.get(dedupeKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      recordStartupRequest({ method, path, status: 'cached', durationMs: 0 });
+      return buildResponseFromSnapshot(cached);
+    }
+  }
+
+  if (!isGet) {
+    invalidateApiCache('/api/admin');
+    invalidateApiCache('/api/catalog');
+    invalidateApiCache('/api/user');
+  }
+
+  if (dedupeKey) {
+    const inflight = inFlightGetRequests.get(dedupeKey);
+    if (inflight) {
+      recordStartupRequest({ method, path, status: 'deduped', durationMs: 0 });
+      return buildResponseFromSnapshot(await inflight);
+    }
+  }
+
+  const maxRetries = isGet ? Math.min(1, init.maxRetries ?? 1) : 0;
+  const timeoutMs = init.timeoutMs ?? (isGet ? 10_000 : 30_000);
+
+  const executeFetch = async (): Promise<{ status: number; statusText: string; headers: Headers; body: string }> => {
+    const startedAt = Date.now();
+    let retriesUsed = 0;
+    markRequestStart(method, path);
+    const releaseSlot = await acquireRequestSlot();
+
+    try {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const controller = !init.signal && timeoutMs > 0 ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+        try {
+          const reqHeaders = new Headers(headers);
+          if (attempt > 0) {
+            reqHeaders.set('X-Dastaan-Retry', String(attempt));
+          }
+          const resp = await fetch(url, {
+            ...init,
+            method,
+            headers: reqHeaders,
+            signal: init.signal ?? controller?.signal,
+            credentials: isNativeAndroidApp() ? 'omit' : 'include',
+          });
+
+          if (resp.status === 429) {
+            const waitMs = parseRetryAfterMs(resp.headers.get('Retry-After'), attempt);
+            globalRateLimitUntil = Math.max(globalRateLimitUntil, Date.now() + Math.min(waitMs, 30_000));
+            const body = await resp.text();
+            recordStartupRequest({
+              method,
+              path,
+              status: 429,
+              durationMs: Date.now() - startedAt,
+              retries: retriesUsed,
+              error: 'HTTP 429 Rate limit reached',
+              rateLimitedUntilMs: globalRateLimitUntil,
+            });
+            return {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers: sanitizeSnapshotHeaders(resp.headers),
+              body,
+            };
+          } else if (resp.status >= 502 && resp.status <= 504 && attempt < maxRetries) {
+            retriesUsed += 1;
+            const waitMs = parseRetryAfterMs(resp.headers.get('Retry-After'), attempt);
+            await new Promise((r) => setTimeout(r, Math.min(waitMs, 2500)));
+            continue;
+          }
+
+          const body = await resp.text();
+          recordStartupRequest({
+            method,
+            path,
+            status: resp.status,
+            durationMs: Date.now() - startedAt,
+            retries: retriesUsed,
+          });
+          return {
+            status: resp.status,
+            statusText: resp.statusText,
+            headers: sanitizeSnapshotHeaders(resp.headers),
+            body,
+          };
+        } catch (err) {
+          const isAbort =
+            err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError');
+          if (attempt < maxRetries && !isAbort) {
+            retriesUsed += 1;
+            await new Promise((r) => setTimeout(r, 800));
+            continue;
+          }
+          const cleanMessage = isAbort
+            ? `Request timed out after ${Math.round(timeoutMs / 1000)}s. Please retry.`
+            : err instanceof Error
+              ? err.message
+              : String(err);
+          recordStartupRequest({
+            method,
+            path,
+            status: isAbort ? 'timeout' : 'error',
+            durationMs: Date.now() - startedAt,
+            retries: retriesUsed,
+            error: cleanMessage,
+          });
+          if (isAbort && !init.signal) {
+            throw new Error(cleanMessage);
+          }
+          throw err;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+      throw new Error('Request retry limit reached.');
+    } finally {
+      releaseSlot();
+    }
+  };
+
+  if (dedupeKey) {
+    const promise = executeFetch()
+      .then((snap) => {
+        if (ttlMs > 0 && snap.status >= 200 && snap.status < 300) {
+          shortTtlCache.set(dedupeKey, { ...snap, expiresAt: Date.now() + ttlMs });
+        }
+        return snap;
+      })
+      .finally(() => {
+        inFlightGetRequests.delete(dedupeKey);
+      });
+    inFlightGetRequests.set(dedupeKey, promise);
+    return buildResponseFromSnapshot(await promise);
+  }
+
+  return buildResponseFromSnapshot(await executeFetch());
 }
 
 export async function safeParseJson<T = Record<string, unknown>>(
@@ -88,6 +359,15 @@ export async function safeParseJson<T = Record<string, unknown>>(
       status: resp.status,
       data: null,
       error: resp.ok ? undefined : `Server returned HTTP ${resp.status} with an empty response.`,
+    };
+  }
+
+  if (resp.status === 429 || /rate exceeded|too many requests/i.test(trimmed)) {
+    return {
+      ok: false,
+      status: resp.status || 429,
+      data: null,
+      error: 'Service is temporarily busy (rate limit reached). Please wait a few seconds and retry.',
     };
   }
 
@@ -614,4 +894,117 @@ export async function fetchScaleDiagnostics(token?: string | null) {
     capacityNotes: string[];
   }>('/api/admin/scale/diagnostics', { token });
 }
+
+export async function importOwnerImageUrl(
+  url: string,
+  kind: 'poster' | 'backdrop' | 'cast',
+  token?: string | null
+): Promise<{
+  ok: boolean;
+  url?: string;
+  originalUrl?: string;
+  storedLocally?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  const clean = url.trim();
+  if (!clean) {
+    return { ok: false, error: 'Please paste a direct image URL.' };
+  }
+  const resp = await apiFetch('/api/admin/media/import-url', {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ url: clean, kind }),
+  });
+  const parsed = await safeParseJson<{
+    ok?: boolean;
+    url?: string;
+    originalUrl?: string;
+    storedLocally?: boolean;
+    message?: string;
+    error?: string;
+  }>(resp);
+  if (!resp.ok || !parsed.ok || !parsed.data?.url) {
+    return {
+      ok: false,
+      error: parsed.data?.error || parsed.error || 'Could not validate or import image URL.',
+    };
+  }
+  return {
+    ok: true,
+    url: parsed.data.url,
+    originalUrl: parsed.data.originalUrl,
+    storedLocally: parsed.data.storedLocally,
+    message: parsed.data.message,
+  };
+}
+
+export async function uploadOwnerImageFile(
+  file: File,
+  kind: 'poster' | 'backdrop' | 'cast',
+  token?: string | null
+): Promise<{
+  ok: boolean;
+  url?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  message?: string;
+  error?: string;
+}> {
+  const allowedMimes = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/avif']);
+  const nameOk = /\.(jpe?g|png|webp|gif|avif)$/i.test(file.name || '');
+  if (!allowedMimes.has((file.type || '').toLowerCase()) && !nameOk) {
+    return { ok: false, error: 'Unsupported file format. Please upload a JPG, JPEG, PNG, or WebP image.' };
+  }
+  if (file.size <= 0) {
+    return { ok: false, error: 'Selected image file is empty.' };
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    return { ok: false, error: 'Image file exceeds the 8 MB upload limit.' };
+  }
+
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('Could not read the selected image file.'));
+    reader.readAsDataURL(file);
+  }).catch(() => '');
+
+  if (!dataUrl) {
+    return { ok: false, error: 'Could not read the selected image file.' };
+  }
+
+  const resp = await apiFetch('/api/admin/media/upload', {
+    method: 'POST',
+    token,
+    body: JSON.stringify({
+      fileName: file.name,
+      mimeType: file.type,
+      kind,
+      dataUrl,
+    }),
+  });
+  const parsed = await safeParseJson<{
+    ok?: boolean;
+    url?: string;
+    mimeType?: string;
+    sizeBytes?: number;
+    message?: string;
+    error?: string;
+  }>(resp);
+  if (!resp.ok || !parsed.ok || !parsed.data?.url) {
+    return {
+      ok: false,
+      error: parsed.data?.error || parsed.error || 'Failed to upload image file.',
+    };
+  }
+  return {
+    ok: true,
+    url: parsed.data.url,
+    mimeType: parsed.data.mimeType,
+    sizeBytes: parsed.data.sizeBytes,
+    message: parsed.data.message,
+  };
+}
+
 

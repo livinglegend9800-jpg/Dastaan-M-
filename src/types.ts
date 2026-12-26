@@ -55,8 +55,92 @@ export interface MediaSourceConfig {
 export interface CastMember {
   name: string;
   role?: string;
+  actorId?: string;
   imageUrl?: string;
   originalImageUrl?: string;
+  bio?: string;
+  imageSource?: string;
+  imageAttribution?: string;
+  imageRights?: string;
+  imageVerifiedAt?: string;
+  imageValidationStatus?: 'valid' | 'broken' | 'missing' | 'pending';
+  imageLastCheckedAt?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+  wikidataId?: string;
+  imdbId?: string;
+  tmdbId?: string;
+}
+
+export interface ActorProfileRecord {
+  actorId: string;
+  name: string;
+  slug: string;
+  photoUrl?: string;
+  originalPhotoUrl?: string;
+  bio?: string;
+  imageSource?: string;
+  imageAttribution?: string;
+  imageRights?: string;
+  imageVerifiedAt?: string;
+  imageValidationStatus: 'valid' | 'broken' | 'missing' | 'pending';
+  imageLastCheckedAt?: string;
+  imageError?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+  imageMimeType?: string;
+  wikidataId?: string;
+  imdbId?: string;
+  tmdbId?: string;
+  sourcesChecked?: string[];
+  lastSearchedAt?: string;
+  updatedAt: string;
+  ownerLocked?: boolean;
+}
+
+export type MediaSourceCategory =
+  | 'pakistani_channel'
+  | 'production_company'
+  | 'entertainment_database'
+  | 'pakistani_publication'
+  | 'music_ost'
+  | 'image_discovery'
+  | 'custom';
+
+export type MediaSourceIntegrationType =
+  | 'official_api'
+  | 'public_metadata'
+  | 'authorized_website'
+  | 'search_discovery'
+  | 'manual_owner';
+
+export interface MediaSourceRecord {
+  id: string;
+  name: string;
+  category: MediaSourceCategory;
+  officialWebsite: string;
+  apiEndpoint?: string;
+  integrationType: MediaSourceIntegrationType;
+  requiresCredentials: boolean;
+  /** True only when backend environment or Owner-stored server secret has a key (never returned in plaintext). */
+  hasApiKey?: boolean;
+  apiKeyEnvVar?: string;
+  enabled: boolean;
+  priority: number;
+  metadataTypes: string[];
+  imageTypes: string[];
+  attributionRequirement: string;
+  usageRestrictions: string;
+  notes?: string;
+  status: 'active' | 'needs_credentials' | 'discovery_only' | 'restricted' | 'error' | 'disabled';
+  lastSearchedAt?: string;
+  lastSuccessAt?: string;
+  lastTestedAt?: string;
+  lastTestStatus?: 'ok' | 'warning' | 'error';
+  lastTestMessage?: string;
+  lastError?: string;
+  isSystemDefault?: boolean;
+  updatedAt: string;
 }
 
 export interface MediaContent {
@@ -88,6 +172,11 @@ export interface MediaContent {
   releaseYear?: number;
   releaseYearConfirmed?: boolean;
   broadcastSchedule?: string;
+  weeklySchedule?: {
+    day: 'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday' | 'Saturday' | 'Sunday';
+    time: string;
+  }[];
+  castAuditStatus?: 'verified' | 'needs_review';
   durationMinutes?: number;
   durationConfirmed?: boolean;
   audioLanguages: string[];
@@ -113,9 +202,17 @@ export interface MediaContent {
   isTrending?: boolean;
   isRecommended?: boolean;
   viewCount: number;
+  externalVerifiedViews?: number;
+  externalViewsSource?: string;
+  externalViewsVerifiedAt?: string;
+  uniqueViewers?: number;
+  watchTimeSeconds?: number;
+  completionRate?: number;
   recentViews7d?: number;
   recentViewsPrev7d?: number;
   trendingScore?: number;
+  mergedFromIds?: string[];
+  episodeCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -390,6 +487,7 @@ export type AppScreen =
   | 'admin_upload_import'
   | 'admin_verification'
   | 'admin_analytics'
+  | 'admin_live_broadcast'
   | 'admin_health';
 
 export type UploadJobMode =
@@ -594,4 +692,246 @@ export interface MetadataRecoveryDraft {
   uncertainFields: string[];
   sourceSummary: string[];
 }
+
+export type WeeklyDayName =
+  | 'Monday'
+  | 'Tuesday'
+  | 'Wednesday'
+  | 'Thursday'
+  | 'Friday'
+  | 'Saturday'
+  | 'Sunday';
+
+export interface WeeklyScheduleEntry {
+  day: WeeklyDayName;
+  time: string;
+}
+
+export interface Top10SuggestedConfig {
+  mode: 'auto' | 'manual';
+  dramaIds: string[];
+  updatedAt?: string;
+}
+
+export interface LiveBroadcastScheduleItem {
+  id: string;
+  contentId: string;
+  dramaTitle: string;
+  episodeId: string;
+  episodeNumber: number;
+  episodeTitle: string;
+  channelOrStudio?: string;
+  date: string; // YYYY-MM-DD
+  startTime: string; // HH:mm
+  durationMinutes?: number;
+  sortOrder: number;
+  enabled: boolean;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LiveBroadcastHistoryEntry {
+  episodeId: string;
+  contentId: string;
+  title: string;
+  dramaTitle: string;
+  startedAt: string;
+  endedAt?: string;
+  reason: string;
+}
+
+export interface LiveBroadcastSatelliteMeta {
+  feedFormat: string;
+  targetTransport: string;
+  slateFallbackEnabled: boolean;
+  epgEnabled: boolean;
+  notes: string;
+}
+
+export interface LiveBroadcastFailedEntry {
+  episodeId: string;
+  contentId: string;
+  dramaTitle: string;
+  episodeNumber: number;
+  episodeTitle: string;
+  reason: string;
+  failedAt: string;
+  skippedUntil: string;
+  failureCount: number;
+}
+
+export interface LiveBroadcastConfig {
+  channelId: string;
+  channelName: string;
+  mode: 'auto' | 'manual';
+  enabled: boolean;
+  broadcastRightsConfirmed: boolean;
+  broadcastRightsNote?: string;
+  currentEpisodeId?: string | null;
+  currentContentId?: string | null;
+  currentStartedAt?: string | null;
+  manualQueueEpisodeIds: string[];
+  schedule: LiveBroadcastScheduleItem[];
+  autoIncludeChannels: string[];
+  autoCursorIndex: number;
+  failedEpisodes?: LiveBroadcastFailedEntry[];
+  recoveriesCount?: number;
+  lastRecoveryAt?: string | null;
+  satelliteReadyMeta: LiveBroadcastSatelliteMeta;
+  history: LiveBroadcastHistoryEntry[];
+  updatedAt: string;
+}
+
+export interface LiveBroadcastNowResponse {
+  ok: boolean;
+  channelId: string;
+  channelName: string;
+  enabled: boolean;
+  mode: 'auto' | 'manual';
+  isLive: boolean;
+  broadcastRightsConfirmed: boolean;
+  reason: string;
+  current: {
+    episodeId: string;
+    contentId: string;
+    dramaTitle: string;
+    episodeNumber: number;
+    episodeTitle: string;
+    channelOrStudio?: string;
+    thumbnailUrl?: string;
+    durationMinutes?: number;
+    durationSeconds?: number;
+    remainingSeconds?: number;
+    source: MediaSourceConfig;
+    startedAt: string;
+    elapsedSeconds: number;
+  } | null;
+  next: {
+    episodeId: string;
+    contentId: string;
+    dramaTitle: string;
+    episodeNumber: number;
+    episodeTitle: string;
+    scheduledStart?: string;
+  } | null;
+  upcomingSchedule: LiveBroadcastScheduleItem[];
+  serverTime: string;
+  serverEpochMs?: number;
+}
+
+export type AryPlaybackEventType =
+  | 'start'
+  | 'success'
+  | 'error'
+  | 'interruption'
+  | 'expired_url'
+  | 'retry_ok'
+  | 'retry_failed';
+
+export interface AryPlaybackEvent {
+  id: string;
+  contentId: string;
+  dramaTitle: string;
+  episodeId: string;
+  episodeNumber?: number;
+  channelOrStudio: string;
+  eventType: AryPlaybackEventType;
+  errorCode?: string | number;
+  errorMessage?: string;
+  latencyMs?: number;
+  sourceUrl?: string;
+  timestamp: string;
+}
+
+export interface AryProbeResultItem {
+  episodeId: string;
+  contentId: string;
+  dramaTitle: string;
+  episodeNumber: number;
+  title: string;
+  videoId?: string | null;
+  oembedStatus: number;
+  available: boolean;
+  author?: string;
+  reason?: string;
+  latencyMs: number;
+  checkedAt: string;
+}
+
+export interface AryDramaDiagnosticRow {
+  contentId: string;
+  dramaTitle: string;
+  successCount: number;
+  errorCount: number;
+  interruptionCount: number;
+  lastError?: string;
+  lastEventAt?: string;
+  repeatedErrorFlag: boolean;
+}
+
+export interface AryDiagnosticsSnapshot {
+  lastProbedAt?: string;
+  totalEvents: number;
+  successCount: number;
+  errorCount: number;
+  interruptionCount: number;
+  expiredUrlCount: number;
+  avgLatencyMs: number;
+  perDrama: AryDramaDiagnosticRow[];
+  recentEvents: AryPlaybackEvent[];
+  lastProbeResults: AryProbeResultItem[];
+  duplicateEpisodeWarnings: {
+    contentId: string;
+    dramaTitle: string;
+    duplicateEpisodeNumbers: number[];
+  }[];
+}
+
+export interface RateLimitDiagnosticsSnapshot {
+  uptimeSeconds: number;
+  totalRequests: number;
+  cachedHits: number;
+  rateLimited429Count: number;
+  error5xxCount: number;
+  errorRatePercent: number;
+  duplicateRequestCount: number;
+  retryCount: number;
+  requestsLastMinute: number;
+  peakRequestsPerMinute: number;
+  lastSuccessfulRequestAt: string | null;
+  lastSuccessfulEndpoint: string | null;
+  syncStatus: {
+    activeAutoSyncJobs: number;
+    pausedAutoSyncJobs: number;
+    activeUploadJobs: number;
+    lastSyncAt?: string | null;
+    lastSyncError?: string | null;
+  };
+  rootCauseSummary: string;
+  topEndpoints: {
+    path: string;
+    count: number;
+    errors: number;
+    rateLimited: number;
+    avgMs: number;
+  }[];
+  recentDuplicates: {
+    path: string;
+    method: string;
+    countInWindow: number;
+    timestamp: string;
+  }[];
+  recentErrors: {
+    path: string;
+    method: string;
+    status: number;
+    timestamp: string;
+  }[];
+  alertLevel: 'healthy' | 'warning' | 'critical';
+  alertMessage: string;
+  updatedAt: string;
+}
+
+
 

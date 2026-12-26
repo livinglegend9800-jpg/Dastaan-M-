@@ -1,0 +1,873 @@
+{
+  "generatedAt": "2026-12-24T09:31:40.688Z",
+  "rule": "Pre-2019 dramas (before 1 Jan 2019) with fewer than 500,000,000 verified full-drama views archived from normal catalog; 2019+ dramas and all movies untouched.",
+  "summary": {
+    "newlyArchivedCount": 8,
+    "previouslyArchivedPre2019Count": 49,
+    "totalPre2019ArchivedCount": 57,
+    "kept2019PlusPublishedCount": 113,
+    "kept2019ExactlyCount": 12,
+    "unknownYearPublishedCount": 298,
+    "moviesUntouched": 74,
+    "episodesPreservedTotal": 26255
+  },
+  "newlyArchived": [
+    {
+      "id": "cnt_83f559ff0b5547",
+      "title": "Silsilay",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "episodes": 30,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Archived (Removed from normal catalog)"
+    },
+    {
+      "id": "cnt_3bef083722014e",
+      "title": "Khalish",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "episodes": 25,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Archived (Removed from normal catalog)"
+    },
+    {
+      "id": "cnt_1907e27a073f43",
+      "title": "Kaif-e-Baharan",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "episodes": 25,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Archived (Removed from normal catalog)"
+    },
+    {
+      "id": "cnt_14c4e1cfad4846",
+      "title": "Tohmat",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "episodes": 39,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Archived (Removed from normal catalog)"
+    },
+    {
+      "id": "cnt_60c06976e7c842",
+      "title": "Ru Baru Ishq Tha",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "episodes": 17,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Archived (Removed from normal catalog)"
+    },
+    {
+      "id": "cnt_973d4c6b90f34d",
+      "title": "Romeo Weds Heer",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "episodes": 36,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Archived (Removed from normal catalog)"
+    },
+    {
+      "id": "cnt_086acfbee23245",
+      "title": "Seerat",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "episodes": 50,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Archived (Removed from normal catalog)"
+    },
+    {
+      "id": "cnt_75922c2e20474e",
+      "title": "Daayan",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "episodes": 58,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Archived (Removed from normal catalog)"
+    }
+  ],
+  "previouslyArchivedPre2019": [
+    {
+      "id": "cnt_303129b57d1d42",
+      "title": "Wonderland",
+      "channel": "Green Entertainment",
+      "releaseYear": 2013,
+      "episodes": 13,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_e6fb19d1007646",
+      "title": "Breaking News",
+      "channel": "Green Entertainment",
+      "releaseYear": 2002,
+      "episodes": 24,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_b4597180669e4c",
+      "title": "Redcap",
+      "channel": "Green Entertainment",
+      "releaseYear": 1964,
+      "episodes": 0,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_e8e931837e5d42",
+      "title": "Shararat",
+      "channel": "Green Entertainment",
+      "releaseYear": 2003,
+      "episodes": 90,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_a6a8d7da29624f",
+      "title": "Khuda Gawah",
+      "channel": "Green Entertainment",
+      "releaseYear": 2007,
+      "episodes": 100,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_4fd23ced568f4e",
+      "title": "Laaj",
+      "channel": "Green Entertainment",
+      "releaseYear": 2016,
+      "episodes": 50,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_7d58b02d75374a",
+      "title": "Dastoor",
+      "channel": "Green Entertainment",
+      "releaseYear": 1997,
+      "episodes": 94,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_7f8f6018e4684f",
+      "title": "Bashar Momin",
+      "channel": "Geo TV",
+      "releaseYear": 2014,
+      "episodes": 32,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_e3f2e79a87734d",
+      "title": "Malika-e-Aliya",
+      "channel": "Geo TV",
+      "releaseYear": 2014,
+      "episodes": 7,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_efd4639a20e741",
+      "title": "Nadia Khan Show",
+      "channel": "Geo TV",
+      "releaseYear": 2006,
+      "episodes": 2,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_b6c5664138a441",
+      "title": "Wafa",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 20,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_6694694fb60347",
+      "title": "Dhaani (serial)",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 30,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_739e3e6ed12e4b",
+      "title": "Izn-e-Rukhsat",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 28,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_c618253754754e",
+      "title": "Thora Sa Aasman",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 21,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_9199dd8849954e",
+      "title": "Khushiyan",
+      "channel": "Geo TV",
+      "releaseYear": 2003,
+      "episodes": 64,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_447c82f5d5074b",
+      "title": "Khuda Aur Muhabbat season 2",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 6,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_62662b5e4f2d42",
+      "title": "Tere Bina",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 15,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_9cd77c4ab23a4a",
+      "title": "Yaar-e-Bewafa",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 25,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_c5882d6015584a",
+      "title": "Khaali Haath",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 27,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_1d313814890948",
+      "title": "Bholi Bano",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 49,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_999f5ad6bfeb41",
+      "title": "Hiddat",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 29,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_e2168a2f4de344",
+      "title": "Rani",
+      "channel": "Geo TV",
+      "releaseYear": 2011,
+      "episodes": 44,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_34d5b656f9654c",
+      "title": "Malkin",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 22,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_92e6e180d68643",
+      "title": "Adhoora Bandhan",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 42,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_9ae1f68668364e",
+      "title": "Tishnagi Dil Ki",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 31,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_f788fd7335e24b",
+      "title": "Shayad",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 23,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_12c64212564944",
+      "title": "Bedardi Saiyaan",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 31,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_55a960e7431d43",
+      "title": "Aik Thi Rania",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 31,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_4fa8941c541242",
+      "title": "Zamani Manzil Kay Maskharay",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 48,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_83fb6d54af4b43",
+      "title": "Mera Haq",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 65,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_a8b2a74e7ce44b",
+      "title": "Hina Ki Khushboo",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 53,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_09d3552c4fb847",
+      "title": "Ghar Titli Ka Par",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 35,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_d89d02e0f0ff42",
+      "title": "Sangdil",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 64,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_f35dfbe943074b",
+      "title": "Meri Zaat Zarra-e-Benishan",
+      "channel": "Geo TV",
+      "releaseYear": 2009,
+      "episodes": 21,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_dba26e5aade047",
+      "title": "Doraha",
+      "channel": "Geo TV",
+      "releaseYear": 2008,
+      "episodes": 14,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_d618a76c678e48",
+      "title": "Khan!",
+      "channel": "Geo TV",
+      "releaseYear": 1975,
+      "episodes": 161,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_601e26f631ec44",
+      "title": "Mohabbat Tumse Nafrat Hai",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 9,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_4812d144a9da42",
+      "title": "She",
+      "channel": "Geo TV",
+      "releaseYear": 2015,
+      "episodes": 27,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_49de297ecbf846",
+      "title": "Tamanna",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 62,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_040ec6dd429a40",
+      "title": "Uraan (2010 TV series)",
+      "channel": "Geo TV",
+      "releaseYear": 2010,
+      "episodes": 44,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_811847ddf79047",
+      "title": "Khuda aur Mohabbat",
+      "channel": "Geo TV",
+      "releaseYear": 2011,
+      "episodes": 39,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_c75d328cc0a946",
+      "title": "Zakham",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "episodes": 46,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_068783037df64f",
+      "title": "Nikah (serial)",
+      "channel": "Geo TV",
+      "releaseYear": 2015,
+      "episodes": 97,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_68883da93ae84f",
+      "title": "Heer",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 22,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_2a2f4ece16d14e",
+      "title": "Bojh",
+      "channel": "Geo TV",
+      "releaseYear": 2015,
+      "episodes": 77,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_cb9b6cd7128a4d",
+      "title": "Beyhadh",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 41,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_64f62403f5694a",
+      "title": "Kathputli",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 112,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_e3efa3a6b30d4d",
+      "title": "#hashtag",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "episodes": 4,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    },
+    {
+      "id": "cnt_c61fb3a39cc447",
+      "title": "Tapish",
+      "channel": "Geo TV",
+      "releaseYear": 1989,
+      "episodes": 35,
+      "verifiedFullDramaViews": null,
+      "sourcesChecked": [
+        "Har Pal Geo / YouTube",
+        "Wikipedia",
+        "Web Search"
+      ],
+      "classification": "Unverified (< 500M verified full-drama views)",
+      "action": "Already Archived"
+    }
+  ]
+}

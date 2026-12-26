@@ -15,9 +15,12 @@ import {
 } from './mediaStorage';
 import {
   detectCanonicalPakistaniChannel,
+  extractExplicitYearFromTitle,
   extractMetadataFromYouTubeDescription,
   lookupVerifiedDramaMetadata,
+  normalizeDramaIdentityTitle,
   normalizeMediaTitle,
+  stripScheduleAndChannelSuffixes,
   type VerifiedMetadataResult,
 } from './metadata';
 import {
@@ -44,11 +47,44 @@ import {
 
 export const PROMO_INITIAL_CUTOFF_DATE = '2026-12-15';
 export const UPCOMING_EPISODE_PROMO_CUTOFF_DATE = '2026-12-24';
+export const MIN_DEFAULT_RELEASE_YEAR = 2018;
+export const VERIFIED_CLASSIC_MIN_VIEWS = 500_000_000;
+export const PRE_2021_MIN_RELEASE_YEAR = 2021;
+export const PRE_2021_MIN_VIEWS = 250_000_000;
 export const ON_AIR_RECENCY_DAYS = 30;
 const RECENT_EP_CACHE_BATCH_SIZE = 6;
 const DISCOVERY_CONCURRENCY = 5;
 const WORKER_CONCURRENCY = 5;
 const MOVIE_METADATA_CONCURRENCY = 5;
+
+export function extractStableVideoId(url?: string): string | null {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  const ytMatch = trimmed.match(/(?:embed\/|v=|youtu\.be\/|shorts\/)([a-zA-Z0-9_-]{11})/);
+  if (ytMatch) return `yt:${ytMatch[1]}`;
+  const cfMatch = trimmed.match(/cloudflarestream\.com\/([a-zA-Z0-9]+)/);
+  if (cfMatch) return `cf:${cfMatch[1]}`;
+  return null;
+}
+
+export function isEligibleReleaseYear(
+  releaseYear?: number,
+  opts?: { viewCount?: number; externalVerifiedViews?: number; isFeatured?: boolean; statusLockedByAdmin?: boolean }
+): boolean {
+  if (!releaseYear || !Number.isFinite(releaseYear)) return true;
+  if (releaseYear >= PRE_2021_MIN_RELEASE_YEAR) return true;
+  // Owner rule: preserve Owner-locked and featured titles regardless of year
+  if (opts?.statusLockedByAdmin || opts?.isFeatured) return true;
+  const bestViews = Math.max(
+    typeof opts?.externalVerifiedViews === 'number' ? opts.externalVerifiedViews : 0,
+    typeof opts?.viewCount === 'number' ? opts.viewCount : 0
+  );
+  // Pre-2018: require >= 500M views; Pre-2021 (2018–2020): require >= 250M views
+  if (releaseYear < MIN_DEFAULT_RELEASE_YEAR) {
+    return bestViews >= VERIFIED_CLASSIC_MIN_VIEWS;
+  }
+  return bestViews >= PRE_2021_MIN_VIEWS;
+}
 
 export interface CompleteAutoSyncDramaResult {
   dramaId: string;
@@ -722,8 +758,8 @@ function applyVerifiedMetadataToDrama(
     changed = true;
   }
 
-  // Broadcast schedule is STRICTLY for ON AIR dramas only!
-  if (drama.releaseStatus === 'on_air') {
+  // Broadcast schedule is preserved for active On Air / Releasing Today dramas
+  if (drama.releaseStatus === 'on_air' || drama.releaseStatus === 'releasing_today') {
     if (!drama.broadcastSchedule && meta?.broadcastSchedule) {
       drama.broadcastSchedule = meta.broadcastSchedule.slice(0, 120);
       changed = true;
@@ -857,16 +893,34 @@ async function runAutoSyncJobLoop(
       return;
     }
 
-    // 2. Build catalog sync targets (skipping Shorts/Recipe/Best-Moments excluded titles)
+    // 2. Build catalog sync targets — STRICTLY scoped to submitted channel(s) whenever sourceUrls are provided!
     const initialStore = loadStore();
+    const scopedChannels = new Set<string>();
+    if (sourceUrls.length > 0) {
+      for (const t of discoveredTasks) {
+        const ch = detectCanonicalPakistaniChannel(t.channelTitle || '') || (t.channelTitle || '').trim();
+        if (ch) scopedChannels.add(ch.toLowerCase());
+      }
+      for (const u of sourceUrls) {
+        const lower = u.toLowerCase();
+        if (lower.includes('arydigital') || lower.includes('ary')) scopedChannels.add('ary digital');
+        if (lower.includes('humtv') || lower.includes('hum')) scopedChannels.add('hum tv');
+        if (lower.includes('harpalgeo') || lower.includes('geotv') || lower.includes('geo')) scopedChannels.add('geo tv');
+        if (lower.includes('greentv') || lower.includes('green')) scopedChannels.add('green entertainment');
+      }
+    }
     const catalogDramaIds: string[] =
       mode === 'catalog_all' || mode === 'both'
         ? initialStore.content
-            .filter(
-              (c) =>
-                (c.type === 'drama' || c.type === 'ost') &&
-                classifyYouTubePlaylistTitle(c.title).category !== 'exclude'
-            )
+            .filter((c) => {
+              if (c.type !== 'drama' && c.type !== 'ost') return false;
+              if (classifyYouTubePlaylistTitle(c.title).category === 'exclude') return false;
+              if (sourceUrls.length > 0 && scopedChannels.size > 0) {
+                const chNorm = (detectCanonicalPakistaniChannel(c.channelOrStudio || '') || c.channelOrStudio || '').toLowerCase();
+                return scopedChannels.has(chNorm);
+              }
+              return mode === 'catalog_all';
+            })
             .map((c) => c.id)
         : [];
 
@@ -1264,12 +1318,17 @@ async function runAutoSyncJobLoop(
                     ? dramaByNormTitle.get(normalizeMediaTitle(trackMeta.dramaTitle))
                     : undefined;
                   const playUrl = item.directMediaUrl || item.embedUrl;
-                  const matchTrack = existingTracks.find(
-                    (ep) =>
-                      (item.videoId && ep.source?.url?.includes(item.videoId)) ||
-                      ep.source?.url === playUrl ||
-                      ep.title.trim().toLowerCase() === item.title.trim().toLowerCase()
-                  );
+                  const stableNewId = extractStableVideoId(playUrl) || (item.videoId ? `yt:${item.videoId}` : null);
+                  const matchTrack = existingTracks.find((ep) => {
+                    const existingStableId =
+                      extractStableVideoId(ep.source?.url) ||
+                      extractStableVideoId(ep.sourceReference);
+                    if (stableNewId && existingStableId) {
+                      return stableNewId === existingStableId;
+                    }
+                    if (playUrl && ep.source?.url === playUrl) return true;
+                    return ep.title.trim().toLowerCase() === item.title.trim().toLowerCase();
+                  });
                   if (matchTrack) {
                     let enriched = false;
                     if (!matchTrack.singer && trackMeta.singer) {
@@ -1623,7 +1682,11 @@ async function runAutoSyncJobLoop(
               plResult.playlistTitle ||
               'Imported Drama';
             const taskPid = extractYouTubePlaylistId(task.playlistUrl);
-            const normTaskName = normalizeMediaTitle(rawCandidateName);
+            const normTaskName = normalizeDramaIdentityTitle(rawCandidateName);
+            const taskChannelNorm = detectCanonicalPakistaniChannel(
+              plResult.channelTitle || task.channelTitle || ''
+            ).toLowerCase();
+            const taskExplicitYear = extractExplicitYearFromTitle(rawCandidateName);
             const videoDescriptions = cleanItems
               .slice(0, 3)
               .map((it) => it.description)
@@ -1662,7 +1725,12 @@ async function runAutoSyncJobLoop(
                 if (c.type !== 'drama') return false;
                 if (c.linkedPlaylistUrl && c.linkedPlaylistUrl === task.playlistUrl) return true;
                 if (taskPid && extractYouTubePlaylistId(c.linkedPlaylistUrl) === taskPid) return true;
-                return Boolean(normTaskName && normalizeMediaTitle(c.title) === normTaskName);
+                if (!normTaskName || normalizeDramaIdentityTitle(c.title) !== normTaskName) return false;
+                const candChannelNorm = detectCanonicalPakistaniChannel(c.channelOrStudio || '').toLowerCase();
+                if (taskChannelNorm && candChannelNorm && taskChannelNorm !== candChannelNorm) return false;
+                const candExplicitYear = extractExplicitYearFromTitle(c.title, c.releaseYear, c.releaseDate);
+                if (taskExplicitYear && candExplicitYear && taskExplicitYear !== candExplicitYear) return false;
+                return true;
               });
 
               let isNewDrama = false;
@@ -1697,12 +1765,13 @@ async function runAutoSyncJobLoop(
                     description: firstDescMeta.description || meta?.description,
                     itemCount: cleanItems.length,
                   });
-                  const shouldPublish = publishNewDramas && !confidence.uncertain;
+                  const yearAllowed = isEligibleReleaseYear(yr, { isFeatured: false });
+                  const shouldPublish = publishNewDramas && !confidence.uncertain && yearAllowed;
 
                   drama = {
                     id: `cnt_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
                     type: 'drama',
-                    title: (meta?.title || rawCandidateName).slice(0, 200),
+                    title: stripScheduleAndChannelSuffixes(meta?.title || rawCandidateName).slice(0, 200),
                     titleConfirmed: true,
                     description: (firstDescMeta.description || meta?.description || '').slice(0, 3000),
                     channelOrStudio: (
@@ -2332,8 +2401,8 @@ export function startCompleteAutoSyncJob(
   pruneJobs();
   const now = new Date().toISOString();
   const jobId = `csync_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
-  const mode = opts.mode || (opts.sourceUrls?.length ? 'both' : 'catalog_all');
   const sourceUrls = (opts.sourceUrls || []).map((u) => u.trim()).filter(Boolean);
+  const mode = sourceUrls.length > 0 ? (opts.mode === 'catalog_all' ? 'source_urls' : (opts.mode || 'source_urls')) : (opts.mode || 'catalog_all');
 
   const job: CompleteAutoSyncJobState = {
     jobId,

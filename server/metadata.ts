@@ -147,6 +147,40 @@ export function normalizeMediaTitle(raw: string): string {
     .trim();
 }
 
+export function stripScheduleAndChannelSuffixes(raw: string): string {
+  return String(raw || '')
+    .replace(
+      /\s*\|\s*(?:daily|every\s+\w+|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|weekends?|nightly|at\s+\d)\b.*$/i,
+      ''
+    )
+    .replace(
+      /\s*(?:\||[-–—])\s*(?:har\s*pal\s*geo|geo\s*tv|geo\s*entertainment|hum\s*tv|ary\s*digital|green\s*(?:tv\s*)?entertainment|express\s*(?:tv|entertainment)|ptv\s*home|full\s*episodes?|all\s*episodes?)\s*$/i,
+      ''
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractExplicitYearFromTitle(raw: string, explicitYear?: number, releaseDate?: string): number | undefined {
+  if (typeof explicitYear === 'number' && Number.isFinite(explicitYear) && explicitYear >= 1950 && explicitYear <= 2100) {
+    return explicitYear;
+  }
+  if (typeof releaseDate === 'string' && /^\d{4}/.test(releaseDate.trim())) {
+    const parsed = Number(releaseDate.trim().slice(0, 4));
+    if (Number.isFinite(parsed) && parsed >= 1950 && parsed <= 2100) return parsed;
+  }
+  const m = String(raw || '').match(/\b(19\d{2}|20\d{2})\b/);
+  if (m) {
+    const parsed = Number(m[1]);
+    if (Number.isFinite(parsed) && parsed >= 1950 && parsed <= 2100) return parsed;
+  }
+  return undefined;
+}
+
+export function normalizeDramaIdentityTitle(raw: string): string {
+  return normalizeMediaTitle(stripScheduleAndChannelSuffixes(raw));
+}
+
 function levenshteinDistance(a: string, b: string): number {
   const m = a.length;
   const n = b.length;

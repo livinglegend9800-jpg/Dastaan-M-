@@ -8,7 +8,10 @@ import {
   ListVideo,
   Loader2,
   Maximize,
+  Maximize2,
   Minimize,
+  Minimize2,
+  Monitor,
   Pause,
   Play,
   RotateCcw,
@@ -21,10 +24,10 @@ import {
   VolumeX,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiFetch, safeParseJson } from '../api';
+import { apiFetch, isApiRateLimited, safeParseJson } from '../api';
 import type { Translations } from '../i18n';
 import type { Episode, MediaSourceConfig, VideoQuality } from '../types';
-import { BrandLogo } from './BrandLogo';
+import { BrandLogo, OFFICIAL_LOGO_URL } from './BrandLogo';
 
 export interface PlayerTarget {
   contentId: string;
@@ -33,6 +36,9 @@ export interface PlayerTarget {
   subtitle?: string;
   source: MediaSourceConfig;
   isLive?: boolean;
+  isLiveBroadcast?: boolean;
+  broadcastChannelName?: string;
+  broadcastLogoUrl?: string;
   initialTimeSeconds?: number;
   episodes?: Episode[];
   introStartSeconds?: number;
@@ -48,6 +54,8 @@ interface VideoPlayerScreenProps {
   onBack: () => void;
   onProgress: (progressSeconds: number, durationSeconds: number, completed: boolean) => void;
   onSelectEpisode?: (episode: Episode) => void;
+  onLiveBroadcastEnded?: (finishedEpisodeId?: string) => void;
+  onLiveBroadcastError?: (failedEpisodeId?: string, reason?: string) => void;
 }
 
 interface YTPlayerInstance {
@@ -64,6 +72,12 @@ interface YTPlayerInstance {
   setPlaybackRate: (rate: number) => void;
   getAvailablePlaybackRates?: () => number[];
   setPlaybackQuality?: (quality: string) => void;
+  setPlaybackQualityRange?: (minQuality: string, maxQuality: string) => void;
+  loadVideoById?: (args: {
+    videoId: string;
+    startSeconds?: number;
+    suggestedQuality?: string;
+  }) => void;
   getAvailableQualityLevels?: () => string[];
   getPlaybackQuality?: () => string;
   getPlayerState: () => number;
@@ -195,6 +209,8 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   onBack,
   onProgress,
   onSelectEpisode,
+  onLiveBroadcastEnded,
+  onLiveBroadcastError,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -214,6 +230,10 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   preferredQualityRef.current = preferredQuality;
   const streamUnavailableLabelRef = useRef(t.labels.streamUnavailable);
   streamUnavailableLabelRef.current = t.labels.streamUnavailable;
+  const lastTapRef = useRef<{ time: number; side: 'left' | 'right' } | null>(null);
+  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [seekFeedback, setSeekFeedback] = useState<{ side: 'left' | 'right'; seconds: number; key: number } | null>(null);
 
   const [resolvedUrl, setResolvedUrl] = useState<string>('');
   const [resolvedKind, setResolvedKind] = useState<MediaSourceConfig['kind']>(
@@ -229,6 +249,8 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   const [duration, setDuration] = useState(0);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isWideScreen, setIsWideScreen] = useState(false);
+  const [isExpandedView, setIsExpandedView] = useState(false);
   const [orientationMode, setOrientationMode] = useState<'auto' | 'landscape' | 'portrait'>('auto');
   const [showControls, setShowControls] = useState(true);
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -278,6 +300,50 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   nextEpisodeRef.current = nextEpisode;
   const autoPlayNextRef = useRef(autoPlayNext);
   autoPlayNextRef.current = autoPlayNext;
+  const onLiveBroadcastEndedRef = useRef(onLiveBroadcastEnded);
+  onLiveBroadcastEndedRef.current = onLiveBroadcastEnded;
+  const onLiveBroadcastErrorRef = useRef(onLiveBroadcastError);
+  onLiveBroadcastErrorRef.current = onLiveBroadcastError;
+  const liveEndTriggeredForRef = useRef<string | null>(null);
+  const liveErrTriggeredForRef = useRef<string | null>(null);
+  const ytLoadStartedAtRef = useRef<number>(Date.now());
+  const ytTransientRetryDoneRef = useRef<boolean>(false);
+  const ytSuccessLoggedRef = useRef<boolean>(false);
+  const lastTelemetryAtRef = useRef<number>(0);
+
+  const reportPlaybackTelemetry = useCallback(
+    (
+      eventType: 'start' | 'success' | 'error' | 'interruption' | 'expired_url' | 'retry_ok' | 'retry_failed',
+      extra?: { errorCode?: string | number; errorMessage?: string; latencyMs?: number }
+    ) => {
+      if (isApiRateLimited()) return;
+      const now = Date.now();
+      // Throttle non-critical events so telemetry never contributes to rate limits
+      if (eventType === 'start' || eventType === 'success') {
+        if (now - lastTelemetryAtRef.current < 1500) return;
+      }
+      lastTelemetryAtRef.current = now;
+      try {
+        void apiFetch('/api/telemetry/playback', {
+          method: 'POST',
+          maxRetries: 0,
+          timeoutMs: 5000,
+          body: JSON.stringify({
+            contentId: target.contentId,
+            episodeId: target.episodeId,
+            eventType,
+            errorCode: extra?.errorCode,
+            errorMessage: extra?.errorMessage,
+            latencyMs: extra?.latencyMs,
+            sourceUrl: target.source?.url,
+          }),
+        }).catch(() => {});
+      } catch {
+        // non-blocking
+      }
+    },
+    [target.contentId, target.episodeId, target.source?.url]
+  );
 
   const hasConfiguredSource = Boolean(
     target.source &&
@@ -699,9 +765,11 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
     setIsPlaying(false);
 
     const startSec =
-      target.initialTimeSeconds && !target.isLive && target.initialTimeSeconds > 0
+      target.initialTimeSeconds && (!target.isLive || target.isLiveBroadcast) && target.initialTimeSeconds > 0
         ? Math.floor(target.initialTimeSeconds)
         : 0;
+    liveEndTriggeredForRef.current = null;
+    liveErrTriggeredForRef.current = null;
 
     loadYouTubeIframeApi()
       .then((YT) => {
@@ -747,6 +815,10 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
           }
         };
 
+        ytTransientRetryDoneRef.current = false;
+        ytSuccessLoggedRef.current = false;
+        ytLoadStartedAtRef.current = Date.now();
+        reportPlaybackTelemetry('start');
         const player = new YT.Player(mountEl, {
           videoId: youtubeVideoId,
           width: '100%',
@@ -780,12 +852,17 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                 p.setPlaybackRate(playbackSpeedRef.current);
                 const dur = p.getDuration();
                 if (Number.isFinite(dur) && dur > 0) setDuration(dur);
-                if (preferredQualityRef.current !== 'auto' && p.setPlaybackQuality) {
+                if (preferredQualityRef.current !== 'auto') {
                   const wantHeight = parseInt(preferredQualityRef.current, 10);
                   const found = Object.entries(YT_QUALITY_META).find(
                     ([, v]) => v.height === wantHeight
                   );
-                  if (found) p.setPlaybackQuality(found[0]);
+                  if (found) {
+                    const code = found[0];
+                    setSelectedYtQuality(code);
+                    p.setPlaybackQualityRange?.(code, code);
+                    p.setPlaybackQuality?.(code);
+                  }
                 }
                 syncYtQualities(p);
                 p.playVideo();
@@ -805,6 +882,18 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
               if (data === PLAYING) {
                 setIsPlaying(true);
                 setIsBuffering(false);
+                if (!ytSuccessLoggedRef.current) {
+                  ytSuccessLoggedRef.current = true;
+                  if (!ytTransientRetryDoneRef.current) {
+                    reportPlaybackTelemetry('success', {
+                      latencyMs: Math.max(1, Date.now() - ytLoadStartedAtRef.current),
+                    });
+                  } else {
+                    reportPlaybackTelemetry('retry_ok', {
+                      latencyMs: Math.max(1, Date.now() - ytLoadStartedAtRef.current),
+                    });
+                  }
+                }
                 try {
                   const dur = p.getDuration();
                   if (Number.isFinite(dur) && dur > 0) setDuration(dur);
@@ -829,7 +918,9 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                 } catch {
                   // ignore
                 }
-                if (autoPlayNextRef.current && nextEpisodeRef.current && onSelectEpisodeRef.current) {
+                if (target.isLiveBroadcast && onLiveBroadcastEndedRef.current) {
+                  onLiveBroadcastEndedRef.current(target.episodeId);
+                } else if (autoPlayNextRef.current && nextEpisodeRef.current && onSelectEpisodeRef.current) {
                   onSelectEpisodeRef.current(nextEpisodeRef.current);
                 }
               }
@@ -842,17 +933,68 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
             },
             onError: ({ data }) => {
               if (cancelled) return;
+              // Bounded single retry for transient HTML5 playback glitch (code 5)
+              if (data === 5 && !ytTransientRetryDoneRef.current && ytPlayerRef.current) {
+                ytTransientRetryDoneRef.current = true;
+                reportPlaybackTelemetry('interruption', {
+                  errorCode: data,
+                  errorMessage: 'Transient HTML5 player error; retrying once.',
+                });
+                setTimeout(() => {
+                  if (cancelled || !ytPlayerRef.current) return;
+                  try {
+                    ytPlayerRef.current.loadVideoById?.({
+                      videoId: youtubeVideoId,
+                      startSeconds: Math.floor(lastKnownTimeRef.current || 0),
+                    });
+                  } catch {
+                    // fall through to user-visible error on next failure
+                  }
+                }, 1200);
+                return;
+              }
               setIsBuffering(false);
               setIsPlaying(false);
               if (data === 101 || data === 150) {
+                const msg = 'Owner restricted embedded playback (possible regional licensing restriction).';
+                reportPlaybackTelemetry('error', { errorCode: data, errorMessage: msg });
+                if (target.isLiveBroadcast && onLiveBroadcastErrorRef.current && liveErrTriggeredForRef.current !== target.episodeId) {
+                  liveErrTriggeredForRef.current = target.episodeId || 'live_err';
+                  onLiveBroadcastErrorRef.current(target.episodeId, msg);
+                  return;
+                }
                 setStreamError(
-                  'The content owner restricted embedded playback for this video. Try the next episode or retry.'
+                  'The content owner restricted embedded playback for this video (may be region-restricted). Try the next episode or use a supported region.'
                 );
               } else if (data === 100) {
-                setStreamError('This video was removed or marked private on YouTube.');
+                const msg = 'Video removed or marked private on YouTube.';
+                reportPlaybackTelemetry('expired_url', { errorCode: data, errorMessage: msg });
+                if (target.isLiveBroadcast && onLiveBroadcastErrorRef.current && liveErrTriggeredForRef.current !== target.episodeId) {
+                  liveErrTriggeredForRef.current = target.episodeId || 'live_err';
+                  onLiveBroadcastErrorRef.current(target.episodeId, msg);
+                  return;
+                }
+                setStreamError(msg);
               } else if (data === 2) {
+                const msg = 'Invalid YouTube video ID.';
+                reportPlaybackTelemetry('expired_url', { errorCode: data, errorMessage: msg });
+                if (target.isLiveBroadcast && onLiveBroadcastErrorRef.current && liveErrTriggeredForRef.current !== target.episodeId) {
+                  liveErrTriggeredForRef.current = target.episodeId || 'live_err';
+                  onLiveBroadcastErrorRef.current(target.episodeId, msg);
+                  return;
+                }
                 setStreamError('Invalid YouTube video ID for this stream.');
               } else {
+                const msg = `YouTube player error code ${data}`;
+                reportPlaybackTelemetry(ytTransientRetryDoneRef.current ? 'retry_failed' : 'error', {
+                  errorCode: data,
+                  errorMessage: msg,
+                });
+                if (target.isLiveBroadcast && onLiveBroadcastErrorRef.current && liveErrTriggeredForRef.current !== target.episodeId) {
+                  liveErrTriggeredForRef.current = target.episodeId || 'live_err';
+                  onLiveBroadcastErrorRef.current(target.episodeId, msg);
+                  return;
+                }
                 setStreamError('YouTube player encountered a playback error (code ' + data + ').');
               }
             },
@@ -870,6 +1012,19 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
             if (Number.isFinite(pos) && pos >= 0 && (state === 1 || state === 2 || state === 3)) {
               setCurrentTime(pos);
               if (pos > 0) lastKnownTimeRef.current = pos;
+            }
+            // Safety fallback for continuous LIVE playback if iframe suppresses ENDED event
+            if (
+              target.isLiveBroadcast &&
+              onLiveBroadcastEndedRef.current &&
+              Number.isFinite(dur) &&
+              dur > 10 &&
+              Number.isFinite(pos) &&
+              pos >= dur - 1.2 &&
+              liveEndTriggeredForRef.current !== target.episodeId
+            ) {
+              liveEndTriggeredForRef.current = target.episodeId || 'live_done';
+              onLiveBroadcastEndedRef.current(target.episodeId);
             }
           } catch {
             // ignore polling glitch before player ready
@@ -1313,24 +1468,54 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
     }
     try {
       const savedPos = player.getCurrentTime?.() || 0;
+      const wasPlaying = player.getPlayerState?.() === 1;
       setSelectedYtQuality(code);
       if (code === 'default') {
+        player.setPlaybackQualityRange?.('tiny', 'highres');
         player.setPlaybackQuality?.('default');
         setConfirmedYtQuality('');
+        setQualityNotice('Auto (Adaptive Bitrate) enabled. YouTube adjusts resolution automatically.');
         setActivePanel('none');
         return;
       }
       const available = player.getAvailableQualityLevels?.() || [];
       if (available.length > 0 && !available.includes(code)) {
-        setQualityNotice(`${YT_QUALITY_META[code]?.label || code} is unavailable for this video.`);
+        const reqLbl = YT_QUALITY_META[code]?.label || code;
+        setQualityNotice(`${reqLbl} is not reported by YouTube for this stream.`);
         setSelectedYtQuality('default');
         setActivePanel('none');
         return;
       }
+      // Best-effort IFrame API sequence: lock min/max range AND request target quality
+      player.setPlaybackQualityRange?.(code, code);
       player.setPlaybackQuality?.(code);
-      if (savedPos > 0 && typeof player.seekTo === 'function') {
+      const currentActual = player.getPlaybackQuality?.() || '';
+      // If current buffer is a different quality and loadVideoById is available, nudge reload at exact timestamp with suggestedQuality
+      if (
+        youtubeVideoId &&
+        currentActual &&
+        currentActual !== code &&
+        typeof player.loadVideoById === 'function'
+      ) {
+        player.loadVideoById({
+          videoId: youtubeVideoId,
+          startSeconds: Math.max(0, Math.floor(savedPos)),
+          suggestedQuality: code,
+        });
+        if (!wasPlaying) {
+          setTimeout(() => {
+            try {
+              player.pauseVideo?.();
+            } catch {
+              // ignore
+            }
+          }, 250);
+        }
+      } else if (savedPos > 0 && typeof player.seekTo === 'function') {
         player.seekTo(savedPos, true);
       }
+
+      const reqLbl = YT_QUALITY_META[code]?.label || code;
       qualityCheckTimerRef.current = setTimeout(() => {
         try {
           const actual = player.getPlaybackQuality?.() || '';
@@ -1339,16 +1524,19 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
             setAutoActiveLabel(YT_QUALITY_META[actual].label);
           }
           if (actual && actual !== code) {
-            const reqLbl = YT_QUALITY_META[code]?.label || code;
             const actLbl = YT_QUALITY_META[actual]?.label || actual;
-            setQualityNotice(`YouTube player kept ${actLbl} (requested ${reqLbl}).`);
+            setQualityNotice(
+              `Requested ${reqLbl}. YouTube's embedded player is currently serving ${actLbl} (YouTube restricts hard-locking resolution in third-party embeds).`
+            );
+          } else if (actual === code) {
+            setQualityNotice(`Now playing at ${reqLbl}.`);
           } else {
-            setQualityNotice(null);
+            setQualityNotice(`Requested ${reqLbl}. Waiting for YouTube player confirmation.`);
           }
         } catch {
           // ignore
         }
-      }, 1500);
+      }, 1800);
     } catch {
       setQualityNotice('Unable to change playback quality on this embedded player.');
     }
@@ -1457,41 +1645,49 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
               <Captions className="h-4 w-4" />
             </button>
           )}
-          {!inlineMode && <BrandLogo size="sm" showWordmark={false} />}
-          <button
-            type="button"
-            onClick={toggleOrientation}
-            className={`min-h-[42px] min-w-[42px] inline-flex items-center justify-center rounded-full border transition-colors cursor-pointer ${
-              orientationMode !== 'auto'
-                ? 'bg-[#19BDF2]/20 border-[#19BDF2] text-[#19BDF2]'
-                : 'dm-row-btn text-[#DCEBFA]'
-            }`}
-            title={
-              orientationMode === 'landscape'
-                ? 'Switch to Portrait'
-                : 'Rotate Screen (Landscape / Portrait)'
-            }
-            aria-label="Rotate Screen"
-          >
-            <Smartphone
-              className={`h-4 w-4 transition-transform duration-200 ${
-                orientationMode === 'landscape' ? 'rotate-90' : ''
-              }`}
-            />
-          </button>
-          <button
-            type="button"
-            onClick={toggleFullscreen}
-            className="min-h-[42px] min-w-[42px] inline-flex items-center justify-center rounded-full dm-row-btn text-[#DCEBFA] cursor-pointer"
-            aria-label="Toggle Fullscreen"
-          >
-            {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
-          </button>
+          {!inlineMode && !target.isLiveBroadcast && <BrandLogo size="sm" showWordmark={false} />}
+          {!target.isLiveBroadcast && (
+            <>
+              <button
+                type="button"
+                onClick={toggleOrientation}
+                className={`min-h-[42px] min-w-[42px] inline-flex items-center justify-center rounded-full border transition-colors cursor-pointer ${
+                  orientationMode !== 'auto'
+                    ? 'bg-[#19BDF2]/20 border-[#19BDF2] text-[#19BDF2]'
+                    : 'dm-row-btn text-[#DCEBFA]'
+                }`}
+                title={
+                  orientationMode === 'landscape'
+                    ? 'Switch to Portrait'
+                    : 'Rotate Screen (Landscape / Portrait)'
+                }
+                aria-label="Rotate Screen"
+              >
+                <Smartphone
+                  className={`h-4 w-4 transition-transform duration-200 ${
+                    orientationMode === 'landscape' ? 'rotate-90' : ''
+                  }`}
+                />
+              </button>
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                className="min-h-[42px] min-w-[42px] inline-flex items-center justify-center rounded-full dm-row-btn text-[#DCEBFA] cursor-pointer"
+                aria-label="Toggle Fullscreen"
+              >
+                {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+              </button>
+            </>
+          )}
         </div>
       </header>
 
       {/* Main Viewport */}
-      <div className="relative w-full h-full flex-1 flex items-center justify-center bg-[#00050E] overflow-hidden">
+      <div
+        className={`relative w-full h-full flex-1 flex items-center justify-center bg-[#00050E] overflow-hidden ${
+          target.isLiveBroadcast && isExpandedView ? 'fixed inset-0 z-40' : ''
+        }`}
+      >
         {!hasConfiguredSource ? (
           <div className="max-w-md mx-auto p-6 rounded-3xl dm-liquid-glass text-center space-y-3">
             <AlertCircle className="h-10 w-10 text-[#19BDF2] mx-auto" />
@@ -1572,47 +1768,113 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
             {isYouTubeControlled ? (
               <div
                 className="relative w-full h-full flex items-center justify-center"
-                onClick={() => {
+                onClick={(e) => {
                   if (activePanel !== 'none') {
                     setActivePanel('none');
                     return;
                   }
-                  if (showControls) {
-                    if (hideTimerRef.current) {
-                      clearTimeout(hideTimerRef.current);
-                      hideTimerRef.current = null;
+                  const toggleControls = () => {
+                    if (showControls) {
+                      if (hideTimerRef.current) {
+                        clearTimeout(hideTimerRef.current);
+                        hideTimerRef.current = null;
+                      }
+                      setShowControls(false);
+                    } else {
+                      scheduleHideControls();
                     }
-                    setShowControls(false);
-                  } else {
-                    scheduleHideControls();
+                  };
+                  // Standard double-tap ±10s seeking strictly on normal Drama/Movie player (never LIVE)
+                  if (!target.isLive && !target.isLiveBroadcast) {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+                    const side: 'left' | 'right' | null = relX <= 0.42 ? 'left' : relX >= 0.58 ? 'right' : null;
+                    const now = Date.now();
+                    if (side && lastTapRef.current && lastTapRef.current.side === side && now - lastTapRef.current.time < 320) {
+                      if (singleTapTimerRef.current) {
+                        clearTimeout(singleTapTimerRef.current);
+                        singleTapTimerRef.current = null;
+                      }
+                      lastTapRef.current = null;
+                      const delta = side === 'left' ? -10 : 10;
+                      skipBy(delta);
+                      setSeekFeedback({ side, seconds: 10, key: now });
+                      if (seekFeedbackTimerRef.current) clearTimeout(seekFeedbackTimerRef.current);
+                      seekFeedbackTimerRef.current = setTimeout(() => setSeekFeedback(null), 650);
+                      return;
+                    }
+                    if (side) {
+                      lastTapRef.current = { time: now, side };
+                      if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+                      singleTapTimerRef.current = setTimeout(() => {
+                        singleTapTimerRef.current = null;
+                        toggleControls();
+                      }, 240);
+                      return;
+                    }
                   }
+                  toggleControls();
                 }}
               >
                 <div
                   ref={ytHostRef}
-                  className="w-full h-full pointer-events-none [&>div]:w-full [&>div]:h-full [&_iframe]:w-full [&_iframe]:h-full"
+                  className={`w-full h-full pointer-events-none [&>div]:w-full [&>div]:h-full [&_iframe]:w-full [&_iframe]:h-full transition-transform duration-300 ${
+                    target.isLiveBroadcast && isWideScreen ? 'scale-[1.18]' : ''
+                  }`}
                 />
               </div>
             ) : (
               <video
                 ref={videoRef}
-                className="w-full h-full max-h-full object-contain"
+                className={`w-full h-full max-h-full transition-all duration-300 ${
+                  target.isLiveBroadcast && isWideScreen ? 'object-cover' : 'object-contain'
+                }`}
                 playsInline
                 crossOrigin="anonymous"
-                onClick={() => {
+                onClick={(e) => {
                   if (activePanel !== 'none') {
                     setActivePanel('none');
                     return;
                   }
-                  if (showControls) {
-                    if (hideTimerRef.current) {
-                      clearTimeout(hideTimerRef.current);
-                      hideTimerRef.current = null;
+                  const toggleControls = () => {
+                    if (showControls) {
+                      if (hideTimerRef.current) {
+                        clearTimeout(hideTimerRef.current);
+                        hideTimerRef.current = null;
+                      }
+                      setShowControls(false);
+                    } else {
+                      scheduleHideControls();
                     }
-                    setShowControls(false);
-                  } else {
-                    scheduleHideControls();
+                  };
+                  if (!target.isLive && !target.isLiveBroadcast) {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+                    const side: 'left' | 'right' | null = relX <= 0.42 ? 'left' : relX >= 0.58 ? 'right' : null;
+                    const now = Date.now();
+                    if (side && lastTapRef.current && lastTapRef.current.side === side && now - lastTapRef.current.time < 320) {
+                      if (singleTapTimerRef.current) {
+                        clearTimeout(singleTapTimerRef.current);
+                        singleTapTimerRef.current = null;
+                      }
+                      lastTapRef.current = null;
+                      skipBy(side === 'left' ? -10 : 10);
+                      setSeekFeedback({ side, seconds: 10, key: now });
+                      if (seekFeedbackTimerRef.current) clearTimeout(seekFeedbackTimerRef.current);
+                      seekFeedbackTimerRef.current = setTimeout(() => setSeekFeedback(null), 650);
+                      return;
+                    }
+                    if (side) {
+                      lastTapRef.current = { time: now, side };
+                      if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+                      singleTapTimerRef.current = setTimeout(() => {
+                        singleTapTimerRef.current = null;
+                        toggleControls();
+                      }, 240);
+                      return;
+                    }
                   }
+                  toggleControls();
                 }}
                 onPlay={() => {
                   setIsPlaying(true);
@@ -1666,13 +1928,22 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                       true
                     );
                   }
-                  if (autoPlayNextRef.current && nextEpisodeRef.current && onSelectEpisodeRef.current) {
+                  if (target.isLiveBroadcast && onLiveBroadcastEndedRef.current) {
+                    onLiveBroadcastEndedRef.current(target.episodeId);
+                  } else if (autoPlayNextRef.current && nextEpisodeRef.current && onSelectEpisodeRef.current) {
                     onSelectEpisodeRef.current(nextEpisodeRef.current);
                   }
                 }}
                 onError={() => {
                   if (!hlsRef.current) {
+                    const msg = 'HTML5 video playback failed or stream expired.';
                     setIsBuffering(false);
+                    reportPlaybackTelemetry('error', { errorMessage: msg });
+                    if (target.isLiveBroadcast && onLiveBroadcastErrorRef.current && liveErrTriggeredForRef.current !== target.episodeId) {
+                      liveErrTriggeredForRef.current = target.episodeId || 'live_err';
+                      onLiveBroadcastErrorRef.current(target.episodeId, msg);
+                      return;
+                    }
                     setStreamError(streamUnavailableLabelRef.current);
                   }
                 }}
@@ -1687,6 +1958,47 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                   />
                 ))}
               </video>
+            )}
+
+            {/* Animated Double-Tap ±10s Seek Visual Feedback (Normal Drama/Movie Player Only) */}
+            {!target.isLive && !target.isLiveBroadcast && seekFeedback && (
+              <div
+                key={seekFeedback.key}
+                className={`pointer-events-none select-none absolute top-1/2 -translate-y-1/2 z-30 flex flex-col items-center justify-center h-20 w-20 sm:h-24 sm:w-24 rounded-full bg-[#071426]/80 border border-[#19BDF2]/75 text-white shadow-[0_0_28px_rgba(25,189,242,0.55)] backdrop-blur-md animate-pulse ${
+                  seekFeedback.side === 'left' ? 'left-[14%]' : 'right-[14%]'
+                }`}
+                aria-live="polite"
+              >
+                {seekFeedback.side === 'left' ? (
+                  <RotateCcw className="h-6 w-6 text-[#19BDF2]" />
+                ) : (
+                  <RotateCw className="h-6 w-6 text-[#19BDF2]" />
+                )}
+                <span className="mt-1 text-xs font-mono font-extrabold tracking-tight text-[#DCEBFA]">
+                  {seekFeedback.side === 'left' ? `-${seekFeedback.seconds}s` : `+${seekFeedback.seconds}s`}
+                </span>
+              </div>
+            )}
+
+            {/* Dedicated LIVE Player Branding: Complete original DASTAAN M+ logo, centered/proportioned, zero black rectangular side blocks, DM+ & small channel name beneath, zero broadcaster logos */}
+            {target.isLiveBroadcast && (
+              <div
+                className="pointer-events-none select-none absolute bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center justify-center text-center bg-transparent"
+                aria-label="DASTAAN M+ LIVE Broadcast"
+              >
+                <img
+                  src={OFFICIAL_LOGO_URL}
+                  alt="DASTAAN M+"
+                  className="h-9 sm:h-11 w-auto object-contain drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]"
+                />
+                <span className="mt-0.5 text-[9px] sm:text-[10px] font-display font-black tracking-[0.18em] text-[#19BDF2] drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] leading-none">
+                  DM+
+                </span>
+                <span className="mt-0.5 inline-flex items-center gap-1 text-[8px] sm:text-[9px] font-semibold tracking-wider text-white/95 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] whitespace-nowrap leading-none">
+                  <span className="h-1.5 w-1.5 rounded-full bg-rose-500 animate-pulse" />
+                  {target.broadcastChannelName || 'DASTAAN M+ LIVE'}
+                </span>
+              </div>
             )}
 
             {/* Center Transport Overlay */}
@@ -1776,6 +2088,22 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                     {qualityNotice}
                   </p>
                 )}
+                <p className="text-[11px] text-[#8295AD] leading-snug mb-2">
+                  Actual playing:{' '}
+                  <strong className="text-[#DCEBFA]">
+                    {confirmedYtQuality && YT_QUALITY_META[confirmedYtQuality]
+                      ? YT_QUALITY_META[confirmedYtQuality].label
+                      : autoActiveLabel || 'Auto'}
+                  </strong>
+                  {selectedYtQuality !== 'default' &&
+                    confirmedYtQuality &&
+                    confirmedYtQuality !== selectedYtQuality && (
+                      <span className="text-[#F59E0B]">
+                        {' '}
+                        · Requested {YT_QUALITY_META[selectedYtQuality]?.label || selectedYtQuality}
+                      </span>
+                    )}
+                </p>
                 {isYouTubeControlled ? (
                   <>
                     <button
@@ -1791,6 +2119,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                     </button>
                     {ytQualityLevels.map((lvl) => {
                       const isActiveActual = confirmedYtQuality === lvl.code;
+                      const isRequested = selectedYtQuality === lvl.code;
                       return (
                         <button
                           key={lvl.code}
@@ -1799,23 +2128,23 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                           className={`w-full text-left px-3 py-2 rounded-xl text-sm tabular-nums flex items-center justify-between cursor-pointer ${
                             isActiveActual
                               ? 'dm-pill-cta font-bold'
-                              : selectedYtQuality === lvl.code
+                              : isRequested
                                 ? 'bg-[#19BDF2]/20 border border-[#19BDF2]/50 text-[#DCEBFA]'
                                 : 'text-white hover:bg-white/10'
                           }`}
                         >
                           <span>{lvl.label}</span>
-                          {isActiveActual && (
-                            <span className="text-[10px] font-semibold opacity-85">Active</span>
-                          )}
+                          {isActiveActual ? (
+                            <span className="text-[10px] font-semibold opacity-85">Playing</span>
+                          ) : isRequested ? (
+                            <span className="text-[10px] font-semibold text-[#38BDF8]">Requested</span>
+                          ) : null}
                         </button>
                       );
                     })}
-                    {ytQualityLevels.length === 0 && (
-                      <p className="text-xs text-[#C0C7C4] px-1 py-1">
-                        YouTube controls quality automatically for this stream.
-                      </p>
-                    )}
+                    <p className="text-[10px] text-[#8295AD] px-1 pt-1 leading-snug">
+                      Note: YouTube controls final bitrate inside embedded players; unavailable or throttled qualities stay honestly labeled above.
+                    </p>
                   </>
                 ) : (
                   <>
@@ -2140,19 +2469,94 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
               </button>
             </div>
 
-            {!inlineMode && prevEpisode && onSelectEpisode && (
-              <button
-                type="button"
-                onClick={() => {
-                  flushProgress();
-                  onSelectEpisode(prevEpisode);
-                }}
-                className="min-h-[36px] sm:min-h-[40px] px-3 sm:px-4 rounded-full dm-row-btn text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-              >
-                <SkipBack className="h-3.5 w-3.5 text-[#38BDF8]" />
-                <span className="hidden sm:inline">{t.actions.previousEpisode}</span>
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+              {target.isLiveBroadcast && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsWideScreen((w) => !w);
+                      scheduleHideControls();
+                    }}
+                    className={`min-h-[36px] sm:min-h-[40px] px-3 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                      isWideScreen
+                        ? 'bg-[#19BDF2] border-[#19BDF2] text-[#041122]'
+                        : 'dm-row-btn text-white'
+                    }`}
+                    aria-label="Wide Screen"
+                    title="Toggle Wide Screen Fill"
+                  >
+                    <Monitor className="h-3.5 w-3.5" />
+                    <span>{isWideScreen ? 'Normal Width' : 'Wide Screen'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = !isExpandedView;
+                      setIsExpandedView(next);
+                      await toggleFullscreen();
+                      scheduleHideControls();
+                    }}
+                    className={`min-h-[36px] sm:min-h-[40px] px-3 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                      isExpandedView || isFullscreen
+                        ? 'bg-[#19BDF2] border-[#19BDF2] text-[#041122]'
+                        : 'dm-row-btn text-white'
+                    }`}
+                    aria-label="Expand Screen"
+                    title="Expand Screen / Larger Viewing"
+                  >
+                    {isExpandedView || isFullscreen ? (
+                      <Minimize2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <Maximize2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>{isExpandedView || isFullscreen ? 'Shrink' : 'Expand Screen'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleOrientation}
+                    className={`min-h-[36px] min-w-[36px] sm:min-h-[40px] sm:min-w-[40px] inline-flex items-center justify-center rounded-full border cursor-pointer ${
+                      orientationMode !== 'auto'
+                        ? 'bg-[#19BDF2]/20 border-[#19BDF2] text-[#19BDF2]'
+                        : 'dm-row-btn text-[#DCEBFA]'
+                    }`}
+                    aria-label="Rotate Screen"
+                    title="Rotate Screen"
+                  >
+                    <Smartphone
+                      className={`h-4 w-4 transition-transform duration-200 ${
+                        orientationMode === 'landscape' ? 'rotate-90' : ''
+                      }`}
+                    />
+                  </button>
+                  {onLiveBroadcastEnded && (
+                    <button
+                      type="button"
+                      onClick={() => onLiveBroadcastEnded(target.episodeId)}
+                      className="min-h-[36px] sm:min-h-[40px] px-3 rounded-full dm-row-btn text-xs font-semibold text-[#19BDF2] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                      aria-label="Next Live Program"
+                      title="Skip to next scheduled program"
+                    >
+                      <SkipForward className="h-3.5 w-3.5" />
+                      <span>Next Program</span>
+                    </button>
+                  )}
+                </>
+              )}
+              {!inlineMode && prevEpisode && onSelectEpisode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    flushProgress();
+                    onSelectEpisode(prevEpisode);
+                  }}
+                  className="min-h-[36px] sm:min-h-[40px] px-3 sm:px-4 rounded-full dm-row-btn text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <SkipBack className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span className="hidden sm:inline">{t.actions.previousEpisode}</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Full-width Neon-Green Next Episode CTA */}
