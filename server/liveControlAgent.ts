@@ -8,13 +8,25 @@ import type {
   MediaContent,
 } from '../src/types';
 import type { AppStoreData } from './store';
-import { loadStore, loadStoreReadOnly, saveStore, withStoreLock } from './store';
+import {
+  DEFAULT_OLD_DRAMA_PRIORITY_POOL,
+  loadStore,
+  loadStoreReadOnly,
+  saveStore,
+  withStoreLock,
+} from './store';
 import {
   ensureDastaanLiveChannel,
   getEligibleAutoBroadcastEpisodes,
   getOrInitLiveBroadcast,
   resolveCurrentLiveBroadcast,
 } from './liveBroadcast';
+import {
+  generateAuthoritativeSchedule,
+  parseNaturalLanguageScheduleRequest,
+  type ScheduleBlockId,
+} from './authoritativeScheduler';
+import { runRoutedAiTask } from './aiProviderManager';
 
 export type LiveAgentWorkerStatus =
   | 'running'
@@ -84,7 +96,7 @@ export interface LiveControlProposedAction {
     episodeId: string;
     type: string;
     reason: string;
-    durationMinutes: number;
+    durationMinutes?: number;
   }>;
   payload?: Record<string, unknown>;
 }
@@ -414,6 +426,41 @@ export function buildRealPktSchedulePreview(
   mode: 'daily' | 'movies_tomorrow' | 'evening_new_episodes',
   targetDate?: string
 ): NonNullable<LiveControlProposedAction['previewSlots']> {
+  const dateStr = targetDate || getPktDateString(mode === 'movies_tomorrow' ? 1 : 0);
+  const includeBlocks: ScheduleBlockId[] | undefined =
+    mode === 'movies_tomorrow'
+      ? ['flex_catchup']
+      : mode === 'evening_new_episodes'
+        ? ['evening_on_air']
+        : undefined;
+
+  // Delegate to the SINGLE authoritative scheduling engine (strict 1+1=2/day Old Drama quota, no 5-ep bug, no silent 60m default)
+  const plan = generateAuthoritativeSchedule({
+    store,
+    date: dateStr,
+    includeBlocks,
+    insertOneMovie: mode === 'movies_tomorrow',
+  });
+
+  return plan.rows.map((r) => ({
+    date: r.date,
+    startTime: r.startTime24,
+    dramaTitle: r.title,
+    episodeNumber: r.episodeNumber,
+    episodeTitle: r.episodeTitle,
+    contentId: r.contentId,
+    episodeId: r.episodeId,
+    type: r.contentType,
+    durationMinutes: r.runtimeSeconds ? Number((r.runtimeSeconds / 60).toFixed(2)) : undefined,
+    reason: `${r.blockLabel} · ${r.durationVerificationStatus}${r.requiresDurationVerification ? ' (verify runtime)' : ''}`,
+  }));
+}
+
+export function _legacyUnusedScheduleBuilderDisabled(
+  store: AppStoreData,
+  mode: 'daily' | 'movies_tomorrow' | 'evening_new_episodes',
+  targetDate?: string
+): NonNullable<LiveControlProposedAction['previewSlots']> {
   const cfg = getOrInitLiveBroadcast(store);
   const dateStr = targetDate || getPktDateString(mode === 'movies_tomorrow' ? 1 : 0);
   const pool = getEligibleAutoBroadcastEpisodes(store, cfg.autoIncludeChannels);
@@ -454,28 +501,56 @@ export function buildRealPktSchedulePreview(
     return null;
   };
 
+  const priorityPoolNames = (
+    cfg.oldDramaPriorityPool && cfg.oldDramaPriorityPool.length > 0
+      ? cfg.oldDramaPriorityPool
+      : DEFAULT_OLD_DRAMA_PRIORITY_POOL
+  ).map((n) => n.toLowerCase());
+
+  const oldDramaPool = pool
+    .filter((p) => p.content.releaseStatus !== 'on_air')
+    .sort((a, b) => {
+      const idxA = priorityPoolNames.findIndex((n) => a.content.title.toLowerCase().includes(n));
+      const idxB = priorityPoolNames.findIndex((n) => b.content.title.toLowerCase().includes(n));
+      if (idxA !== -1 && idxB !== -1 && idxA !== idxB) return idxA - idxB;
+      if (idxA !== -1) return -1;
+      if (idxB !== -1) return 1;
+      return Number(b.content.externalVerifiedViews || b.content.viewCount || 0) - Number(a.content.externalVerifiedViews || a.content.viewCount || 0);
+    });
+
+  // Helper returning genuine duration only — NEVER fake 40 minutes when unknown
+  const realDurationMinutes = (ep: Episode, content?: MediaContent): number | undefined => {
+    if (typeof ep.durationMinutes === 'number' && Number.isFinite(ep.durationMinutes) && ep.durationMinutes > 0) {
+      return ep.durationMinutes;
+    }
+    if (content && typeof content.durationMinutes === 'number' && Number.isFinite(content.durationMinutes) && content.durationMinutes > 0) {
+      return content.durationMinutes;
+    }
+    return undefined;
+  };
+
   if (mode === 'movies_tomorrow') {
     const selectedMovies = movies.slice(0, 2);
-    const times = ['14:00', '21:30'];
+    const times = ['07:00', '14:00'];
     selectedMovies.forEach((m, idx) => {
       const mEp = store.episodes.find((e) => e.contentId === m.id && isPlayableEpisode(e));
       if (!mEp) return;
       slots.push({
         date: dateStr,
-        startTime: times[idx] || '22:00',
+        startTime: times[idx] || '14:00',
         dramaTitle: m.title,
         episodeNumber: 1,
         episodeTitle: 'Full Movie',
         contentId: m.id,
         episodeId: mEp.id,
         type: 'movie',
-        durationMinutes: m.durationMinutes || 110,
-        reason: 'Featured published movie slot (PKT)',
+        durationMinutes: realDurationMinutes(mEp, m),
+        reason: 'Flexible catch-up / published movie slot (PKT)',
       });
     });
     if (slots.length === 0) {
       for (const time of times) {
-        const pick = pickFrom(classicPool);
+        const pick = pickFrom(oldDramaPool);
         if (pick) {
           slots.push({
             date: dateStr,
@@ -486,8 +561,8 @@ export function buildRealPktSchedulePreview(
             contentId: pick.content.id,
             episodeId: pick.episode.id,
             type: 'drama',
-            durationMinutes: pick.episode.durationMinutes || 40,
-            reason: 'Movie slot fallback — verified popular drama episode (no standalone movie episodes linked yet)',
+            durationMinutes: realDurationMinutes(pick.episode, pick.content),
+            reason: 'Movie slot fallback — verified Old Drama priority pool episode',
           });
         }
       }
@@ -496,7 +571,7 @@ export function buildRealPktSchedulePreview(
   }
 
   if (mode === 'evening_new_episodes') {
-    const eveningTimes = ['19:00', '20:00', '21:00', '22:00'];
+    const eveningTimes = ['20:00', '21:00', '22:00', '23:00', '00:00'];
     for (const time of eveningTimes) {
       const pick = pickFrom(onAirPool) || pickFrom(classicPool);
       if (!pick) break;
@@ -509,32 +584,84 @@ export function buildRealPktSchedulePreview(
         contentId: pick.content.id,
         episodeId: pick.episode.id,
         type: 'drama',
-        durationMinutes: pick.episode.durationMinutes || 40,
-        reason: pick.content.releaseStatus === 'on_air' ? 'Prime-time newly released On-Air episode' : 'Popular catalog fill',
+        durationMinutes: realDurationMinutes(pick.episode, pick.content),
+        reason:
+          pick.content.releaseStatus === 'on_air'
+            ? '20:00–01:00 PKT On-Air new episode block'
+            : 'Approved catalog fill (no more fresh On-Air eps)',
       });
     }
     return slots;
   }
 
-  // Full 24/7 PKT Daily Block Plan
-  const blocks: Array<{ time: string; pool: 'classic' | 'onAir'; reason: string }> = [
-    { time: '00:30', pool: 'classic', reason: 'After-midnight classic replay' },
-    { time: '02:00', pool: 'classic', reason: 'Late-night drama repeat' },
-    { time: '08:00', pool: 'classic', reason: 'Morning popular older drama' },
-    { time: '10:00', pool: 'onAir', reason: 'Morning catch-up On-Air episode' },
-    { time: '12:00', pool: 'classic', reason: 'Daytime classic block' },
-    { time: '14:00', pool: 'classic', reason: 'Afternoon drama showcase' },
-    { time: '16:00', pool: 'classic', reason: 'Pre-evening popular drama' },
-    { time: '18:00', pool: 'onAir', reason: 'Early evening current release' },
-    { time: '19:00', pool: 'onAir', reason: 'Prime-time current drama' },
-    { time: '20:00', pool: 'onAir', reason: 'Prime-time flagship episode' },
-    { time: '21:00', pool: 'onAir', reason: 'Late-evening newest episode' },
-    { time: '22:00', pool: 'onAir', reason: 'Late-evening On-Air highlight' },
+  // Exact DASTAAN M+ 24/7 PKT Daily Schedule Structure:
+  // 20:00-01:00 On-Air new episodes | 01:00-07:00 Old Drama block | 07:00-08:00 Catch-up/Movies
+  // 08:00-13:00 Repeat of previous night On-Air | 13:00-20:00 Old Drama & flexible content
+  const eveningOnAirPicks: Array<{ episode: Episode; content: MediaContent }> = [];
+  const blocks: Array<{ time: string; pool: 'onAir' | 'oldDrama' | 'repeatOnAir' | 'catchUp'; reason: string }> = [
+    { time: '01:00', pool: 'oldDrama', reason: '01:00–07:00 PKT Old Drama rotation block' },
+    { time: '02:00', pool: 'oldDrama', reason: '01:00–07:00 PKT Old Drama rotation block' },
+    { time: '03:00', pool: 'oldDrama', reason: '01:00–07:00 PKT Old Drama rotation block' },
+    { time: '04:00', pool: 'oldDrama', reason: '01:00–07:00 PKT Old Drama rotation block' },
+    { time: '05:00', pool: 'oldDrama', reason: '01:00–07:00 PKT Old Drama rotation block' },
+    { time: '06:00', pool: 'oldDrama', reason: '01:00–07:00 PKT Old Drama rotation block' },
+    { time: '07:00', pool: 'catchUp', reason: '07:00–08:00 PKT Flexible catch-up / movie / telefilm' },
+    { time: '08:00', pool: 'repeatOnAir', reason: '08:00–13:00 PKT Repeat of previous night On-Air block' },
+    { time: '09:00', pool: 'repeatOnAir', reason: '08:00–13:00 PKT Repeat of previous night On-Air block' },
+    { time: '10:00', pool: 'repeatOnAir', reason: '08:00–13:00 PKT Repeat of previous night On-Air block' },
+    { time: '11:00', pool: 'repeatOnAir', reason: '08:00–13:00 PKT Repeat of previous night On-Air block' },
+    { time: '12:00', pool: 'repeatOnAir', reason: '08:00–13:00 PKT Repeat of previous night On-Air block' },
+    { time: '13:00', pool: 'oldDrama', reason: '13:00–20:00 PKT Old Drama & flexible content' },
+    { time: '14:00', pool: 'oldDrama', reason: '13:00–20:00 PKT Old Drama & flexible content' },
+    { time: '15:00', pool: 'oldDrama', reason: '13:00–20:00 PKT Old Drama & flexible content' },
+    { time: '16:00', pool: 'oldDrama', reason: '13:00–20:00 PKT Old Drama & flexible content' },
+    { time: '17:00', pool: 'oldDrama', reason: '13:00–20:00 PKT Old Drama & flexible content' },
+    { time: '18:00', pool: 'oldDrama', reason: '13:00–20:00 PKT Old Drama & flexible content' },
+    { time: '19:00', pool: 'oldDrama', reason: '13:00–20:00 PKT Old Drama & flexible content' },
+    { time: '20:00', pool: 'onAir', reason: '20:00–01:00 PKT Newly available On-Air episode' },
+    { time: '21:00', pool: 'onAir', reason: '20:00–01:00 PKT Newly available On-Air episode' },
+    { time: '22:00', pool: 'onAir', reason: '20:00–01:00 PKT Newly available On-Air episode' },
+    { time: '23:00', pool: 'onAir', reason: '20:00–01:00 PKT Newly available On-Air episode' },
+    { time: '00:00', pool: 'onAir', reason: '20:00–01:00 PKT Newly available On-Air episode' },
   ];
 
+  // Pre-select evening On-Air picks so 08:00–13:00 mirrors the exact On-Air lineup
+  for (let i = 0; i < 5; i++) {
+    const p = pickFrom(onAirPool) || pickFrom(oldDramaPool);
+    if (p) eveningOnAirPicks.push(p);
+  }
+  let onAirIdx = 0;
+  let repeatIdx = 0;
+
   for (const b of blocks) {
-    const pick = b.pool === 'onAir' ? (pickFrom(onAirPool) || pickFrom(classicPool)) : (pickFrom(classicPool) || pickFrom(onAirPool));
-    if (!pick) break;
+    let pick: { episode: Episode; content: MediaContent } | null = null;
+    if (b.pool === 'onAir') {
+      pick = eveningOnAirPicks[onAirIdx++] || pickFrom(onAirPool) || pickFrom(oldDramaPool);
+    } else if (b.pool === 'repeatOnAir') {
+      pick = eveningOnAirPicks[repeatIdx++] || pickFrom(onAirPool) || pickFrom(oldDramaPool);
+    } else if (b.pool === 'catchUp') {
+      const m = movies[0];
+      const mEp = m ? store.episodes.find((e) => e.contentId === m.id && isPlayableEpisode(e)) : undefined;
+      if (m && mEp) {
+        slots.push({
+          date: dateStr,
+          startTime: b.time,
+          dramaTitle: m.title,
+          episodeNumber: 1,
+          episodeTitle: 'Full Movie / Telefilm',
+          contentId: m.id,
+          episodeId: mEp.id,
+          type: 'movie',
+          durationMinutes: realDurationMinutes(mEp, m),
+          reason: b.reason,
+        });
+        continue;
+      }
+      pick = pickFrom(onAirPool) || pickFrom(oldDramaPool);
+    } else {
+      pick = pickFrom(oldDramaPool) || pickFrom(classicPool) || pickFrom(onAirPool);
+    }
+    if (!pick) continue;
     slots.push({
       date: dateStr,
       startTime: b.time,
@@ -544,7 +671,7 @@ export function buildRealPktSchedulePreview(
       contentId: pick.content.id,
       episodeId: pick.episode.id,
       type: 'drama',
-      durationMinutes: pick.episode.durationMinutes || 40,
+      durationMinutes: realDurationMinutes(pick.episode, pick.content),
       reason: b.reason,
     });
   }
@@ -985,32 +1112,32 @@ export async function runLiveControlAgentCommand(
 
   try {
     geminiTotalCalls += 1;
-    const interaction = await ai.interactions.create({
-      model: AGENT_MODEL,
-      input: `Owner command: "${command}"\n\nLive backend context (PKT = UTC+5):\n${JSON.stringify(contextSummary)}`,
-      system_instruction:
+    const routed = await runRoutedAiTask({
+      taskKind: 'owner_command',
+      systemInstruction:
         'You are the DASTAAN M+ LIVE CONTROL AGENT, an owner-only AI Broadcast Director for a Pakistani OTT platform. ' +
         'Be concise, honest, operational, and strictly grounded in the provided backend context. Never invent drama titles, episodes, view counts, or URLs. ' +
         'Explain why scheduling decisions were made and note that any proposed schedule action requires Owner confirmation before applying.',
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            reply: { type: 'string' },
-            reasoning: { type: 'string' },
-          },
-          required: ['reply', 'reasoning'],
+      input: `Owner command: "${command}"\n\nLive backend context (PKT = UTC+5):\n${JSON.stringify(contextSummary)}`,
+      timeoutMs: 14_000,
+      jsonSchema: {
+        type: 'object',
+        properties: {
+          reply: { type: 'string' },
+          reasoning: { type: 'string' },
         },
+        required: ['reply', 'reasoning'],
       },
     });
+
+    if (!routed.ok) {
+      throw new Error(routed.error || 'All configured AI providers failed or are rate-limited.');
+    }
 
     geminiConsecutiveErrors = 0;
     geminiLastError = null;
 
-    const rawText = (interaction.output_text || '').trim();
+    const rawText = routed.text.trim();
     let parsed: { reply?: string; reasoning?: string } = {};
     try {
       parsed = JSON.parse(rawText) as { reply?: string; reasoning?: string };
@@ -1021,7 +1148,7 @@ export async function runLiveControlAgentCommand(
     return {
       ok: true,
       agentName: 'DASTAAN M+ LIVE CONTROL AGENT',
-      modelUsed: AGENT_MODEL,
+      modelUsed: `${routed.providerUsed}/${routed.modelUsed}${routed.failoverUsed ? ' (failover)' : ''}`,
       pktNow: getPktNowLabel(),
       reply: parsed.reply || 'Broadcast command processed.',
       reasoning: parsed.reasoning || 'Decision derived from live DASTAAN M+ catalog and PKT schedule state.',

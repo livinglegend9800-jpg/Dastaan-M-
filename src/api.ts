@@ -49,13 +49,35 @@ export function setCustomApiBaseUrl(url: string) {
   }
 }
 
-// --- Request Management: Deduplication, Short-TTL Cache & Rate-Limit Backoff ---
+// --- Request Management: Deduplication, Short-TTL Cache & Scoped Rate-Limit Backoff ---
+export type ApiRouteFamily = 'catalog' | 'admin' | 'auth' | 'live' | 'youtube' | 'default';
+
 const inFlightGetRequests = new Map<string, Promise<{ status: number; statusText: string; headers: Headers; body: string }>>();
 const shortTtlCache = new Map<string, { expiresAt: number; status: number; statusText: string; headers: Headers; body: string }>();
-let globalRateLimitUntil = 0;
+const routeFamilyRateLimitUntil = new Map<ApiRouteFamily, number>();
+
+export function resolveApiRouteFamily(path: string): ApiRouteFamily {
+  const base = path.split('?')[0].toLowerCase();
+  if (base.startsWith('/api/admin')) return 'admin';
+  if (base.startsWith('/api/auth')) return 'auth';
+  if (base.startsWith('/api/live-broadcast') || base.startsWith('/api/live')) return 'live';
+  if (base.includes('youtube')) return 'youtube';
+  if (
+    base.startsWith('/api/catalog') ||
+    base.startsWith('/api/episodes') ||
+    base.startsWith('/api/calendar') ||
+    base.startsWith('/api/recommendations') ||
+    base.startsWith('/api/collections') ||
+    base.startsWith('/api/people')
+  ) {
+    return 'catalog';
+  }
+  return 'default';
+}
 
 const CACHE_TTLS_MS: Record<string, number> = {
   '/api/health': 30_000,
+  '/api/sync/status': 15_000,
   '/api/people': 60_000,
   '/api/catalog/version': 10_000,
   '/api/recommendations': 25_000,
@@ -99,12 +121,21 @@ function resolveCacheTtlMs(path: string): number {
   return CACHE_TTLS_MS[basePath] || 0;
 }
 
-export function isApiRateLimited(): boolean {
-  return Date.now() < globalRateLimitUntil;
+export function isApiRateLimited(family?: ApiRouteFamily): boolean {
+  const now = Date.now();
+  if (family) {
+    return now < (routeFamilyRateLimitUntil.get(family) || 0);
+  }
+  // When no family is passed, only report limited if catalog itself is currently cooling down
+  return now < (routeFamilyRateLimitUntil.get('catalog') || 0);
 }
 
-export function getRateLimitRemainingSec(): number {
-  return Math.max(0, Math.ceil((globalRateLimitUntil - Date.now()) / 1000));
+export function getRateLimitRemainingSec(family?: ApiRouteFamily): number {
+  const now = Date.now();
+  const target = family
+    ? routeFamilyRateLimitUntil.get(family) || 0
+    : routeFamilyRateLimitUntil.get('catalog') || 0;
+  return Math.max(0, Math.ceil((target - now) / 1000));
 }
 
 export function invalidateApiCache(prefix?: string): void {
@@ -183,12 +214,13 @@ export async function apiFetch(
     headers.set('Content-Type', 'application/json');
   }
 
-  // Respect short global cooldown when the edge proxy just returned 429
-  const isAuthMutation = method !== 'GET' && path.startsWith('/api/auth/');
-  if (isGet && Date.now() < globalRateLimitUntil && !init.skipCache) {
-    const retryAfterSec = getRateLimitRemainingSec();
+  // Respect scoped per-route-family cooldown so one rate-limited endpoint never blanks Home/Preview
+  const routeFamily = resolveApiRouteFamily(path);
+  const familyCooldownUntil = routeFamilyRateLimitUntil.get(routeFamily) || 0;
+  if (isGet && Date.now() < familyCooldownUntil && !init.skipCache) {
+    const retryAfterSec = getRateLimitRemainingSec(routeFamily);
     return new Response(
-      JSON.stringify({ error: `Temporarily rate limited. Please retry in ${retryAfterSec}s.` }),
+      JSON.stringify({ error: `Temporarily rate limited (${routeFamily}). Please retry in ${retryAfterSec}s.` }),
       {
         status: 429,
         headers: {
@@ -228,7 +260,8 @@ export async function apiFetch(
   }
 
   const maxRetries = isGet ? Math.min(1, init.maxRetries ?? 1) : 0;
-  const timeoutMs = init.timeoutMs ?? (isGet ? 10_000 : 30_000);
+  const defaultGetTimeoutMs = routeFamily === 'admin' ? 25_000 : 12_000;
+  const timeoutMs = init.timeoutMs ?? (isGet ? defaultGetTimeoutMs : 30_000);
 
   const executeFetch = async (): Promise<{ status: number; statusText: string; headers: Headers; body: string }> => {
     const startedAt = Date.now();
@@ -239,7 +272,15 @@ export async function apiFetch(
     try {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const controller = !init.signal && timeoutMs > 0 ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+        const timer = controller
+          ? setTimeout(
+              () =>
+                controller.abort(
+                  new DOMException(`Timeout after ${timeoutMs}ms: ${method} ${path}`, 'TimeoutError')
+                ),
+              timeoutMs
+            )
+          : null;
         try {
           const reqHeaders = new Headers(headers);
           if (attempt > 0) {
@@ -255,7 +296,11 @@ export async function apiFetch(
 
           if (resp.status === 429) {
             const waitMs = parseRetryAfterMs(resp.headers.get('Retry-After'), attempt);
-            globalRateLimitUntil = Math.max(globalRateLimitUntil, Date.now() + Math.min(waitMs, 30_000));
+            const until = Math.max(
+              routeFamilyRateLimitUntil.get(routeFamily) || 0,
+              Date.now() + Math.min(waitMs, 25_000)
+            );
+            routeFamilyRateLimitUntil.set(routeFamily, until);
             const body = await resp.text();
             recordStartupRequest({
               method,
@@ -263,8 +308,8 @@ export async function apiFetch(
               status: 429,
               durationMs: Date.now() - startedAt,
               retries: retriesUsed,
-              error: 'HTTP 429 Rate limit reached',
-              rateLimitedUntilMs: globalRateLimitUntil,
+              error: `HTTP 429 Rate limit reached (${routeFamily})`,
+              rateLimitedUntilMs: until,
             });
             return {
               status: resp.status,

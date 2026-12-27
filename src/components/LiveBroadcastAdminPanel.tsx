@@ -21,6 +21,8 @@ import {
   Send,
   ShieldCheck,
   SkipForward,
+  CheckSquare,
+  Square,
   Trash2,
 } from 'lucide-react';
 import { apiFetch, safeParseJson } from '../api';
@@ -33,6 +35,12 @@ import type {
   MediaContent,
 } from '../types';
 import { OFFICIAL_LOGO_URL } from './BrandLogo';
+import { LiveServerSearchScheduler } from './LiveServerSearchScheduler';
+import {
+  calculateScheduleEndTime,
+  format24hTo12h,
+  formatDurationExact,
+} from '../utils/timeFormat';
 
 interface LiveBroadcastAdminPanelProps {
   effectiveToken: string;
@@ -205,6 +213,10 @@ export const LiveBroadcastAdminPanel: React.FC<LiveBroadcastAdminPanelProps> = (
   const [schedNote, setSchedNote] = useState('');
   const [scheduleDateFilter, setScheduleDateFilter] = useState<'all' | string>('all');
   const [editingSlot, setEditingSlot] = useState<LiveBroadcastScheduleItem | null>(null);
+  const [bulkDeleteMode, setBulkDeleteMode] = useState(false);
+  const [selectedScheduleIds, setSelectedScheduleIds] = useState<string[]>([]);
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
+  const [bulkDeleteFeedback, setBulkDeleteFeedback] = useState<string | null>(null);
 
   // Agent console state
   const [agentBusy, setAgentBusy] = useState(false);
@@ -453,6 +465,74 @@ export const LiveBroadcastAdminPanel: React.FC<LiveBroadcastAdminPanelProps> = (
         showNotice('Removed entry from broadcast schedule.');
         await loadState(true);
       }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleScheduleIdSelection = (id: string) => {
+    setBulkDeleteFeedback(null);
+    setSelectedScheduleIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleBulkDeleteButtonClick = () => {
+    setBulkDeleteFeedback(null);
+    if (!bulkDeleteMode) {
+      setBulkDeleteMode(true);
+      setSelectedScheduleIds([]);
+      setBulkDeleteConfirmOpen(false);
+      return;
+    }
+    if (selectedScheduleIds.length === 0) {
+      setBulkDeleteFeedback('Select at least one schedule entry to delete.');
+      return;
+    }
+    setBulkDeleteConfirmOpen(true);
+  };
+
+  const handleCancelBulkDelete = () => {
+    setBulkDeleteMode(false);
+    setSelectedScheduleIds([]);
+    setBulkDeleteConfirmOpen(false);
+    setBulkDeleteFeedback(null);
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (selectedScheduleIds.length === 0) return;
+    setSaving(true);
+    setBulkDeleteFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/live-broadcast/schedule/bulk-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ ids: selectedScheduleIds }),
+      });
+      const parsed = await safeParseJson<{
+        ok?: boolean;
+        deletedCount?: number;
+        skipped?: Array<{ id: string; reason: string }>;
+        error?: string;
+      }>(res);
+      if (!res.ok || !parsed.data?.ok) {
+        setErrorMsg(parsed.data?.error || parsed.error || 'Bulk delete failed.');
+        return;
+      }
+      const deletedCount = parsed.data.deletedCount || 0;
+      const skippedList = parsed.data.skipped || [];
+      const skippedNote =
+        skippedList.length > 0
+          ? ` Skipped ${skippedList.length} protected/missing: ${skippedList
+              .slice(0, 3)
+              .map((s) => s.reason)
+              .join(', ')}.`
+          : '';
+      showNotice(`Deleted ${deletedCount} schedule entr${deletedCount === 1 ? 'y' : 'ies'}.${skippedNote}`);
+      setBulkDeleteMode(false);
+      setSelectedScheduleIds([]);
+      setBulkDeleteConfirmOpen(false);
+      await loadState(true);
     } finally {
       setSaving(false);
     }
@@ -1038,7 +1118,9 @@ export const LiveBroadcastAdminPanel: React.FC<LiveBroadcastAdminPanelProps> = (
                       <div className="max-h-44 overflow-y-auto space-y-1 text-[11px]">
                         {agentResult.proposedAction.previewSlots.map((slot, i) => (
                           <div key={i} className="flex items-center justify-between gap-2 py-1 border-b border-white/5 last:border-0">
-                            <span className="font-mono text-[#7DD3FC] shrink-0">{slot.date} {slot.startTime}</span>
+                            <span className="font-mono text-[#7DD3FC] shrink-0">
+                              {slot.date} {format24hTo12h(slot.startTime)} PKT
+                            </span>
                             <span className="text-white truncate flex-1">{slot.dramaTitle} — Ep {slot.episodeNumber}</span>
                             <span className="text-[#8295AD] hidden sm:inline shrink-0">{slot.reason}</span>
                           </div>
@@ -1125,6 +1207,15 @@ export const LiveBroadcastAdminPanel: React.FC<LiveBroadcastAdminPanelProps> = (
       {/* TAB 2: 24/7 DAILY & WEEKLY SCHEDULE + ADD/EDIT DRAMAS/EPISODES/MOVIES */}
       {activeTab === 'schedule' && (
         <div className="space-y-5">
+          {/* System 2 — Server-Side Search Drama & LIVE Schedule (strictly separate from On-Air Timing Calendar) */}
+          <LiveServerSearchScheduler
+            effectiveToken={effectiveToken}
+            availableChannels={data?.availableChannels || []}
+            onRefreshBroadcast={() => loadState(true)}
+            showNotice={showNotice}
+            setErrorMsg={(m) => setErrorMsg(m || '')}
+          />
+
           {/* Quick Daily/Weekly PKT Schedule Actions */}
           <div className="rounded-3xl dm-card p-5 space-y-3 border border-[#19BDF2]/30">
             <h3 className="font-display text-sm font-bold text-white">
@@ -1348,71 +1439,212 @@ export const LiveBroadcastAdminPanel: React.FC<LiveBroadcastAdminPanelProps> = (
 
           {/* Complete Schedule Table */}
           <div className="rounded-3xl dm-card p-5 space-y-3">
-            <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
-              <Clock className="h-4 w-4 text-[#19BDF2]" /> Broadcast Schedule ({filteredSchedule.length})
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
+                <Clock className="h-4 w-4 text-[#19BDF2]" /> Broadcast Schedule ({filteredSchedule.length})
+              </h3>
+              {filteredSchedule.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {bulkDeleteMode && (
+                    <>
+                      <span className="px-2.5 py-1 rounded-lg bg-[#19BDF2]/15 border border-[#19BDF2]/40 text-[11px] font-mono font-bold text-[#7DD3FC]">
+                        {selectedScheduleIds.length} selected
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBulkDeleteFeedback(null);
+                          setSelectedScheduleIds(filteredSchedule.map((item) => item.id));
+                        }}
+                        className="h-8 px-2.5 rounded-lg border border-white/15 bg-[#071426] text-[11px] text-[#DCEBFA] cursor-pointer hover:border-[#19BDF2]/50"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedScheduleIds([])}
+                        className="h-8 px-2.5 rounded-lg border border-white/15 bg-[#071426] text-[11px] text-slate-300 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCancelBulkDelete}
+                        className="h-8 px-2.5 rounded-lg border border-white/15 bg-[#071426] text-[11px] text-slate-300 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleBulkDeleteButtonClick}
+                    className={`h-8 px-3 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 ${
+                      bulkDeleteMode && selectedScheduleIds.length > 0
+                        ? 'bg-rose-500 text-white border border-rose-400'
+                        : 'bg-rose-500/15 border border-rose-500/40 text-rose-200 hover:bg-rose-500/25'
+                    }`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>
+                      {bulkDeleteMode && selectedScheduleIds.length > 0
+                        ? `Delete (${selectedScheduleIds.length})`
+                        : 'Delete'}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {bulkDeleteFeedback && (
+              <div className="rounded-xl bg-amber-500/15 border border-amber-400/40 px-3 py-2 text-xs text-amber-200">
+                {bulkDeleteFeedback}
+              </div>
+            )}
+
+            {bulkDeleteConfirmOpen && (
+              <div className="rounded-2xl bg-rose-950/50 border border-rose-400/50 p-4 space-y-3">
+                <div className="space-y-1">
+                  <p className="text-xs font-bold text-rose-200">
+                    Confirm deleting {selectedScheduleIds.length} selected schedule entr{selectedScheduleIds.length === 1 ? 'y' : 'ies'}?
+                  </p>
+                  <p className="text-[11px] text-rose-100/80">
+                    Currently airing and Owner-locked slots are automatically protected and skipped. Every deletion is recorded in the audit log.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleConfirmBulkDelete()}
+                    className="h-8 px-4 rounded-lg bg-rose-500 hover:bg-rose-600 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {saving ? 'Deleting...' : 'Confirm Delete'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => setBulkDeleteConfirmOpen(false)}
+                    className="h-8 px-3 rounded-lg border border-white/20 text-xs text-slate-200 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
             {filteredSchedule.length === 0 ? (
               <p className="text-xs text-[#8295AD]">
                 No schedule entries for this view. Click <strong>Auto-Fill Today (24/7 PKT)</strong> or add a slot above.
               </p>
             ) : (
               <div className="space-y-2 max-h-[520px] overflow-y-auto pr-1">
-                {filteredSchedule.map((item) => (
-                  <div
-                    key={item.id}
-                    className={`rounded-2xl bg-[#071426]/80 border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                      item.enabled ? 'border-white/10' : 'border-slate-600/30 opacity-60'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono text-[11px] font-bold text-[#19BDF2]">
-                          {item.date} · {item.startTime} PKT
-                        </span>
-                        <span className="text-sm font-bold text-white truncate">
-                          {item.dramaTitle} — Ep {item.episodeNumber}
-                        </span>
-                        {!item.enabled && (
-                          <span className="text-[10px] px-2 py-0.5 rounded bg-slate-700 text-slate-300">Paused</span>
+                {filteredSchedule.map((item) => {
+                  const isSelected = selectedScheduleIds.includes(item.id);
+                  const isCurrent = Boolean(
+                    data?.config?.currentEpisodeId && item.episodeId === data.config.currentEpisodeId
+                  );
+                  const isLocked = Boolean(
+                    item.locked || data?.config?.ownerLockedSlotIds?.includes(item.id)
+                  );
+                  const start12 = format24hTo12h(item.startTime);
+                  const exactDurSec =
+                    typeof item.durationSeconds === 'number' && item.durationSeconds > 0
+                      ? item.durationSeconds
+                      : null;
+                  const endInfo = calculateScheduleEndTime(item.startTime, exactDurSec);
+                  return (
+                    <div
+                      key={item.id}
+                      className={`rounded-2xl bg-[#071426]/80 border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                        isSelected
+                          ? 'border-rose-400/70 bg-rose-950/25'
+                          : item.enabled
+                            ? 'border-white/10'
+                            : 'border-slate-600/30 opacity-60'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        {bulkDeleteMode && (
+                          <button
+                            type="button"
+                            onClick={() => toggleScheduleIdSelection(item.id)}
+                            aria-label={`Select ${item.dramaTitle} Ep ${item.episodeNumber}`}
+                            className="mt-0.5 shrink-0 text-[#19BDF2] cursor-pointer"
+                          >
+                            {isSelected ? (
+                              <CheckSquare className="h-4 w-4 text-rose-400" />
+                            ) : (
+                              <Square className="h-4 w-4 text-slate-400" />
+                            )}
+                          </button>
                         )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono text-[11px] font-bold text-[#19BDF2]">
+                              {item.date} · {start12}
+                              {exactDurSec ? ` – ${endInfo.endLabel}` : ''} PKT
+                            </span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {exactDurSec ? formatDurationExact(exactDurSec) : 'Duration unknown'}
+                            </span>
+                            <span className="text-sm font-bold text-white truncate">
+                              {item.dramaTitle} — Ep {item.episodeNumber}
+                            </span>
+                            {isCurrent && (
+                              <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300">
+                                Airing
+                              </span>
+                            )}
+                            {isLocked && (
+                              <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300">
+                                Locked
+                              </span>
+                            )}
+                            {!item.enabled && (
+                              <span className="text-[10px] px-2 py-0.5 rounded bg-slate-700 text-slate-300">Paused</span>
+                            )}
+                          </div>
+                          <p className="text-xs text-[#8295AD] truncate">{item.notes || item.episodeTitle}</p>
+                        </div>
                       </div>
-                      <p className="text-xs text-[#8295AD] truncate">{item.notes || item.episodeTitle}</p>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setEditingSlot(item)}
+                          className="h-8 px-2.5 rounded-lg border border-white/15 text-[11px] text-[#DCEBFA] cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleSlotEnabled(item)}
+                          className="h-8 px-2.5 rounded-lg border border-white/15 text-[11px] text-[#DCEBFA] cursor-pointer"
+                        >
+                          {item.enabled ? 'Disable' : 'Enable'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handlePlayOrQueue(item.episodeId, false)}
+                          className="h-8 px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-emerald-200 text-[11px] font-semibold cursor-pointer"
+                        >
+                          Play
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleDeleteSchedule(item.id)}
+                          aria-label="Remove schedule item"
+                          className="h-8 w-8 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 inline-flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setEditingSlot(item)}
-                        className="h-8 px-2.5 rounded-lg border border-white/15 text-[11px] text-[#DCEBFA] cursor-pointer"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleSlotEnabled(item)}
-                        className="h-8 px-2.5 rounded-lg border border-white/15 text-[11px] text-[#DCEBFA] cursor-pointer"
-                      >
-                        {item.enabled ? 'Disable' : 'Enable'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void handlePlayOrQueue(item.episodeId, false)}
-                        className="h-8 px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-emerald-200 text-[11px] font-semibold cursor-pointer"
-                      >
-                        Play
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void handleDeleteSchedule(item.id)}
-                        aria-label="Remove schedule item"
-                        className="h-8 w-8 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 inline-flex items-center justify-center cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

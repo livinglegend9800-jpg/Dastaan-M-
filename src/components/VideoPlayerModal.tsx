@@ -11,7 +11,6 @@ import {
   Maximize2,
   Minimize,
   Minimize2,
-  Monitor,
   Pause,
   Play,
   RotateCcw,
@@ -1609,7 +1608,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
           showControls || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
-        <div className="flex items-center gap-3 min-w-0">
+        <div className={`flex items-center gap-3 min-w-0 ${target.isLiveBroadcast ? 'pr-32 sm:pr-44' : ''}`}>
           {!inlineMode && (
             <button
               type="button"
@@ -1800,7 +1799,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                       skipBy(delta);
                       setSeekFeedback({ side, seconds: 10, key: now });
                       if (seekFeedbackTimerRef.current) clearTimeout(seekFeedbackTimerRef.current);
-                      seekFeedbackTimerRef.current = setTimeout(() => setSeekFeedback(null), 650);
+                      seekFeedbackTimerRef.current = setTimeout(() => setSeekFeedback(null), 700);
                       return;
                     }
                     if (side) {
@@ -1809,7 +1808,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                       singleTapTimerRef.current = setTimeout(() => {
                         singleTapTimerRef.current = null;
                         toggleControls();
-                      }, 240);
+                      }, 250);
                       return;
                     }
                   }
@@ -1861,7 +1860,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                       skipBy(side === 'left' ? -10 : 10);
                       setSeekFeedback({ side, seconds: 10, key: now });
                       if (seekFeedbackTimerRef.current) clearTimeout(seekFeedbackTimerRef.current);
-                      seekFeedbackTimerRef.current = setTimeout(() => setSeekFeedback(null), 650);
+                      seekFeedbackTimerRef.current = setTimeout(() => setSeekFeedback(null), 700);
                       return;
                     }
                     if (side) {
@@ -1870,7 +1869,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                       singleTapTimerRef.current = setTimeout(() => {
                         singleTapTimerRef.current = null;
                         toggleControls();
-                      }, 240);
+                      }, 250);
                       return;
                     }
                   }
@@ -1964,8 +1963,8 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
             {!target.isLive && !target.isLiveBroadcast && seekFeedback && (
               <div
                 key={seekFeedback.key}
-                className={`pointer-events-none select-none absolute top-1/2 -translate-y-1/2 z-30 flex flex-col items-center justify-center h-20 w-20 sm:h-24 sm:w-24 rounded-full bg-[#071426]/80 border border-[#19BDF2]/75 text-white shadow-[0_0_28px_rgba(25,189,242,0.55)] backdrop-blur-md animate-pulse ${
-                  seekFeedback.side === 'left' ? 'left-[14%]' : 'right-[14%]'
+                className={`pointer-events-none select-none absolute top-1/2 -translate-y-1/2 z-30 flex flex-col items-center justify-center min-w-[92px] px-3 py-3 sm:min-w-[108px] sm:py-3.5 rounded-2xl bg-[#071426]/85 border border-[#19BDF2]/80 text-white shadow-[0_0_28px_rgba(25,189,242,0.55)] backdrop-blur-md animate-pulse ${
+                  seekFeedback.side === 'left' ? 'left-[12%]' : 'right-[12%]'
                 }`}
                 aria-live="polite"
               >
@@ -1974,29 +1973,27 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                 ) : (
                   <RotateCw className="h-6 w-6 text-[#19BDF2]" />
                 )}
-                <span className="mt-1 text-xs font-mono font-extrabold tracking-tight text-[#DCEBFA]">
-                  {seekFeedback.side === 'left' ? `-${seekFeedback.seconds}s` : `+${seekFeedback.seconds}s`}
+                <span className="mt-1 text-[11px] font-mono font-extrabold tracking-tight text-[#DCEBFA] whitespace-nowrap">
+                  {seekFeedback.side === 'left'
+                    ? `-${seekFeedback.seconds} seconds`
+                    : `+${seekFeedback.seconds} seconds`}
                 </span>
               </div>
             )}
 
-            {/* Dedicated LIVE Player Branding: Complete original DASTAAN M+ logo, centered/proportioned, zero black rectangular side blocks, DM+ & small channel name beneath, zero broadcaster logos */}
+            {/* Dedicated LIVE Player Branding: Top-right corner (GEO channel logo slot), official DASTAAN M+ logo asset with "Dastaan M Plus Live" underneath, replacing broadcaster logos */}
             {target.isLiveBroadcast && (
               <div
-                className="pointer-events-none select-none absolute bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center justify-center text-center bg-transparent"
-                aria-label="DASTAAN M+ LIVE Broadcast"
+                className="pointer-events-none select-none absolute top-3 right-3 sm:top-4 sm:right-5 z-30 flex flex-col items-center justify-center text-center bg-transparent"
+                aria-label="Dastaan M Plus Live"
               >
                 <img
                   src={OFFICIAL_LOGO_URL}
                   alt="DASTAAN M+"
-                  className="h-9 sm:h-11 w-auto object-contain drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]"
+                  className="h-8 sm:h-11 md:h-12 w-auto max-w-[130px] sm:max-w-[175px] object-contain drop-shadow-[0_2px_10px_rgba(0,0,0,0.92)]"
                 />
-                <span className="mt-0.5 text-[9px] sm:text-[10px] font-display font-black tracking-[0.18em] text-[#19BDF2] drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] leading-none">
-                  DM+
-                </span>
-                <span className="mt-0.5 inline-flex items-center gap-1 text-[8px] sm:text-[9px] font-semibold tracking-wider text-white/95 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] whitespace-nowrap leading-none">
-                  <span className="h-1.5 w-1.5 rounded-full bg-rose-500 animate-pulse" />
-                  {target.broadcastChannelName || 'DASTAAN M+ LIVE'}
+                <span className="mt-0.5 text-[8px] sm:text-[10px] font-display font-bold tracking-[0.08em] text-white/95 drop-shadow-[0_1px_5px_rgba(0,0,0,0.98)] whitespace-nowrap leading-tight">
+                  Dastaan M Plus Live
                 </span>
               </div>
             )}
@@ -2486,7 +2483,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                     aria-label="Wide Screen"
                     title="Toggle Wide Screen Fill"
                   >
-                    <Monitor className="h-3.5 w-3.5" />
+                    <Maximize className="h-3.5 w-3.5" />
                     <span>{isWideScreen ? 'Normal Width' : 'Wide Screen'}</span>
                   </button>
                   <button
@@ -2529,18 +2526,6 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
                       }`}
                     />
                   </button>
-                  {onLiveBroadcastEnded && (
-                    <button
-                      type="button"
-                      onClick={() => onLiveBroadcastEnded(target.episodeId)}
-                      className="min-h-[36px] sm:min-h-[40px] px-3 rounded-full dm-row-btn text-xs font-semibold text-[#19BDF2] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                      aria-label="Next Live Program"
-                      title="Skip to next scheduled program"
-                    >
-                      <SkipForward className="h-3.5 w-3.5" />
-                      <span>Next Program</span>
-                    </button>
-                  )}
                 </>
               )}
               {!inlineMode && prevEpisode && onSelectEpisode && (

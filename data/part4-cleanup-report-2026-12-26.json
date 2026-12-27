@@ -1,0 +1,262 @@
+{
+  "generatedAt": "2026-12-26T12:01:57.285Z",
+  "preBackupPath": "backups/pre-part4-cleanup-backup-2026-12-26.json.gz",
+  "removedArchivePath": "backups/part4-removed-records-2026-12-26.json.gz",
+  "exclusionPath": "data/permanent-exclusion-list.json",
+  "beforeCounts": {
+    "content": 1085,
+    "dramas": 900,
+    "movies": 178,
+    "osts": 7,
+    "episodes": 46561
+  },
+  "afterCounts": {
+    "content": 1047,
+    "dramas": 862,
+    "movies": 178,
+    "osts": 7,
+    "episodes": 41167
+  },
+  "removedContentCount": 38,
+  "removedEpisodesFromRemovedContent": 5247,
+  "removedStandaloneEpisodesInsideKeptDramas": 147,
+  "totalEpisodesRemoved": 5394,
+  "preservedChecks": {
+    "breakingNewsDramaKept": true,
+    "shabEArzooKept": true,
+    "romeoWedsHeerDramaKept": true,
+    "romeoWedsHeerRemainingEpisodes": 36,
+    "chupRahoKept": true,
+    "aryHookDramaKept": true
+  },
+  "removedContentSummary": [
+    {
+      "id": "cnt_596cb167b97040",
+      "title": "Life Green Hai",
+      "episodes": 30,
+      "reason": "ramzan_transmission_talk_show"
+    },
+    {
+      "id": "cnt_f70a501d97f746",
+      "title": "Naat",
+      "episodes": 123,
+      "reason": "religious_naat_non_drama"
+    },
+    {
+      "id": "cnt_f3faf3ebfc6b4e",
+      "title": "Muharram 2025",
+      "episodes": 50,
+      "reason": "religious_muharram_non_drama"
+    },
+    {
+      "id": "cnt_3d033789023c41",
+      "title": "Muharram al-Haram 2026",
+      "episodes": 77,
+      "reason": "religious_muharram_non_drama"
+    },
+    {
+      "id": "cnt_2aa99c35435a40",
+      "title": "Dua",
+      "episodes": 93,
+      "reason": "ramzan_iftar_transmission"
+    },
+    {
+      "id": "cnt_f11db88084064e",
+      "title": "Ya Rabana",
+      "episodes": 28,
+      "reason": "ramzan_iftar_transmission"
+    },
+    {
+      "id": "cnt_d903d420ea5840",
+      "title": "Celebrity Gossip",
+      "episodes": 96,
+      "reason": "gossip_interviews_non_drama"
+    },
+    {
+      "id": "cnt_f9f88fdfad734d",
+      "title": "Istikhara",
+      "episodes": 10,
+      "reason": "ramzan_iftar_transmission"
+    },
+    {
+      "id": "cnt_aa6543d7f04348",
+      "title": "Pakistan Idol 2025",
+      "episodes": 14,
+      "reason": "reality_show_pakistan_idol"
+    },
+    {
+      "id": "cnt_5a6ccc95ddad4c",
+      "title": "The Audience Favorites",
+      "episodes": 106,
+      "reason": "clip_compilation_non_drama"
+    },
+    {
+      "id": "cnt_d1d92fcae7fa43",
+      "title": "Jo Bachay Hain Sang Samait Lo",
+      "episodes": 15,
+      "reason": "red_carpet_interviews_only_no_drama_episodes"
+    },
+    {
+      "id": "cnt_fe93a329528249",
+      "title": "Shabe Meraj",
+      "episodes": 8,
+      "reason": "religious_shab_e_meraj_non_drama"
+    },
+    {
+      "id": "cnt_17da4ed28bbe4e",
+      "title": "Shab-e-Mairaj",
+      "episodes": 10,
+      "reason": "religious_shab_e_meraj_non_drama"
+    },
+    {
+      "id": "cnt_11fabc80064c42",
+      "title": "Shab-E-Tauba",
+      "episodes": 26,
+      "reason": "religious_shab_e_tauba_non_drama"
+    },
+    {
+      "id": "cnt_221f0dbdd65e4f",
+      "title": "Shab e-Meraj 2020",
+      "episodes": 10,
+      "reason": "religious_shab_e_meraj_non_drama"
+    },
+    {
+      "id": "cnt_96f84d07c69a43",
+      "title": "Shab-e-Tauba 2020",
+      "episodes": 9,
+      "reason": "religious_shab_e_tauba_non_drama"
+    },
+    {
+      "id": "cnt_dd97a0098e6c43",
+      "title": "Shan-e-Sehr",
+      "episodes": 533,
+      "reason": "ramzan_sehri_transmission"
+    },
+    {
+      "id": "cnt_65377c69ce644a",
+      "title": "Shan e Ramazan 2021",
+      "episodes": 398,
+      "reason": "ramzan_transmission"
+    },
+    {
+      "id": "cnt_cacf25e729d247",
+      "title": "Shan-e-Sehr 2021",
+      "episodes": 121,
+      "reason": "ramzan_sehri_transmission"
+    },
+    {
+      "id": "cnt_8b1b25d72c144d",
+      "title": "Shab E Tauba 2021",
+      "episodes": 8,
+      "reason": "religious_shab_e_tauba_non_drama"
+    },
+    {
+      "id": "cnt_0a9b63e1b5d44c",
+      "title": "Shan e Ramazan 2022 (Special Transmission)",
+      "episodes": 522,
+      "reason": "ramzan_transmission"
+    },
+    {
+      "id": "cnt_95f799c126cc4a",
+      "title": "Shab-E-Meraj 2022",
+      "episodes": 5,
+      "reason": "religious_shab_e_meraj_non_drama"
+    },
+    {
+      "id": "cnt_976c8fc584ff48",
+      "title": "Shab-e-Tauba 2022",
+      "episodes": 5,
+      "reason": "religious_shab_e_tauba_non_drama"
+    },
+    {
+      "id": "cnt_59043639e9be41",
+      "title": "Shan-e-Sehr 2022",
+      "episodes": 174,
+      "reason": "ramzan_sehri_transmission"
+    },
+    {
+      "id": "cnt_b3f306633ef54e",
+      "title": "Shab-e-Meraj 2023",
+      "episodes": 11,
+      "reason": "religious_shab_e_meraj_non_drama"
+    },
+    {
+      "id": "cnt_cccc01404c0141",
+      "title": "Shab e Tauba 2023",
+      "episodes": 8,
+      "reason": "religious_shab_e_tauba_non_drama"
+    },
+    {
+      "id": "cnt_79fd5f0ffcd347",
+      "title": "Shan e Sehr 2023",
+      "episodes": 254,
+      "reason": "ramzan_sehri_transmission"
+    },
+    {
+      "id": "cnt_e48f4d232a1b44",
+      "title": "Shab-E-Tauba 2024",
+      "episodes": 9,
+      "reason": "religious_shab_e_tauba_non_drama"
+    },
+    {
+      "id": "cnt_dde5301f60be46",
+      "title": "Shan-e-Sehr - 2024",
+      "episodes": 183,
+      "reason": "ramzan_sehri_transmission"
+    },
+    {
+      "id": "cnt_b939aa6f5e5041",
+      "title": "Shan-e-Iftaar - 2024",
+      "episodes": 506,
+      "reason": "ramzan_iftar_transmission"
+    },
+    {
+      "id": "cnt_d6f64146dfc045",
+      "title": "Shan e Ramazan 2025",
+      "episodes": 553,
+      "reason": "ramzan_transmission"
+    },
+    {
+      "id": "cnt_73bb61c7565342",
+      "title": "Shab e Tauba 2025",
+      "episodes": 9,
+      "reason": "religious_shab_e_tauba_non_drama"
+    },
+    {
+      "id": "cnt_267932bb80274a",
+      "title": "Shan e Sehr 2025",
+      "episodes": 274,
+      "reason": "ramzan_sehri_transmission"
+    },
+    {
+      "id": "cnt_41cde35a33674e",
+      "title": "Nannhe Mehman (Kids Segment) Shan e Ramazan",
+      "episodes": 56,
+      "reason": "ramzan_kids_segment"
+    },
+    {
+      "id": "cnt_0a9ad40e1f2f47",
+      "title": "Shan e Ramazan 2026",
+      "episodes": 655,
+      "reason": "ramzan_transmission"
+    },
+    {
+      "id": "cnt_febb837eb76f4a",
+      "title": "Shab-e-Meraj - 2026",
+      "episodes": 14,
+      "reason": "religious_shab_e_meraj_non_drama"
+    },
+    {
+      "id": "cnt_0c6c0b2e000842",
+      "title": "Shab e Tauba 2026",
+      "episodes": 20,
+      "reason": "religious_shab_e_tauba_non_drama"
+    },
+    {
+      "id": "cnt_7b95a9235fc24d",
+      "title": "Shan e Sehr - 2026",
+      "episodes": 224,
+      "reason": "ramzan_sehri_transmission"
+    }
+  ]
+}

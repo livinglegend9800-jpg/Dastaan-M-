@@ -1,0 +1,45 @@
+[
+  {
+    "eventId": "evt_cd85ee1bf6",
+    "type": "episode_delayed",
+    "sourceWorker": "channel_sync_worker",
+    "targetWorkers": [
+      "episode_metadata_worker",
+      "master_ai"
+    ],
+    "summary": "Khafa Ep 43: NOT AVAILABLE. YOUTUBE_API_KEY is not configured on this server; automated YouTube playlist polling is pending credentials.",
+    "payload": {
+      "taskId": "wt_e48fd4ec9c",
+      "dramaId": "cnt_193891c00d5644",
+      "episodeNumber": 43,
+      "sourceChecked": "https://www.youtube.com/playlist?list=PLHcfWAc6UzJ8",
+      "checkTimestamp": "2026-12-27T13:51:07.244Z",
+      "availabilityResult": "NOT AVAILABLE",
+      "observedUploadTime": null,
+      "episodeIdentityVerified": false,
+      "duplicateDetected": false,
+      "syncResult": "not_synced",
+      "youtubeApiConfigured": false,
+      "errorDetails": "YOUTUBE_API_KEY is not configured on this server; automated YouTube playlist polling is pending credentials.",
+      "nextScheduledCheck": "2026-12-27T15:51:08.128Z"
+    },
+    "createdAt": "2026-12-27T13:51:08.136Z"
+  },
+  {
+    "eventId": "evt_d2159a9d1a",
+    "idempotencyKey": "evt_handoff_wt_e48fd4ec9c",
+    "type": "timer_ready",
+    "sourceWorker": "episode_metadata_worker",
+    "targetWorkers": [
+      "channel_sync_worker",
+      "master_ai"
+    ],
+    "summary": "Handed off Khafa Ep 43 timer to DM+ Channel Worker (Task wt_e48fd4ec9c).",
+    "payload": {
+      "dramaId": "cnt_193891c00d5644",
+      "episodeNumber": 43,
+      "taskId": "wt_e48fd4ec9c"
+    },
+    "createdAt": "2026-12-27T13:51:07.244Z"
+  }
+]

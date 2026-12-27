@@ -652,7 +652,7 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
                 href="/api/download/apk"
                 {...(apkInfo.externalRedirect
                   ? { target: '_blank', rel: 'noopener noreferrer' }
-                  : { download: `Dastaan-M-Plus-${apkInfo.version || '1.0.0'}-release.apk` })}
+                  : { download: `Dastaan-M-Plus-${apkInfo.version || 'V1.1'}-release.apk` })}
                 className="min-h-[44px] px-5 rounded-full dm-pill-cta font-bold text-xs inline-flex items-center gap-2 whitespace-nowrap"
               >
                 <Download className="h-4 w-4" />

@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   ArrowUp,
   BarChart3,
+  Bot,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -43,6 +44,16 @@ import {
   X,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AdminSyncStatusBar } from './AdminSyncStatusBar';
+import { AdminAiCommandCenter } from './AdminAiCommandCenter';
+import { ErrorBoundary } from './ErrorBoundary';
+import { AdminUserAnalyticsStrip } from './AdminUserAnalyticsStrip';
+import { LiveOffAirMemoryBar } from './LiveOffAirMemoryBar';
+import {
+  FloatingNotificationCenter,
+  type FloatingNoticeItem,
+  type FloatingNoticeSeverity,
+} from './FloatingNotificationCenter';
 import {
   apiFetch,
   deletePromoPlaylistSourceNow,
@@ -105,6 +116,7 @@ import { getCastImageSrc, getNextImageLoadStage, type ImageLoadStage } from '../
 import { AdminBackupDashboard } from './AdminBackupDashboard';
 import { DramaSearchPicker } from './DramaSearchPicker';
 import { LiveBroadcastAdminPanel } from './LiveBroadcastAdminPanel';
+import { OnAirTimingCalendar } from './OnAirTimingCalendar';
 import { OwnerHealthPanel } from './OwnerHealthPanel';
 import { SearchableDramaSelect } from './SearchableDramaSelect';
 import { AdminMetadataRecoveryModal } from './AdminMetadataRecoveryModal';
@@ -407,6 +419,51 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [floatingNotices, setFloatingNotices] = useState<FloatingNoticeItem[]>([]);
+  const pushFloatingNotice = useCallback(
+    (severity: FloatingNoticeSeverity, title: string, message: string, details?: string) => {
+      const cleanMsg = message.trim();
+      if (!cleanMsg) return;
+      const key = `${severity}:${cleanMsg.slice(0, 120)}`;
+      const nowIso = new Date().toISOString();
+      setFloatingNotices((prev) => {
+        const idx = prev.findIndex((n) => n.key === key);
+        if (idx >= 0) {
+          const updated = [...prev];
+          updated[idx] = {
+            ...updated[idx],
+            count: updated[idx].count + 1,
+            updatedAt: nowIso,
+            dismissed: false,
+            details: details || updated[idx].details,
+          };
+          return updated;
+        }
+        return [
+          {
+            id: `fn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            key,
+            severity,
+            title,
+            message: cleanMsg,
+            details,
+            count: 1,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            dismissed: false,
+          },
+          ...prev,
+        ].slice(0, 60);
+      });
+    },
+    []
+  );
+  useEffect(() => {
+    if (bannerMsg) pushFloatingNotice('success', 'Owner Update', bannerMsg);
+  }, [bannerMsg, pushFloatingNotice]);
+  useEffect(() => {
+    if (errorMsg) pushFloatingNotice('error', 'Action Failed', errorMsg);
+  }, [errorMsg, pushFloatingNotice]);
   const [previewTarget, setPreviewTarget] = useState<PreviewTargetState | null>(null);
   const [previewValidation, setPreviewValidation] = useState<SourceValidationState | null>(null);
   const [smtpTestBusy, setSmtpTestBusy] = useState(false);
@@ -419,8 +476,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     reason?: string;
   } | null>(null);
   const [apkDownloadUrl, setApkDownloadUrl] = useState('');
-  const [apkVersion, setApkVersion] = useState('1.0.0');
+  const [apkVersion, setApkVersion] = useState('V 1.1');
   const [apkReleaseNotes, setApkReleaseNotes] = useState('');
+  const [allowGuestLivePlayback, setAllowGuestLivePlayback] = useState(true);
   const [apkSaveBusy, setApkSaveBusy] = useState(false);
   const [apkStatus, setApkStatus] = useState<AdminApkStatusUI | null>(null);
   const [apkBuildBusy, setApkBuildBusy] = useState(false);
@@ -895,8 +953,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         adminCatalogLoadedForRef.current = adminEmail;
         if (json.appSettings) {
           setApkDownloadUrl(json.appSettings.apkDownloadUrl || '');
-          setApkVersion(json.appSettings.apkVersion || '1.0.0');
+          setApkVersion(json.appSettings.apkVersion || 'V 1.1');
           setApkReleaseNotes(json.appSettings.apkReleaseNotes || '');
+          setAllowGuestLivePlayback(json.appSettings.allowGuestLivePlayback !== false);
         }
         const firstDrama = json.content.find((c) => c.type === 'drama') || json.content[0];
         if (firstDrama) {
@@ -1962,7 +2021,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           : prev
       );
       onBannersUpdated?.(persistedIds);
-      bumpFirestoreCatalogLiveMeta('banners_updated', { bannerDramaIds: persistedIds }).catch(() => {});
+      bumpFirestoreCatalogLiveMeta('banners_updated', { bannerDramaIds: persistedIds }).catch((err) => {
+        pushFloatingNotice(
+          'warning',
+          'Live Sync Pending',
+          'Banners saved on backend, but live Firestore signal failed to push.',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
       showNotice(`Home Screen banners saved live (${persistedIds.length} active).`);
     } catch {
       setData((prev) => (prev ? { ...prev, bannerDramaIds: prevIds } : prev));
@@ -2863,8 +2929,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     { id: 'admin_episodes', label: 'Episodes & Channels', icon: <Layers className="h-4 w-4" /> },
     { id: 'admin_upload_import', label: 'Upload & Import', icon: <CloudUpload className="h-4 w-4" /> },
     { id: 'admin_analytics', label: 'Analytics', icon: <BarChart3 className="h-4 w-4" /> },
-    { id: 'admin_live_broadcast', label: 'DASTAAN M+ LIVE BROADCAST', icon: <Radio className="h-4 w-4" /> },
     { id: 'admin_health', label: 'System Health', icon: <Activity className="h-4 w-4" /> },
+    { id: 'admin_ai_command_center', label: 'AI Command Center', icon: <Bot className="h-4 w-4" /> },
+    { id: 'admin_live_broadcast', label: 'DASTAAN M+ LIVE BROADCAST', icon: <Radio className="h-4 w-4" /> },
   ];
 
   const renderValidationBadge = (state: SourceValidationState | null) => {
@@ -3032,6 +3099,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
               </div>
             </div>
+
+            <AdminSyncStatusBar adminToken={adminToken} />
 
             {staleOnAirDramas.length > 0 && (
               <section className="dm-card rounded-2xl p-5 space-y-3 border-[#0EA5E9]/45">
@@ -3467,8 +3536,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       token: effectiveToken,
                       body: JSON.stringify({
                         apkDownloadUrl: apkDownloadUrl.trim(),
-                        apkVersion: apkVersion.trim() || '1.0.0',
+                        apkVersion: apkVersion.trim() || 'V 1.1',
                         apkReleaseNotes: apkReleaseNotes.trim(),
+                        allowGuestLivePlayback,
                       }),
                     });
                     const parsed = await safeParseJson<{ error?: string }>(resp);
@@ -3478,8 +3548,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     }
                     showNotice(
                       apkDownloadUrl.trim()
-                        ? `Saved official Android APK v${apkVersion.trim() || '1.0.0'} download link.`
-                        : 'Cleared external APK download link.'
+                        ? `Saved official Android APK (${apkVersion.trim() || 'V 1.1'}) and viewer access settings.`
+                        : 'Saved viewer access settings and cleared external APK link.'
                     );
                     await loadAdminCatalog();
                     await loadApkStatus();
@@ -3502,7 +3572,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <input
                   value={apkVersion}
                   onChange={(e) => setApkVersion(e.target.value)}
-                  placeholder="Version (1.0.0)"
+                  placeholder="Version (V 1.1)"
                   className="dm-input h-10 px-3.5 rounded-xl text-xs sm:col-span-1"
                 />
                 <input
@@ -3511,6 +3581,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   placeholder="Release notes (optional)"
                   className="dm-input h-10 px-3.5 rounded-xl text-xs sm:col-span-2"
                 />
+                <label className="sm:col-span-6 flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none py-1">
+                  <input
+                    type="checkbox"
+                    checked={allowGuestLivePlayback}
+                    onChange={(e) => setAllowGuestLivePlayback(e.target.checked)}
+                    className="h-4 w-4 accent-[#0EA5E9]"
+                  />
+                  <span>Allow Guest viewers to watch DASTAAN M+ LIVE (Dramas &amp; Movies always require login)</span>
+                </label>
                 <div className="sm:col-span-6 flex flex-wrap items-center gap-2.5">
                   <button
                     type="submit"
@@ -3643,6 +3722,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <span>Fix Missing Details</span>
               </button>
             </div>
+
+            {/* System 1 — Dedicated On-Air Drama Timing Calendar (strictly separate from LIVE Broadcast Schedule) */}
+            <OnAirTimingCalendar
+              adminToken={effectiveToken || ''}
+              onFeedback={(msg) => showNotice(msg)}
+            />
 
             {/* Complete Auto-Sync Engine (Dramas, Movies, OSTs & Promos > 2026-12-15) */}
             <section className="dm-card rounded-2xl p-4 sm:p-5 space-y-3.5">
@@ -10588,6 +10673,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
+              {effectiveToken && (
+                <AdminUserAnalyticsStrip effectiveToken={effectiveToken} />
+              )}
+
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                 <section className="dm-card rounded-2xl p-5 space-y-3">
                   <h2 className="font-display font-semibold text-base text-white">
@@ -10767,14 +10856,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           );
         })()}
 
+        {/* 5A. DEDICATED AI COMMAND CENTER (Immediately after System Health, before LIVE Broadcast) */}
+        {screen === 'admin_ai_command_center' && (
+          <ErrorBoundary>
+            <AdminAiCommandCenter
+              effectiveToken={effectiveToken || ''}
+              showNotice={showNotice}
+              setErrorMsg={setErrorMsg}
+            />
+          </ErrorBoundary>
+        )}
+
         {/* 5B. DASTAAN M+ LIVE BROADCAST CONTROL STUDIO */}
         {screen === 'admin_live_broadcast' && (
-          <LiveBroadcastAdminPanel
-            effectiveToken={effectiveToken || ''}
-            catalog={data?.content || []}
-            showNotice={showNotice}
-            setErrorMsg={setErrorMsg}
-          />
+          <div className="space-y-5">
+            {effectiveToken && (
+              <LiveOffAirMemoryBar
+                effectiveToken={effectiveToken}
+                showNotice={showNotice}
+                setErrorMsg={setErrorMsg}
+              />
+            )}
+            <LiveBroadcastAdminPanel
+              effectiveToken={effectiveToken || ''}
+              catalog={data?.content || []}
+              showNotice={showNotice}
+              setErrorMsg={setErrorMsg}
+            />
+          </div>
         )}
 
         {/* 6. SYSTEM HEALTH & URL DIAGNOSTICS (Owner-only) */}
@@ -10921,6 +11030,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }}
         showNotice={showNotice}
         setErrorMsg={setErrorMsg}
+      />
+      <FloatingNotificationCenter
+        notices={floatingNotices}
+        onDismissToast={(id) =>
+          setFloatingNotices((prev) => prev.map((n) => (n.id === id ? { ...n, dismissed: true } : n)))
+        }
+        onDismissAllActive={() =>
+          setFloatingNotices((prev) => prev.map((n) => ({ ...n, dismissed: true })))
+        }
       />
     </div>
   );

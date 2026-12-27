@@ -26,6 +26,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, safeParseJson } from '../api';
 import type { Translations } from '../i18n';
 import { buildResponsiveMediaUrl } from '../utils/mediaUrl';
+import { hasSuitableFeaturedPoster } from '../utils/posterQuality';
 import type {
   AppScreen,
   CatalogRankings,
@@ -141,6 +142,17 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [selectedOstChannel, setSelectedOstChannel] = useState<string>('all');
   const [heroPosterAspectMap, setHeroPosterAspectMap] = useState<Record<string, 'landscape' | 'portrait'>>({});
   const [personalRecs, setPersonalRecs] = useState<MediaContent[]>([]);
+  const [personalizedSections, setPersonalizedSections] = useState<{
+    onAirDramas?: string[];
+    geoClassics?: string[];
+    humClassics?: string[];
+    greenClassics?: string[];
+    aryClassics?: string[];
+    trendingNow?: string[];
+    recommendedForYou?: string[];
+    top10Suggested?: string[];
+    movies?: string[];
+  } | null>(null);
   const touchStartXRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const preloadedBannerUrlsRef = useRef<Set<string>>(new Set());
@@ -148,9 +160,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const NON_DRAMA_BANNER_RE =
     /\b(?:recaps?|redcap|flashbacks?|highlights?|promos?|promotions?|teasers?|trailers?|best\s+moments?|short\s+clips?|coming\s+soon)\b/i;
 
+  // Main Home Page Banners: NEVER shuffled; strictly Owner-controlled order,
+  // excluding only ineligible or broken/missing-poster items.
   const featuredList = useMemo(() => {
     const isEligibleHero = (c: MediaContent) =>
-      (c.type === 'drama' || c.type === 'movie') && !NON_DRAMA_BANNER_RE.test(c.title || '');
+      (c.type === 'drama' || c.type === 'movie') &&
+      !NON_DRAMA_BANNER_RE.test(c.title || '') &&
+      hasSuitableFeaturedPoster(c);
     if (Array.isArray(bannerDramaIds) && bannerDramaIds.length > 0) {
       const byId = new Map(content.map((c) => [c.id, c]));
       const seen = new Set<string>();
@@ -249,6 +265,57 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     () => content.filter((c) => c.type === 'drama' || c.type === 'movie'),
     [content]
   );
+
+  // Fetch isolated per-user/per-device smart shuffle order from server (Banners are NEVER shuffled)
+  useEffect(() => {
+    let cancelled = false;
+    let visitorId = 'anon';
+    try {
+      const existing = window.localStorage.getItem('dastaan_visitor_id');
+      if (existing) {
+        visitorId = existing;
+      } else {
+        visitorId = `v_${Math.random().toString(36).slice(2, 12)}_${Date.now().toString(36)}`;
+        window.localStorage.setItem('dastaan_visitor_id', visitorId);
+      }
+    } catch {
+      visitorId = 'anon';
+    }
+    void (async () => {
+      try {
+        const headers: Record<string, string> = { 'x-visitor-id': visitorId };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const res = await apiFetch(
+          `/api/catalog/personalized-home?visitorId=${encodeURIComponent(visitorId)}`,
+          { headers }
+        );
+        if (!res.ok || cancelled) return;
+        const parsed = await safeParseJson<{ sections?: typeof personalizedSections }>(res);
+        if (!cancelled && parsed.ok && parsed.data?.sections) {
+          setPersonalizedSections(parsed.data.sections);
+        }
+      } catch {
+        // Fallback smoothly to deterministic local shuffle
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isSignedIn, authToken]);
+
+  const applyServerOrder = (orderedIds: string[] | undefined, fallback: MediaContent[]): MediaContent[] => {
+    if (!Array.isArray(orderedIds) || orderedIds.length === 0) return fallback;
+    const picked: MediaContent[] = [];
+    const seen = new Set<string>();
+    for (const id of orderedIds) {
+      const item = contentById.get(id);
+      if (item && !seen.has(id) && hasSuitableFeaturedPoster(item)) {
+        seen.add(id);
+        picked.push(item);
+      }
+    }
+    return picked.length >= 4 ? picked.slice(0, 15) : fallback;
+  };
 
   // Fetch strictly user-isolated personalized recommendations from backend
   useEffect(() => {
@@ -388,23 +455,26 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     const rotate = <T extends { item: MediaContent }>(arr: T[]): T[] =>
       [...arr].sort((a, b) => hashWithSeed(a.item.id, `${rotationSeed}:trending`) - hashWithSeed(b.item.id, `${rotationSeed}:trending`));
     const combined = [5, 4, 3, 2, 1, 0].flatMap((tLevel) => rotate(topPool.filter((x) => x.tier === tLevel)));
-    return combined.slice(0, 15).map((x) => x.item);
-  }, [dramas, rankings, rotationSeed]);
+    return applyServerOrder(personalizedSections?.trendingNow, combined.slice(0, 15).map((x) => x.item));
+  }, [dramas, rankings, rotationSeed, personalizedSections, contentById]);
 
-  // 3. On Air (currently airing/ongoing genuine dramas only, shuffled per user on refresh)
+  // 3. On Air (currently airing/ongoing genuine dramas only, personalized per user)
   const onAirDramas = useMemo(() => {
-    return dramas
+    const fallback = dramas
       .filter(
         (d) =>
           (d.releaseStatus === 'on_air' || d.releaseStatus === 'releasing_today') &&
-          !NON_DRAMA_BANNER_RE.test(d.title || '')
+          !NON_DRAMA_BANNER_RE.test(d.title || '') &&
+          hasSuitableFeaturedPoster(d)
       )
       .sort((a, b) => hashWithSeed(a.id, `${rotationSeed}:onair`) - hashWithSeed(b.id, `${rotationSeed}:onair`))
       .slice(0, 15);
-  }, [dramas, rotationSeed]);
+    return applyServerOrder(personalizedSections?.onAirDramas, fallback);
+  }, [dramas, rotationSeed, personalizedSections, contentById]);
 
   const sortChannelClassic = (items: MediaContent[], rowKey: string) =>
     [...items]
+      .filter((d) => hasSuitableFeaturedPoster(d))
       .sort((a, b) => {
         const tDiff = getPopularityTier(b) - getPopularityTier(a);
         if (tDiff !== 0) return tDiff;
@@ -412,77 +482,92 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       })
       .slice(0, 15);
 
-  // 4–7. Channel Classic Rows (strictly channel-isolated; priority tiers preserved & shuffled per user on refresh)
+  // 4–7. Channel Classic Rows (strictly channel-isolated; personalized per user with poster quality filter)
   const geoClassic = useMemo(
     () =>
-      sortChannelClassic(
-        dramas.filter(
-          (d) =>
-            /\bgeo\b|harpal\s*geo/i.test(d.channelOrStudio || '') &&
-            !NON_DRAMA_BANNER_RE.test(d.title || '')
-        ),
-        'geo'
+      applyServerOrder(
+        personalizedSections?.geoClassics,
+        sortChannelClassic(
+          dramas.filter(
+            (d) =>
+              /\bgeo\b|harpal\s*geo/i.test(d.channelOrStudio || '') &&
+              !NON_DRAMA_BANNER_RE.test(d.title || '')
+          ),
+          'geo'
+        )
       ),
-    [dramas, rotationSeed]
+    [dramas, rotationSeed, personalizedSections, contentById]
   );
 
   const greenClassic = useMemo(
     () =>
-      sortChannelClassic(
-        dramas.filter(
-          (d) =>
-            /\bgreen\b/i.test(d.channelOrStudio || '') &&
-            !NON_DRAMA_BANNER_RE.test(d.title || '')
-        ),
-        'green'
+      applyServerOrder(
+        personalizedSections?.greenClassics,
+        sortChannelClassic(
+          dramas.filter(
+            (d) =>
+              /\bgreen\b/i.test(d.channelOrStudio || '') &&
+              !NON_DRAMA_BANNER_RE.test(d.title || '')
+          ),
+          'green'
+        )
       ),
-    [dramas, rotationSeed]
+    [dramas, rotationSeed, personalizedSections, contentById]
   );
 
   const humClassic = useMemo(
     () =>
-      sortChannelClassic(
-        dramas.filter(
-          (d) =>
-            /\bhum\s*tv\b|\bhum\b/i.test(d.channelOrStudio || '') &&
-            !NON_DRAMA_BANNER_RE.test(d.title || '')
-        ),
-        'hum'
+      applyServerOrder(
+        personalizedSections?.humClassics,
+        sortChannelClassic(
+          dramas.filter(
+            (d) =>
+              /\bhum\s*tv\b|\bhum\b/i.test(d.channelOrStudio || '') &&
+              !NON_DRAMA_BANNER_RE.test(d.title || '')
+          ),
+          'hum'
+        )
       ),
-    [dramas, rotationSeed]
+    [dramas, rotationSeed, personalizedSections, contentById]
   );
 
   const aryClassic = useMemo(
     () =>
-      sortChannelClassic(
-        dramas.filter(
-          (d) =>
-            /\bary\b/i.test(d.channelOrStudio || '') &&
-            !NON_DRAMA_BANNER_RE.test(d.title || '')
-        ),
-        'ary'
+      applyServerOrder(
+        personalizedSections?.aryClassics,
+        sortChannelClassic(
+          dramas.filter(
+            (d) =>
+              /\bary\b/i.test(d.channelOrStudio || '') &&
+              !NON_DRAMA_BANNER_RE.test(d.title || '')
+          ),
+          'ary'
+        )
       ),
-    [dramas, rotationSeed]
+    [dramas, rotationSeed, personalizedSections, contentById]
   );
 
-  // Shuffled personalized recommendations (preserves user-isolated relevance & pool)
-  const shuffledPersonalRecs = useMemo(
-    () =>
-      [...personalRecs].sort(
+  // Shuffled personalized recommendations (preserves user-isolated relevance & pool + poster filter)
+  const shuffledPersonalRecs = useMemo(() => {
+    const filtered = personalRecs.filter((r) => hasSuitableFeaturedPoster(r));
+    if (filtered.length > 0) {
+      return [...filtered].sort(
         (a, b) => hashWithSeed(a.id, `${rotationSeed}:rec`) - hashWithSeed(b.id, `${rotationSeed}:rec`)
-      ),
-    [personalRecs, rotationSeed]
-  );
+      );
+    }
+    return applyServerOrder(personalizedSections?.recommendedForYou, []);
+  }, [personalRecs, rotationSeed, personalizedSections, contentById]);
 
-  // 8. Movies ONLY (exclude any movie promos, telefilm broadcast announcements, scene clips, trailers, teasers, or shorts)
+  // 8. Movies ONLY (exclude promos/clips/broken posters, personalized smart shuffle)
   const MOVIE_PROMO_EXCLUDE_RE =
     /\b(promo|trailer|teaser|first\s*look|coming\s*soon|behind\s*the\s*scenes|bts|shorts|best\s*moment|highlight|ost\s*video|romantic\s+scenes?|comedy\s+scenes?|emotional\s+scenes?|sad\s+scenes?|funny\s+scenes?|best\s+scenes?|watch\s+this\s+weekend)\b|\b(tonight|tomorrow|saturday|sunday|friday|weekend)\s+at\s+\d{1,2}[:.]\d{2}\b|\btelefilm\b.+\bis\s+ready\s+with\b/i;
   const homeMovies = useMemo(() => {
-    return movies
-      .filter((m) => !MOVIE_PROMO_EXCLUDE_RE.test(m.title || ''))
+    const fallback = movies
+      .filter((m) => !MOVIE_PROMO_EXCLUDE_RE.test(m.title || '') && hasSuitableFeaturedPoster(m))
       .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
       .slice(0, 15);
-  }, [movies]);
+    return applyServerOrder(personalizedSections?.movies, fallback);
+  }, [movies, personalizedSections, contentById]);
 
   // 10. Split Promo Sections:
   // - Upcoming Drama Promos: >= 2026-12-15

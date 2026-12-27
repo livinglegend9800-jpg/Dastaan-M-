@@ -23,6 +23,11 @@ export interface ApkSettings {
   apkVersion: string;
   apkReleaseNotes?: string;
   apkUpdatedAt?: string;
+  minSupportedVersion?: string;
+  updatePolicy?: 'optional' | 'forced';
+  allowGuestLivePlayback?: boolean;
+  apkSha256?: string;
+  apkSizeBytes?: number;
 }
 
 export type VideoQuality = 'auto' | '360p' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
@@ -176,6 +181,18 @@ export interface MediaContent {
     day: 'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday' | 'Saturday' | 'Sunday';
     time: string;
   }[];
+  onAirTimingSchedule?: {
+    broadcastDays: Array<'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday' | 'Saturday' | 'Sunday'>;
+    broadcastTime: string; // HH:mm PKT original TV broadcast time
+    appReleaseDayOffset: number; // 0 = same day, 1 = next day, etc.
+    appReleaseTime: string; // HH:mm PKT expected DASTAAN M+ release time
+    publicationDelayMinutes: number; // configurable delay after TV broadcast before app release
+    recurrence: 'weekly' | 'daily';
+    nextBroadcastDate?: string; // YYYY-MM-DD optional specific calendar override
+    nextAppReleaseDate?: string; // YYYY-MM-DD computed or explicit expected app release date
+    notes?: string;
+    updatedAt: string;
+  };
   castAuditStatus?: 'verified' | 'needs_review';
   durationMinutes?: number;
   durationConfirmed?: boolean;
@@ -228,6 +245,13 @@ export interface Episode {
   description: string;
   thumbnailUrl: string;
   durationMinutes?: number;
+  durationSeconds?: number;
+  durationIso?: string;
+  durationStatus?: 'VERIFIED DURATION' | 'ESTIMATED DURATION' | 'UNKNOWN DURATION' | 'DURATION CONFLICT';
+  durationSource?: string;
+  durationSourceUrl?: string;
+  durationVerifiedAt?: string;
+  durationConfidence?: 'high' | 'medium' | 'low' | 'none';
   durationConfirmed?: boolean;
   releaseDate?: string;
   releaseDateConfirmed: boolean;
@@ -487,6 +511,7 @@ export type AppScreen =
   | 'admin_upload_import'
   | 'admin_verification'
   | 'admin_analytics'
+  | 'admin_ai_command_center'
   | 'admin_live_broadcast'
   | 'admin_health';
 
@@ -724,10 +749,32 @@ export interface LiveBroadcastScheduleItem {
   date: string; // YYYY-MM-DD
   startTime: string; // HH:mm
   durationMinutes?: number;
+  durationSeconds?: number;
+  locked?: boolean;
   sortOrder: number;
   enabled: boolean;
   notes?: string;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface OffAirDramaProgressRecord {
+  contentId: string;
+  dramaTitle: string;
+  selected: boolean;
+  currentEpisodeId?: string;
+  currentEpisodeNumber: number;
+  lastPlayedEpisodeNumber?: number;
+  lastPlayedDate?: string;
+  morningSlotTime?: string; // e.g. "01:30"
+  afternoonSlotTime?: string; // e.g. "13:30"
+  nextEpisodeNumber?: number;
+  completionStatus: 'active' | 'completed' | 'paused';
+  manualOverrideHistory?: Array<{
+    at: string;
+    by: string;
+    note: string;
+  }>;
   updatedAt: string;
 }
 
@@ -778,6 +825,14 @@ export interface LiveBroadcastConfig {
   failedEpisodes?: LiveBroadcastFailedEntry[];
   recoveriesCount?: number;
   lastRecoveryAt?: string | null;
+  /** Owner-approved Old Drama rotation priority pool (editable in Owner Panel). */
+  oldDramaPriorityPool?: string[];
+  /** Owner-locked schedule slot IDs preserved during recalculation or AI edits. */
+  ownerLockedSlotIds?: string[];
+  /** Separate per-drama episode cursor progress for Old Drama rotation. */
+  oldDramaProgressByContentId?: Record<string, number>;
+  /** Full persistent Off-Air progress memory (morning/afternoon repeats & next-day advancement). */
+  offAirProgress?: Record<string, OffAirDramaProgressRecord>;
   satelliteReadyMeta: LiveBroadcastSatelliteMeta;
   history: LiveBroadcastHistoryEntry[];
   updatedAt: string;

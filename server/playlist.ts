@@ -215,24 +215,25 @@ export function classifyYouTubePlaylistTitle(title: string): {
 
   // Strictly exclude channel branding/ideology/news/talk/game/morning/religious transmission shows & awards
   if (
-    /\b(?:ideology|philosophy|anthems?|news\b|bulletins?|headlines?|talk\s+shows?|morning\s+shows?|game\s+shows?|comedy\s+shows?|hasna\s+mana\s+hai|jeeto\s+pakistan|sahulat\s+bazaar|good\s+morning|ramzan|ramazan|ramadan|shan[\s-]*e[\s-]*ram[a]?zan|shan[\s-]*e[\s-]*iftar|sehri|iftari|iftar|loose\s+talk|sandeep\s+da\s+scene|muharram|majlis|noha\b|naat\b|hamd\b|qawwali|tilawat|qirat|bayan\b|awards?|channel\s+id|station\s+id|promo\s+schedule|documentaries|documentary)\b/i.test(
+    /\b(?:ideology|philosophy|anthems?|news\b|bulletins?|headlines?|talk\s+shows?|morning\s+shows?|game\s+shows?|comedy\s+shows?|hasna\s+mana\s+hai|jeeto\s+pakistan|sahulat\s+bazaar|good\s+morning|ramzan|ramazan|ramadan|mehfil[\s-]*e[\s-]*ram[a]?zan|shan[\s-]*e[\s-]*ram[a]?zan|shan[\s-]*e[\s-]*(?:sehr|sehri|iftar|iftaar)|shab[\s-]*e[\s-]*(?:meraj|mairaj|tauba)|sehri|iftari|iftar|loose\s+talk|sandeep\s+da\s+scene|muharram|majlis|noha\b|naat\b|hamd\b|qawwali|tilawat|qirat|bayan\b|istikhara|ya\s+rabana|pakistan\s+idol|celebrity\s+gossip|audience\s+favorites?|awards?|channel\s+id|station\s+id|promo\s+schedule|documentaries|documentary)\b/i.test(
       clean
     )
   ) {
     return {
       category: 'exclude',
-      reason: 'News / Talk / Game / Religious / Ramadan / Channel Branding non-drama playlist',
+      reason: 'News / Talk / Game / Religious / Ramadan / Non-drama playlist',
     };
   }
 
   // Strictly exclude non-series compilations, episode scenes playlists, BTS, best scenes/moments, recaps, interviews, bloopers, memes
   if (
-    /\b(?:(?:episode|epi|ep)\s*\d+\s*scenes?|six\s+scenes?|best\s+(?:scenes?|moments?|dialogues?)|top\s+moments?|unseen\s+moments?|memorable\s+scenes?|funny\s+scenes?|emotional\s+scenes?|highlights?|recaps?\b|compilations?|clips?\b|bts\b|behind\s+the\s+scenes|making\s+of|interviews?|podcasts?|deleted\s+scenes?|bloopers?|memes?|reviews?|reactions?|fashion|makeup|vlog)\b/i.test(
+    /\b(?:rewind\s+button|pasandeeda\s+scenes?|favou?rite\s+scenes?|scene\s+stealers|exceptional\s+scenes?|love\s+scenes?|romantic\s+scenes?|comedy\s+scenes?|best\s+comedy\s+scene|(?:episode|episdoe|epi|ep)\s*\d+[\s\w-]*scenes?|six\s+scenes?|best\s+(?:scenes?|moments?|dialogues?|of\s+)|top\s+moments?|unseen\s+moments?|memorable\s+scenes?|funny\s+scenes?|emotional\s+scenes?|highlights?|recaps?\b|compilations?|clips?\b|bts\b|behind\s+the\s+scenes|making\s+of|interviews?|red\s+carpet\s+events?|podcasts?|deleted\s+scenes?|bloopers?|memes?|reviews?|reactions?|fashion|makeup|vlog|comedy\s+kings|comedy\s+adda|knock\s+knock\s+show|got\s+talent)\b/i.test(
       clean
     ) ||
-    /^(?:promotions?|recap|buzz|best\s+scenes?|best\s+moments?)$/i.test(clean)
+    /(?:['’]s\s+journey|\(journey\))\b/i.test(clean) ||
+    /^(?:promotions?|recap|buzz|best\s+scenes?|best\s+moments?|eid\s+show|eid\s+special(?:\s+\d{4})?|feedback|what['’]?s\s+new)$/i.test(clean)
   ) {
-    return { category: 'exclude', reason: 'Scene clips / Best Moments / Recap / BTS / non-drama playlist' };
+    return { category: 'exclude', reason: 'Scene clips / Best Moments / Recap / BTS / Compilation / non-drama playlist' };
   }
 
   const hasExplicitCompleteSeriesMarker = /\b(?:full\s+episodes?|all\s+episodes?|complete\s+drama|drama\s+serial|full\s+movie|full\s+film|telefilm)\b/i.test(
@@ -313,10 +314,10 @@ export function isShortOrNonEpisodeVideo(meta: {
     /\b(?:recipes?|cooking|kitchen|chef|food\s+fusion|geo\s+turk|baba\s+food|ijaz\s+ansari|hum\s+masala|masala\s+tv|dastarkhwan)\b/i.test(
       `${title} ${channel}`
     ) ||
-    /\b(?:best\s+(?:scenes?|moments?|dialogues?)|top\s+moments?|unseen\s+moments?|memorable\s+scenes?|viral\s+scene)\b/i.test(
+    /\b(?:best\s+(?:scenes?|moments?|dialogues?|comedy\s+scenes?)|top\s+moments?|unseen\s+moments?|memorable\s+scenes?|viral\s+scene|red\s+carpet\s+event|celebrity\s+gossip|audience\s+favorites?)\b/i.test(
       title
     ) ||
-    /\b(?:ideology|philosophy|anthems?|news\s+bulletin|breaking\s+news|headlines?|hasna\s+mana\s+hai|jeeto\s+pakistan|sahulat\s+bazaar|good\s+morning\s+pakistan|morning\s+show|game\s+show|comedy\s+show|talk\s+show|ramzan\s+transmission)\b/i.test(
+    /\b(?:ideology|philosophy|anthems?|news\s+bulletin|breaking\s+news|headlines?|hasna\s+mana\s+hai|jeeto\s+pakistan|sahulat\s+bazaar|good\s+morning\s+pakistan|morning\s+show|game\s+show|comedy\s+show|talk\s+show|ramzan\s+transmission|mehfil[\s-]*e[\s-]*ram[a]?zan|shan[\s-]*e[\s-]*(?:sehr|sehri|iftar|iftaar)|shab[\s-]*e[\s-]*(?:meraj|mairaj|tauba)|pakistan\s+idol)\b/i.test(
       title
     )
   ) {

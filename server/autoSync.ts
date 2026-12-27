@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import type {
   AuditLogEntry,
   Episode,
@@ -56,6 +58,69 @@ const RECENT_EP_CACHE_BATCH_SIZE = 6;
 const DISCOVERY_CONCURRENCY = 5;
 const WORKER_CONCURRENCY = 5;
 const MOVIE_METADATA_CONCURRENCY = 5;
+const EXCLUSION_LIST_PATH = path.resolve(process.cwd(), 'data', 'permanent-exclusion-list.json');
+
+interface PermanentExclusionSets {
+  mtimeMs: number;
+  contentIds: Set<string>;
+  episodeIds: Set<string>;
+  normalizedTitles: Set<string>;
+}
+
+let cachedExclusions: PermanentExclusionSets | null = null;
+
+function normalizeExclusionTitle(raw?: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getPermanentExclusions(): PermanentExclusionSets {
+  try {
+    if (!fs.existsSync(EXCLUSION_LIST_PATH)) {
+      return { mtimeMs: 0, contentIds: new Set(), episodeIds: new Set(), normalizedTitles: new Set() };
+    }
+    const st = fs.statSync(EXCLUSION_LIST_PATH);
+    if (cachedExclusions && cachedExclusions.mtimeMs === st.mtimeMs) {
+      return cachedExclusions;
+    }
+    const raw = JSON.parse(fs.readFileSync(EXCLUSION_LIST_PATH, 'utf8')) as {
+      contentIds?: string[];
+      episodeIds?: string[];
+      normalizedTitles?: string[];
+    };
+    cachedExclusions = {
+      mtimeMs: st.mtimeMs,
+      contentIds: new Set((raw.contentIds || []).filter((v): v is string => typeof v === 'string')),
+      episodeIds: new Set((raw.episodeIds || []).filter((v): v is string => typeof v === 'string')),
+      normalizedTitles: new Set(
+        (raw.normalizedTitles || [])
+          .filter((v): v is string => typeof v === 'string')
+          .map((v) => normalizeExclusionTitle(v))
+          .filter(Boolean)
+      ),
+    };
+    return cachedExclusions;
+  } catch {
+    return { mtimeMs: 0, contentIds: new Set(), episodeIds: new Set(), normalizedTitles: new Set() };
+  }
+}
+
+export function isPermanentlyExcludedTitle(rawTitle?: string): boolean {
+  const norm = normalizeExclusionTitle(rawTitle);
+  if (!norm) return false;
+  const ex = getPermanentExclusions();
+  if (ex.normalizedTitles.has(norm)) return true;
+  const stripped = normalizeExclusionTitle(cleanPlaylistTitleToDramaName(String(rawTitle || '')));
+  return Boolean(stripped && ex.normalizedTitles.has(stripped));
+}
+
+export function isPermanentlyExcludedContent(id?: string, title?: string): boolean {
+  const ex = getPermanentExclusions();
+  if (id && ex.contentIds.has(id)) return true;
+  return isPermanentlyExcludedTitle(title);
+}
 
 export function extractStableVideoId(url?: string): string | null {
   if (!url || typeof url !== 'string') return null;
@@ -859,7 +924,7 @@ async function runAutoSyncJobLoop(
           }
           for (const pl of disc.playlists) {
             const cls = classifyYouTubePlaylistTitle(pl.title || '');
-            if (pl.title && cls.category === 'exclude') continue;
+            if (pl.title && (cls.category === 'exclude' || isPermanentlyExcludedTitle(pl.title))) continue;
             const kind: PlaylistContentCategory =
               pl.playlistKind || (cls.category === 'exclude' ? 'drama' : cls.category);
             const normUrl = pl.playlistUrl.trim();
@@ -915,6 +980,7 @@ async function runAutoSyncJobLoop(
             .filter((c) => {
               if (c.type !== 'drama' && c.type !== 'ost') return false;
               if (classifyYouTubePlaylistTitle(c.title).category === 'exclude') return false;
+              if (isPermanentlyExcludedContent(c.id, c.title)) return false;
               if (sourceUrls.length > 0 && scopedChannels.size > 0) {
                 const chNorm = (detectCanonicalPakistaniChannel(c.channelOrStudio || '') || c.channelOrStudio || '').toLowerCase();
                 return scopedChannels.has(chNorm);
@@ -1001,7 +1067,9 @@ async function runAutoSyncJobLoop(
 
             if (
               plResult.playlistTitle &&
-              classifyYouTubePlaylistTitle(plResult.playlistTitle).category === 'exclude'
+              (classifyYouTubePlaylistTitle(plResult.playlistTitle).category === 'exclude' ||
+                isPermanentlyExcludedTitle(plResult.playlistTitle) ||
+                isPermanentlyExcludedTitle(displayTaskTitle))
             ) {
               completedSet.add(task.taskKey);
               removeFailureIfRecovered(task.taskKey);

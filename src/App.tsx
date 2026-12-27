@@ -40,12 +40,14 @@ import {
   WatchHistoryScreen,
 } from './components/SearchAndLists';
 import { UsernameSetupModal } from './components/UsernameSetupModal';
+import { TvShell } from './components/TvShell';
 import { type PlayerTarget, VideoPlayerScreen } from './components/VideoPlayerModal';
 import {
   auth as firebaseAuth,
   fetchFirebaseHistory,
   fetchFirebaseUserProfile,
   fetchFirebaseWatchlist,
+  fetchPublishedCatalogOverlayFromFirestore,
   isFirebaseConfigured,
   removeFirebaseHistoryItem,
   removeFirebaseWatchlistItem,
@@ -183,7 +185,18 @@ export default function App() {
     version?: string;
     releaseNotes?: string;
     externalRedirect?: boolean;
-  }>({ available: false, sizeBytes: 0 });
+    allowGuestLivePlayback?: boolean;
+  }>({ available: false, sizeBytes: 0, allowGuestLivePlayback: true });
+  const [guestLoginPromptOpen, setGuestLoginPromptOpen] = useState(false);
+  const pendingGuestActionRef = useRef<(() => void) | null>(null);
+  const [tvMode, setTvMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tv') === '1') return true;
+    return /\b(AndroidTV|GoogleTV|SMART-TV|SmartTV|AFT[A-Z0-9]|BRAVIA|Tizen|Web0S)\b/i.test(
+      navigator.userAgent || ''
+    );
+  });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const [rankings, setRankings] = useState<CatalogRankings | null>(null);
@@ -776,11 +789,86 @@ export default function App() {
       }
     }, 5000);
 
+    let lastOverlayVersion = 0;
+    const applyFirestoreLiveOverlay = async (forceCheck = false) => {
+      if (disposed || !isFirebaseConfigured) return;
+      try {
+        const overlay = await fetchPublishedCatalogOverlayFromFirestore(
+          forceCheck ? 0 : lastOverlayVersion
+        );
+        if (!overlay || disposed) return;
+        lastOverlayVersion = Math.max(lastOverlayVersion, overlay.version);
+        if (overlay.unchanged) return;
+
+        const delContent = new Set<string>(overlay.deleted?.content || []);
+        const delEpisodes = new Set<string>(overlay.deleted?.episodes || []);
+        const delPromos = new Set<string>(overlay.deleted?.promos || []);
+        const delChannels = new Set<string>(overlay.deleted?.channels || []);
+
+        if (overlay.content.length > 0 || delContent.size > 0) {
+          setContent((prev) =>
+            dedupeById<MediaContent>(
+              mergeWithUpdatedAt(
+                prev.filter((c) => !delContent.has(c.id)),
+                overlay.content.filter((c) => !delContent.has(c.id)),
+                Array.from(delContent)
+              )
+            )
+          );
+        }
+        if (overlay.episodes.length > 0 || delEpisodes.size > 0) {
+          setEpisodes((prev) =>
+            dedupeById<Episode>(
+              mergeWithUpdatedAt(
+                prev.filter((e) => !delEpisodes.has(e.id)),
+                overlay.episodes.filter((e) => !delEpisodes.has(e.id)),
+                Array.from(delEpisodes)
+              )
+            )
+          );
+        }
+        if (overlay.promos.length > 0 || delPromos.size > 0) {
+          setPromos((prev) =>
+            dedupeById<UpcomingPromo>(
+              mergeWithUpdatedAt(
+                prev.filter((p) => !delPromos.has(p.id)),
+                overlay.promos.filter((p) => !delPromos.has(p.id)),
+                Array.from(delPromos)
+              )
+            )
+          );
+        }
+        if (overlay.channels.length > 0 || delChannels.size > 0) {
+          setChannels((prev) =>
+            dedupeById<LiveChannel>(
+              mergeWithUpdatedAt(
+                prev.filter((ch) => !delChannels.has(ch.id)),
+                overlay.channels.filter((ch) => !delChannels.has(ch.id)),
+                Array.from(delChannels)
+              )
+            )
+          );
+        }
+        if (
+          Array.isArray(overlay.bannerDramaIds) &&
+          overlay.bannerDramaIds.length > 0 &&
+          Date.now() - lastLocalBannerUpdateRef.current > 8000
+        ) {
+          setBannerDramaIds(Array.from(new Set(overlay.bannerDramaIds)));
+        }
+      } catch {
+        // Non-blocking: authoritative backend REST catalog remains active
+      }
+    };
+
     const initialFirestoreTimer = setTimeout(() => {
-      if (!disposed && isFirebaseConfigured && !isApiRateLimited()) {
+      if (!disposed && isFirebaseConfigured) {
+        // Fetch live Firestore overlay once non-blocking so AI Studio Preview shows latest Owner edits
+        void applyFirestoreLiveOverlay(false);
         unsubFirestore = subscribeToCatalogChangesFromFirestore((version) => {
-          if (version > 0 && version > lastCatalogVersionRef.current) {
-            scheduleCatalogRefresh(400);
+          if (version > 0 && version > lastOverlayVersion) {
+            void applyFirestoreLiveOverlay(true);
+            scheduleCatalogRefresh(450);
           }
         });
       }
@@ -789,13 +877,22 @@ export default function App() {
     let lastVisibilityCheckAt = Date.now();
     let hiddenAt = 0;
     const checkCatalogVersionBeforeRefresh = async () => {
-      if (disposed || isApiRateLimited()) return;
+      if (disposed || isApiRateLimited('catalog')) return;
       try {
         const vr = await apiFetch('/api/catalog/version');
         if (!vr.ok) return;
-        const parsed = await safeParseJson<{ version?: number; catalogSignature?: string }>(vr);
-        const ver = parsed.ok ? parsed.data?.version : undefined;
-        const sig = parsed.ok ? parsed.data?.catalogSignature : undefined;
+        const parsed = await safeParseJson<{
+          version?: number;
+          catalogVersion?: number;
+          signature?: string;
+          catalogSignature?: string;
+        }>(vr);
+        const ver = parsed.ok
+          ? parsed.data?.catalogVersion ?? parsed.data?.version
+          : undefined;
+        const sig = parsed.ok
+          ? parsed.data?.signature ?? parsed.data?.catalogSignature
+          : undefined;
         if (
           (typeof ver === 'number' && ver > lastCatalogVersionRef.current) ||
           (sig && lastCatalogSignatureRef.current && sig !== lastCatalogSignatureRef.current)
@@ -977,9 +1074,10 @@ export default function App() {
             setApkInfo({
               available: Boolean(h.apkAvailable),
               sizeBytes: Number(h.apkSizeBytes || 0),
-              version: typeof h.apkVersion === 'string' ? h.apkVersion : undefined,
+              version: typeof h.apkVersion === 'string' ? h.apkVersion : 'V 1.1',
               releaseNotes: typeof h.apkReleaseNotes === 'string' ? h.apkReleaseNotes : undefined,
               externalRedirect: Boolean(h.apkExternalRedirect),
+              allowGuestLivePlayback: h.allowGuestLivePlayback !== false,
             });
           }
         }
@@ -1334,7 +1432,24 @@ export default function App() {
     navigate(item.type === 'movie' ? 'movie_details' : 'drama_details');
   };
 
-  const handlePlayContent = (item: MediaContent, resumeSec?: number) => {
+  const requireSignedInForPlayback = (
+    resumeAction: () => void,
+    options?: { isLive?: boolean }
+  ): boolean => {
+    if (user.mode === 'registered') return true;
+    if (options?.isLive && apkInfo.allowGuestLivePlayback !== false) return true;
+    pendingGuestActionRef.current = resumeAction;
+    setGuestLoginPromptOpen(true);
+    return false;
+  };
+
+  const handlePlayContent = (item: MediaContent, resumeSec?: number, bypassAuthCheck = false) => {
+    if (
+      !bypassAuthCheck &&
+      !requireSignedInForPlayback(() => handlePlayContent(item, resumeSec, true))
+    ) {
+      return;
+    }
     if (item.type === 'drama' || item.type === 'ost') {
       const dramaEps = episodes
         .filter((e) => e.contentId === item.id)
@@ -1392,7 +1507,18 @@ export default function App() {
     navigate('player');
   };
 
-  const handlePlayEpisode = (ep: Episode, parent?: MediaContent, resumeSec?: number) => {
+  const handlePlayEpisode = (
+    ep: Episode,
+    parent?: MediaContent,
+    resumeSec?: number,
+    bypassAuthCheck = false
+  ) => {
+    if (
+      !bypassAuthCheck &&
+      !requireSignedInForPlayback(() => handlePlayEpisode(ep, parent, resumeSec, true))
+    ) {
+      return;
+    }
     const parentDrama = parent || content.find((c) => c.id === ep.contentId);
     const dramaEps = episodes
       .filter((e) => e.contentId === ep.contentId)
@@ -1458,19 +1584,18 @@ export default function App() {
   };
 
   const handleLiveBroadcastError = async (failedEpisodeId?: string, failureReason?: string) => {
+    // P18 ISOLATION: Never skip or advance the global central LIVE broadcast because of one viewer's playback failure.
     try {
-      const params = new URLSearchParams({ advance: '1' });
-      if (failedEpisodeId) params.set('failedEpisodeId', failedEpisodeId);
-      if (failureReason) params.set('failureReason', failureReason.slice(0, 180));
-      const res = await apiFetch(`/api/live-broadcast/now?${params.toString()}`);
-      const parsed = await safeParseJson<LiveBroadcastNowResponse>(res);
-      const data = parsed.data;
-      if (data?.ok && data.current && data.current.episodeId !== failedEpisodeId) {
-        showToast(`Skipped unavailable program → Now airing ${data.current.dramaTitle} Ep ${data.current.episodeNumber}`);
-        applyLiveBroadcastTarget(data);
-      }
+      await apiFetch('/api/live-broadcast/report-client-error', {
+        method: 'POST',
+        body: JSON.stringify({
+          episodeId: failedEpisodeId || 'unknown',
+          reason: (failureReason || 'viewer_playback_error').slice(0, 180),
+        }),
+      });
+      showToast('Playback issue detected on your connection. Retrying stream without interrupting LIVE broadcast.');
     } catch {
-      // keep player alive without jarring exit
+      // non-fatal isolated error log
     }
   };
 
@@ -1510,7 +1635,13 @@ export default function App() {
     };
   }, [screen, playerTarget?.isLiveBroadcast]);
 
-  const handlePlayChannel = async (ch: LiveChannel) => {
+  const handlePlayChannel = async (ch: LiveChannel, bypassAuthCheck = false) => {
+    if (
+      !bypassAuthCheck &&
+      !requireSignedInForPlayback(() => void handlePlayChannel(ch, true), { isLive: true })
+    ) {
+      return;
+    }
     recordPlayAnalytics(ch.id, ch.name);
     if (ch.id === 'ch_dastaan_live') {
       try {
@@ -1536,11 +1667,17 @@ export default function App() {
     navigate('player');
   };
 
-  const handlePlayPromo = (promo: UpcomingPromo) => {
+  const handlePlayPromo = (promo: UpcomingPromo, bypassAuthCheck = false) => {
+    if (
+      !bypassAuthCheck &&
+      !requireSignedInForPlayback(() => handlePlayPromo(promo, true))
+    ) {
+      return;
+    }
     if (promo.linkedEpisodeId) {
       const linkedEp = episodes.find((e) => e.id === promo.linkedEpisodeId);
       if (linkedEp) {
-        handlePlayEpisode(linkedEp);
+        handlePlayEpisode(linkedEp, undefined, undefined, true);
         return;
       }
     }
@@ -1793,6 +1930,7 @@ export default function App() {
     screen === 'admin_upload_import' ||
     screen === 'admin_verification' ||
     screen === 'admin_analytics' ||
+    screen === 'admin_ai_command_center' ||
     screen === 'admin_live_broadcast' ||
     screen === 'admin_health'
   ) {
@@ -1853,6 +1991,71 @@ export default function App() {
           onLiveBroadcastEnded={handleLiveBroadcastEnded}
           onLiveBroadcastError={handleLiveBroadcastError}
         />
+      </ErrorBoundary>
+    );
+  }
+
+  // --- Dedicated Android TV Interface (D-pad / remote navigation; shared backend & auth) ---
+  if (
+    tvMode &&
+    (screen === 'home' ||
+      screen === 'dramas' ||
+      screen === 'movies' ||
+      screen === 'live_channels' ||
+      screen === 'search')
+  ) {
+    return (
+      <ErrorBoundary>
+        <TvShell
+          content={content}
+          channels={channels}
+          bannerIds={bannerDramaIds}
+          displayName={user.displayName}
+          onSelectContent={(item) => {
+            setTvMode(false);
+            handleOpenDetails(item);
+          }}
+          onPlayContent={(item) => handlePlayContent(item)}
+          onPlayChannel={(ch) => void handlePlayChannel(ch)}
+          onExitTvMode={() => setTvMode(false)}
+          onOpenProfile={() => {
+            setTvMode(false);
+            navigate('profile');
+          }}
+        />
+        {guestLoginPromptOpen && (
+          <div className="fixed inset-0 z-[120] bg-[#040B16]/85 backdrop-blur-md flex items-center justify-center p-4">
+            <div className="dm-card w-full max-w-md rounded-3xl border border-[#19BDF2]/45 bg-[#0A1930]/95 p-7 space-y-4 text-center">
+              <h2 className="text-lg font-bold text-white">Login Required</h2>
+              <p className="text-sm text-[#C5D4E8]">
+                Login Required — Please log in to access and watch this content.
+              </p>
+              <div className="flex items-center justify-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    pendingGuestActionRef.current = null;
+                    setGuestLoginPromptOpen(false);
+                  }}
+                  className="dm-row-btn min-h-[42px] px-5 rounded-full text-sm text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGuestLoginPromptOpen(false);
+                    setTvMode(false);
+                    navigate('login');
+                  }}
+                  className="dm-pill-cta min-h-[42px] px-6 rounded-full text-sm font-semibold text-white cursor-pointer"
+                >
+                  Login Now
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </ErrorBoundary>
     );
   }
@@ -2288,12 +2491,20 @@ export default function App() {
                 setAuthToken(token || null);
                 if (wl) setWatchlist(wl);
                 if (hist) setHistory(hist);
-                navigate('home');
+                const pendingAction = pendingGuestActionRef.current;
+                pendingGuestActionRef.current = null;
+                setGuestLoginPromptOpen(false);
+                if (pendingAction) {
+                  showToast(`Welcome, ${authedUser.displayName}`);
+                  setTimeout(() => pendingAction(), 60);
+                } else {
+                  navigate('home');
+                }
                 if (needsGoogleCustomUsername(authedUser) && (needsUsernameSetup || !authedUser.customUsernameSet)) {
                   setShowUsernameModal('required');
                 } else {
                   setShowUsernameModal('none');
-                  showToast(`Welcome, ${authedUser.displayName}`);
+                  if (!pendingAction) showToast(`Welcome, ${authedUser.displayName}`);
                 }
               }}
               onContinueAsGuest={() => {
@@ -2365,12 +2576,20 @@ export default function App() {
                 <Calendar className="h-3.5 w-3.5 text-[#19BDF2]" />
                 <span>Release Calendar</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setTvMode(true)}
+                className="hover:text-[#19BDF2] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Tv className="h-3.5 w-3.5 text-[#19BDF2]" />
+                <span>Android TV Mode</span>
+              </button>
               {apkInfo.available && !isNativeAndroidApp() && (
                 <a
                   href="/api/download/apk"
                   {...(apkInfo.externalRedirect
                     ? { target: '_blank', rel: 'noopener noreferrer' }
-                    : { download: `Dastaan-M-Plus-${apkInfo.version || '1.0.0'}-release.apk` })}
+                    : { download: `Dastaan-M-Plus-${apkInfo.version || 'V1.1'}-release.apk` })}
                   className="text-[#19BDF2] hover:text-[#DCEBFA] font-semibold inline-flex items-center gap-1.5"
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -2465,6 +2684,44 @@ export default function App() {
               }}
             />
           )}
+        {/* P22 Guest Playback Blocking Modal */}
+        {guestLoginPromptOpen && (
+          <div className="fixed inset-0 z-[120] bg-[#040B16]/80 backdrop-blur-md flex items-center justify-center p-4">
+            <div className="dm-card w-full max-w-sm rounded-3xl border border-[#19BDF2]/40 bg-[#0A1930]/95 p-6 space-y-4 shadow-[0_24px_64px_rgba(0,0,0,0.75)] text-center">
+              <div className="mx-auto h-12 w-12 rounded-2xl bg-[#19BDF2]/15 border border-[#19BDF2]/35 flex items-center justify-center">
+                <BrandLogo size="sm" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-base font-bold text-white">Login Required</h2>
+                <p className="text-xs text-[#C5D4E8] leading-relaxed">
+                  Login Required — Please log in to access and watch this content.
+                </p>
+              </div>
+              <div className="flex items-center justify-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    pendingGuestActionRef.current = null;
+                    setGuestLoginPromptOpen(false);
+                  }}
+                  className="dm-row-btn min-h-[40px] px-4 rounded-full text-xs font-medium text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGuestLoginPromptOpen(false);
+                    navigate('login');
+                  }}
+                  className="dm-pill-cta min-h-[40px] px-6 rounded-full text-xs font-semibold text-white cursor-pointer"
+                >
+                  Login Now
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </ErrorBoundary>
   );

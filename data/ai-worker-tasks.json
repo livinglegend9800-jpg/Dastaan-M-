@@ -1,0 +1,53 @@
+[
+  {
+    "taskId": "wt_e48fd4ec9c",
+    "idempotencyKey": "ch_check_cnt_193891c00d5644_ep_43",
+    "type": "channel_availability_check",
+    "assignedWorker": "channel_sync_worker",
+    "fromWorker": "episode_metadata_worker",
+    "dependsOnTaskId": null,
+    "priority": "high",
+    "state": "completed",
+    "progress": 100,
+    "stage": "Result: NOT AVAILABLE (YOUTUBE_API_KEY is not configured on this server; automated YouTube pl)",
+    "checkpoint": "Task created & persisted",
+    "retryCount": 0,
+    "maxRetries": 3,
+    "payload": {
+      "dramaId": "cnt_193891c00d5644",
+      "officialTitle": "Khafa",
+      "broadcaster": "Geo TV",
+      "episodeNumber": 43,
+      "officialChannelUrl": "https://harpalgeo.tv",
+      "officialPlaylistUrl": "https://www.youtube.com/playlist?list=PLHcfWAc6UzJ8",
+      "expectedAvailabilityTime": null,
+      "originalBroadcastTime": null,
+      "timezone": "Asia/Karachi",
+      "knownRuntimeSeconds": null,
+      "verificationStatus": "Unknown",
+      "evidenceCount": 0,
+      "requestedBy": "livinglegend9800@gmail.com"
+    },
+    "result": {
+      "taskId": "wt_e48fd4ec9c",
+      "dramaId": "cnt_193891c00d5644",
+      "episodeNumber": 43,
+      "sourceChecked": "https://www.youtube.com/playlist?list=PLHcfWAc6UzJ8",
+      "checkTimestamp": "2026-12-27T13:51:07.244Z",
+      "availabilityResult": "NOT AVAILABLE",
+      "observedUploadTime": null,
+      "episodeIdentityVerified": false,
+      "duplicateDetected": false,
+      "syncResult": "not_synced",
+      "youtubeApiConfigured": false,
+      "errorDetails": "YOUTUBE_API_KEY is not configured on this server; automated YouTube playlist polling is pending credentials.",
+      "nextScheduledCheck": "2026-12-27T15:51:08.128Z"
+    },
+    "error": "YOUTUBE_API_KEY is not configured on this server; automated YouTube playlist polling is pending credentials.",
+    "persistedConfirmed": true,
+    "createdAt": "2026-12-27T13:51:07.233Z",
+    "heartbeatAt": "2026-12-27T13:51:08.128Z",
+    "updatedAt": "2026-12-27T13:51:08.128Z",
+    "completedAt": "2026-12-27T13:51:07.244Z"
+  }
+]

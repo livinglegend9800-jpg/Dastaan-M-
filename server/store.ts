@@ -42,6 +42,8 @@ export interface StoredUser {
   ratings?: UserRatingItem[];
   userNotifications?: UserNotificationRecord[];
   lastActiveAt?: string;
+  lastLoginAt?: string;
+  loginCount?: number;
   lastInactivityReminderAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -66,11 +68,29 @@ export interface AppSettings {
   apkVersion: string;
   apkReleaseNotes?: string;
   apkUpdatedAt?: string;
+  minSupportedVersion?: string;
+  updatePolicy?: 'optional' | 'forced';
+  allowGuestLivePlayback?: boolean;
+  apkSha256?: string;
+  apkSizeBytes?: number;
+}
+
+export interface StoreMeta {
+  revision: number;
+  environment: 'production' | 'preview' | 'local';
+  serviceName: string;
+  projectId: string;
+  databaseId: string;
+  schemaVersion: number;
+  lastModifiedAt: string;
+  lastModifiedBy: string;
+  lastModifiedOrigin: 'production' | 'preview' | 'local' | 'sync_apply' | 'migration';
 }
 
 export interface AppStoreData {
   version: number;
   lastMigrationStatus?: string;
+  storeMeta?: StoreMeta;
   adminCredential: {
     passwordHash: string;
     claimedAt: string;
@@ -128,6 +148,47 @@ const SHADOW_STORE_GZ_PATH = path.resolve(DATA_DIR, 'dastaan-store.shadow.json.g
 const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
 const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const AUTO_SYNC_JOBS_PATH = path.resolve(DATA_DIR, 'autosync-jobs.json');
+const FIREBASE_CONFIG_PATH = path.resolve(process.cwd(), 'firebase-applet-config.json');
+
+let cachedRuntimeEnvInfo: {
+  environment: 'production' | 'preview' | 'local';
+  serviceName: string;
+  projectId: string;
+  databaseId: string;
+} | null = null;
+
+export function getRuntimeEnvironmentInfo(): {
+  environment: 'production' | 'preview' | 'local';
+  serviceName: string;
+  projectId: string;
+  databaseId: string;
+} {
+  if (cachedRuntimeEnvInfo) return cachedRuntimeEnvInfo;
+  const serviceName = String(process.env.K_SERVICE || '').trim();
+  const environment: 'production' | 'preview' | 'local' = serviceName.startsWith('ais-pre-')
+    ? 'production'
+    : serviceName.startsWith('ais-dev-')
+      ? 'preview'
+      : process.env.NODE_ENV === 'production'
+        ? 'production'
+        : 'local';
+  let projectId = '';
+  let databaseId = '';
+  try {
+    if (fs.existsSync(FIREBASE_CONFIG_PATH)) {
+      const cfg = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8')) as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+      };
+      projectId = String(cfg.projectId || '').trim();
+      databaseId = String(cfg.firestoreDatabaseId || '').trim();
+    }
+  } catch {
+    // ignore missing config
+  }
+  cachedRuntimeEnvInfo = { environment, serviceName, projectId, databaseId };
+  return cachedRuntimeEnvInfo;
+}
 
 if (
   !STORE_PATH.startsWith(DATA_DIR + path.sep) ||
@@ -202,10 +263,26 @@ export function getMediaDirPath(): string {
   return MEDIA_DIR;
 }
 
+export const APPROVED_APP_VERSION_NAME = 'V 1.1';
+
+export const DEFAULT_OLD_DRAMA_PRIORITY_POOL: string[] = [
+  'Jaan Nisar',
+  'Tere Bin',
+  'Kaffara',
+  'Nashtar',
+  'Ishq Murshid',
+  'Parizaad',
+  'Ehd-e-Wafa',
+  'Jin Ki Shadi Un Ki Shadi',
+  'Raja Rani',
+];
+
 const DEFAULT_APP_SETTINGS: AppSettings = {
   apkDownloadUrl: '',
-  apkVersion: '1.0.0',
+  apkVersion: APPROVED_APP_VERSION_NAME,
   apkReleaseNotes: '',
+  updatePolicy: 'optional',
+  allowGuestLivePlayback: true,
 };
 
 const DEFAULT_STORE: AppStoreData = {
@@ -703,14 +780,36 @@ export function saveStore(
     allowCatalogDrop?: boolean;
     skipAutoBackupHook?: boolean;
     skipEpisodesWrite?: boolean;
+    modifiedBy?: string;
+    modifiedOrigin?: StoreMeta['lastModifiedOrigin'];
+    preserveRevision?: number;
   }
 ): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
+  const envInfo = getRuntimeEnvironmentInfo();
+  const existingRev =
+    (storeCache?.data?.storeMeta?.revision ?? data.storeMeta?.revision ?? 0) || 0;
+  const nextRevision =
+    typeof options?.preserveRevision === 'number' && Number.isFinite(options.preserveRevision)
+      ? Math.max(existingRev, Math.floor(options.preserveRevision))
+      : existingRev + 1;
+  const nextMeta: StoreMeta = {
+    revision: nextRevision,
+    environment: envInfo.environment,
+    serviceName: envInfo.serviceName,
+    projectId: envInfo.projectId,
+    databaseId: envInfo.databaseId,
+    schemaVersion: CURRENT_STORE_SCHEMA_VERSION,
+    lastModifiedAt: new Date().toISOString(),
+    lastModifiedBy: options?.modifiedBy || data.storeMeta?.lastModifiedBy || 'system',
+    lastModifiedOrigin: options?.modifiedOrigin || envInfo.environment,
+  };
   const normalized: AppStoreData = {
     ...data,
     version: CURRENT_STORE_SCHEMA_VERSION,
+    storeMeta: nextMeta,
     promoPlaylistSources: Array.isArray(data.promoPlaylistSources) ? data.promoPlaylistSources : [],
   };
 

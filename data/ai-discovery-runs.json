@@ -1,0 +1,48 @@
+[
+  {
+    "runId": "disc_4358c7bce6",
+    "mode": "full_on_air",
+    "startedAt": "2026-12-27T13:51:52.196Z",
+    "completedAt": "2026-12-27T13:52:57.379Z",
+    "channelsSearched": [
+      "Geo Entertainment",
+      "ARY Digital"
+    ],
+    "providersAttempted": [
+      "gemini_google_search",
+      "tvmaze",
+      "wikipedia"
+    ],
+    "providersSucceeded": [
+      "wikipedia",
+      "tvmaze"
+    ],
+    "providersFailed": [
+      {
+        "provider": "gemini_google_search",
+        "channel": "Geo Entertainment",
+        "error": "429 You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://"
+      },
+      {
+        "provider": "gemini_google_search",
+        "channel": "ARY Digital",
+        "error": "429 You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://"
+      }
+    ],
+    "totalDiscovered": 22,
+    "verifiedOnAir": 9,
+    "offAir": 0,
+    "upcoming": 3,
+    "pendingVerification": 10,
+    "duplicatesMatched": 14,
+    "missingBroadcastSchedules": 9,
+    "incomplete": true,
+    "limitations": [
+      "Google Programmable Search API skipped (missing credentials: GOOGLE_SEARCH_API_KEY, GOOGLE_CSE_ID)",
+      "Bing Web Search API skipped (missing credentials: BING_SEARCH_API_KEY)",
+      "Brave Search API skipped (missing credentials: BRAVE_SEARCH_API_KEY)",
+      "YouTube Data API v3 skipped (missing credentials: YOUTUBE_API_KEY)",
+      "TMDB API skipped (missing credentials: TMDB_API_KEY)"
+    ]
+  }
+]

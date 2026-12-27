@@ -1,0 +1,14 @@
+{
+  "continuousMonitoringEnabled": false,
+  "intervalMinutes": 360,
+  "configuredChannels": [
+    "Geo Entertainment",
+    "ARY Digital",
+    "HUM TV",
+    "Green TV Entertainment",
+    "Green Entertainment",
+    "Geo TV"
+  ],
+  "lastRunAt": "2026-12-27T13:52:57.379Z",
+  "updatedAt": "2026-12-27T13:52:57.391Z"
+}

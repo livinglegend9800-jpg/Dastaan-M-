@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { isSmtpConfigured, sendVerificationEmail, verifySmtpConnection } from './server/email';
+import { buildPersonalizedHomeOrder } from './server/personalization';
 import {
   copyUrlToCloudflareStream,
   createCloudflareDirectUpload,
@@ -119,6 +120,92 @@ import {
   type LiveControlProposedAction,
 } from './server/liveControlAgent';
 import {
+  interpretMultilingualAiIntent,
+  loadImprovementProposals,
+  loadSpecialistWorkers,
+  runAllSpecialistWorkersAudit,
+  runSpecialistWorker,
+  updateProposalDecision,
+  type SpecialistWorkerId,
+} from './server/aiOrchestrator';
+import {
+  getDurableJobById,
+  loadDurableJobs,
+  startDurableJob,
+} from './server/durableJobs';
+import {
+  addKnowledgeEntry,
+  createCustomWorker,
+  decideCommandApproval,
+  executeMasterCommandPipeline,
+  getAiCommandCenterDashboard,
+  getOffAirProgressSnapshot,
+  listAllManagedWorkers,
+  loadKnowledgeStore,
+  updateOffAirDramaProgress,
+  updateWorkerControl,
+} from './server/aiCommandEngine';
+import {
+  auditTimerIntegrity,
+  controlDramaTimer,
+  ensureAllOnAirTimerRecords,
+  getFullTimerDashboardSummary,
+  MASTER_AI_TOOL_REGISTRY,
+  researchSingleDramaTimerWithGemini,
+  updateDramaTimerManual,
+  type TimerVerificationStatus,
+} from './server/dramaTimers';
+import {
+  getSearchProvidersStatus,
+  loadDiscoveredDramas,
+  loadDiscoveryConfig,
+  loadDiscoveryRuns,
+  loadEvidenceStore,
+  runMultiProviderDiscovery,
+  saveDiscoveryConfig,
+} from './server/multiSearchEngine';
+import {
+  applyApprovedOffAirNightlySchedule,
+  applyDiscoveredDramaToCatalog,
+  buildApprovedOffAirNightlySchedule,
+  cancelWorkerTask,
+  executeChannelAvailabilityCheck,
+  getRealSystemHealthMatrix,
+  handoffTimerToChannelWorker,
+  loadSystemEvents,
+  loadWorkerTasks,
+  retryWorkerTask,
+} from './server/workerOrchestrationBus';
+import {
+  auditCatalogDurations,
+  validateScheduleSecondAccurate,
+} from './server/liveScheduleMath';
+import {
+  listAllProviderMetrics,
+  resetProviderCircuit,
+} from './server/aiResilience';
+import {
+  getAiProvidersStatus,
+  loadAiRoutingConfig,
+  saveAiRoutingConfig,
+} from './server/aiProviderManager';
+import {
+  getEpisodeDurationIntelligenceSummary,
+  parseIso8601DurationToSeconds,
+  formatSecondsReadable,
+  verifyAndSaveEpisodeDurations,
+} from './server/episodeDurationEngine';
+import {
+  addDateSpecificOverride,
+  applyAuthoritativeSchedulePlan,
+  generateAuthoritativeSchedule,
+  getOldDramaRotationStatus,
+  loadSchedulerGovernance,
+  repairScheduleForEpisodeRuntimeChange,
+  setSecondExcludedOldDrama,
+  type ScheduleBlockId,
+} from './server/authoritativeScheduler';
+import {
   createSoftRouteLimiter,
   getRateLimitDiagnosticsSnapshot,
   rateLimitTelemetryMiddleware,
@@ -192,7 +279,10 @@ import {
   verifySessionToken,
 } from './server/security';
 import {
+  APPROVED_APP_VERSION_NAME,
   AppStoreData,
+  DEFAULT_OLD_DRAMA_PRIORITY_POOL,
+  getRuntimeEnvironmentInfo,
   getStoreFileStats,
   loadAutoSyncJobs,
   loadStore,
@@ -1545,9 +1635,12 @@ async function startServer() {
       tmdbApiConfigured: Boolean(cleanEnvSecret(process.env.TMDB_API_KEY)),
       apkAvailable: Boolean(apkPath || externalApkUrl),
       apkExternalRedirect: Boolean(!apkPath && externalApkUrl),
-      apkVersion: store.appSettings?.apkVersion || manifest?.version || '1.0.0',
+      apkVersion: store.appSettings?.apkVersion || manifest?.version || APPROVED_APP_VERSION_NAME,
       apkSizeBytes: apkPath ? fs.statSync(apkPath).size : 0,
       apkBuiltAt: manifest?.builtAt || store.appSettings?.apkUpdatedAt,
+      allowGuestLivePlayback: store.appSettings?.allowGuestLivePlayback !== false,
+      updatePolicy: store.appSettings?.updatePolicy || 'optional',
+      minSupportedVersion: store.appSettings?.minSupportedVersion || APPROVED_APP_VERSION_NAME,
     });
   });
 
@@ -1557,12 +1650,12 @@ async function startServer() {
     const manifest = readApkManifest();
     const apkPath = resolveApkPath();
     if (apkPath) {
-      const rawVer = (store.appSettings?.apkVersion || manifest?.version || '1.0.0')
+      const rawVer = (store.appSettings?.apkVersion || manifest?.version || APPROVED_APP_VERSION_NAME)
         .replace(/[^0-9A-Za-z._-]/g, '');
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="Dastaan-M-Plus-v${rawVer || '1.0.0'}-release.apk"`
+        `attachment; filename="Dastaan-M-Plus-${rawVer || 'V1.1'}-release.apk"`
       );
       res.setHeader('Cache-Control', 'no-cache');
       return res.sendFile(apkPath);
@@ -2405,10 +2498,216 @@ async function startServer() {
 
   app.get('/api/catalog/version', (_req, res) => {
     const store = loadStoreReadOnly();
+    const sig = computeCatalogSignature(store);
+    const envInfo = getRuntimeEnvironmentInfo();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       catalogVersion: liveCatalogVersion,
-      signature: computeCatalogSignature(store),
+      version: liveCatalogVersion,
+      signature: sig,
+      catalogSignature: sig,
+      revision: store.storeMeta?.revision ?? 0,
+      schemaVersion: store.storeMeta?.schemaVersion ?? store.version,
+      environment: envInfo.environment,
+      projectId: envInfo.projectId,
+      databaseId: envInfo.databaseId,
+      lastModifiedAt: store.storeMeta?.lastModifiedAt || null,
+      lastModifiedOrigin: store.storeMeta?.lastModifiedOrigin || envInfo.environment,
     });
+  });
+
+  // Authoritative backend identity & sync status (non-sensitive; used by Owner panel & diagnostics)
+  app.get('/api/sync/status', (_req, res) => {
+    const store = loadStoreReadOnly();
+    const envInfo = getRuntimeEnvironmentInfo();
+    const sig = computeCatalogSignature(store);
+    const rl = getRateLimitDiagnosticsSnapshot();
+    const dramaCount = store.content.filter((c) => c.type === 'drama').length;
+    const movieCount = store.content.filter((c) => c.type === 'movie').length;
+    const ostCount = store.content.filter((c) => c.type === 'ost').length;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      environment: envInfo.environment,
+      serviceName: envInfo.serviceName || null,
+      projectId: envInfo.projectId,
+      databaseId: envInfo.databaseId,
+      revision: store.storeMeta?.revision ?? 0,
+      schemaVersion: store.storeMeta?.schemaVersion ?? store.version,
+      catalogVersion: liveCatalogVersion,
+      signature: sig,
+      lastModifiedAt: store.storeMeta?.lastModifiedAt || null,
+      lastModifiedBy: store.storeMeta?.lastModifiedBy || null,
+      lastModifiedOrigin: store.storeMeta?.lastModifiedOrigin || envInfo.environment,
+      counts: {
+        content: store.content.length,
+        dramas: dramaCount,
+        movies: movieCount,
+        osts: ostCount,
+        episodes: store.episodes.length,
+        promos: store.promos.length,
+        channels: store.channels.length,
+        banners: store.bannerDramaIds.length,
+        users: store.users.length,
+      },
+      rateLimitSummary: {
+        total429s: rl.rateLimited429Count ?? 0,
+        windowMinutes: Math.max(1, Math.round((rl.uptimeSeconds ?? 0) / 60)),
+      },
+      syncArchitectureNote:
+        'Owner catalog changes replicate live to all tabs, users, and AI Studio Preview via shared Firestore live overlay. Application code/UI changes still require republishing.',
+    });
+  });
+
+  // Owner-only authoritative snapshot export with SHA-256 checksum & revision metadata
+  app.post('/api/admin/sync/export-snapshot', requireAdmin, (req: AuthedRequest, res) => {
+    const store = loadStoreReadOnly();
+    const envInfo = getRuntimeEnvironmentInfo();
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      exportedBy: req.adminSession!.email,
+      sourceEnvironment: envInfo.environment,
+      serviceName: envInfo.serviceName || null,
+      projectId: envInfo.projectId,
+      databaseId: envInfo.databaseId,
+      revision: store.storeMeta?.revision ?? 0,
+      schemaVersion: store.storeMeta?.schemaVersion ?? store.version,
+      store: {
+        ...store,
+        // Never leak server-only API secrets in exported sync snapshots
+        sourceSecrets: undefined,
+      },
+    };
+    const serialized = JSON.stringify(payload);
+    const sha256 = crypto.createHash('sha256').update(serialized).digest('hex');
+    const includeFull = Boolean(req.body?.includeFull);
+    if (!includeFull) {
+      res.json({
+        ok: true,
+        sha256,
+        sizeBytes: Buffer.byteLength(serialized, 'utf8'),
+        revision: payload.revision,
+        environment: envInfo.environment,
+        projectId: envInfo.projectId,
+        databaseId: envInfo.databaseId,
+        counts: {
+          content: store.content.length,
+          episodes: store.episodes.length,
+          promos: store.promos.length,
+          channels: store.channels.length,
+          banners: store.bannerDramaIds.length,
+        },
+      });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('X-Dastaan-Snapshot-Sha256', sha256);
+    res.send(serialized);
+  });
+
+  // Owner-only conflict-guarded authoritative snapshot apply (blocks stale Preview overwriting newer Production)
+  app.post('/api/admin/sync/apply-authoritative', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const incomingRaw = req.body?.store;
+      const incomingRevision =
+        typeof req.body?.revision === 'number' && Number.isFinite(req.body.revision)
+          ? Math.floor(req.body.revision)
+          : 0;
+      const sourceOrigin =
+        req.body?.sourceEnvironment === 'production' || req.body?.sourceEnvironment === 'preview'
+          ? req.body.sourceEnvironment
+          : 'sync_apply';
+      const force = Boolean(req.body?.force);
+
+      const checked = validateStoreStructure(incomingRaw);
+      if (!checked.ok || !checked.data) {
+        res.status(400).json({
+          ok: false,
+          error: `Invalid authoritative snapshot: ${checked.errors.join(' ')}`,
+        });
+        return;
+      }
+
+      const currentReadOnly = loadStoreReadOnly();
+      const currentRevision = currentReadOnly.storeMeta?.revision ?? 0;
+
+      if (!force && incomingRevision > 0 && currentRevision > 0 && incomingRevision < currentRevision) {
+        res.status(409).json({
+          ok: false,
+          conflict: true,
+          currentRevision,
+          incomingRevision,
+          error: `Rejected stale snapshot (incoming rev ${incomingRevision} < current rev ${currentRevision}) to prevent overwriting newer data.`,
+        });
+        return;
+      }
+
+      const envInfo = getRuntimeEnvironmentInfo();
+      const safetyBackup = await ensureVerifiedPreOperationBackup('pre_restore');
+
+      await withStoreLock(() => {
+        const live = loadStore();
+        // Preserve server-only secrets & admin credential if snapshot omitted them
+        const merged: AppStoreData = {
+          ...checked.data!,
+          sourceSecrets: live.sourceSecrets,
+          adminCredential: checked.data!.adminCredential || live.adminCredential,
+        };
+        addAuditLog(
+          merged,
+          req.adminSession!.email,
+          'sync_apply_authoritative',
+          'system',
+          `rev_${incomingRevision || live.storeMeta?.revision || 0}`,
+          `Authoritative Sync (${sourceOrigin} -> ${envInfo.environment})`,
+          `Applied authoritative snapshot (${merged.content.length} titles, ${merged.episodes.length} episodes). Pre-sync backup: ${safetyBackup.fileName}.`
+        );
+        saveStore(merged, {
+          allowCatalogDrop: force,
+          modifiedBy: req.adminSession!.email,
+          modifiedOrigin: sourceOrigin,
+          preserveRevision: Math.max(currentRevision + 1, incomingRevision),
+        });
+      });
+
+      invalidateEpisodeIndex();
+      broadcastCatalogUpdate('sync_apply_authoritative');
+      res.json({
+        ok: true,
+        appliedAt: new Date().toISOString(),
+        backupFile: safetyBackup.fileName,
+        revision: Math.max(currentRevision + 1, incomingRevision),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to apply authoritative snapshot.',
+      });
+    }
+  });
+
+  // Per-User Personalized Smart Shuffle (Sections 18 & 19)
+  // Keyed strictly by authenticated UID (or isolated client visitorId); NEVER leaks another user's watch history;
+  // NEVER shuffles main Home page banners (banners remain Owner-controlled).
+  app.get('/api/catalog/personalized-home', async (req: AuthedRequest, res) => {
+    const store = loadStoreReadOnly();
+    const authUser = await resolveUserAuth(req).catch(() => null);
+    const storedUser = authUser ? store.users.find((u) => u.uid === authUser.uid) : undefined;
+    const visitorId =
+      typeof req.query.visitorId === 'string' && req.query.visitorId.trim()
+        ? req.query.visitorId.trim().slice(0, 80)
+        : String(req.headers['x-visitor-id'] || '').trim().slice(0, 80) || 'default';
+    const rotationMinutes = Math.min(
+      1440,
+      Math.max(5, Number(req.query.rotationMinutes) || Number((store.appSettings as { smartShuffleMinutes?: number } | undefined)?.smartShuffleMinutes) || 60)
+    );
+    const payload = buildPersonalizedHomeOrder(store, {
+      user: storedUser,
+      visitorId,
+      rotationMinutes,
+    });
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json(payload);
   });
 
   // Paginated Episodes endpoint (supports 17,000+ episodes smoothly without blocking initial catalog)
@@ -3015,6 +3314,13 @@ async function startServer() {
       });
     }
 
+    const nowLoginIso = new Date().toISOString();
+    user.loginCount = (user.loginCount || 0) + 1;
+    user.lastLoginAt = nowLoginIso;
+    user.lastActiveAt = nowLoginIso;
+    user.updatedAt = nowLoginIso;
+    saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
+
     const isOwner = isAuthorizedOwnerEmail(user.email, true);
     const token = signSessionToken({ sub: user.uid, email: user.email, role: 'user' });
     setSessionCookie(req, res, 'dm_user_session', token, 60 * 60 * 24 * 7);
@@ -3192,10 +3498,12 @@ async function startServer() {
         user.customUsernameSet = true;
         dirty = true;
       }
-      if (dirty) {
-        user.updatedAt = new Date().toISOString();
-        saveStore(store);
-      }
+      const nowLoginIso = new Date().toISOString();
+      user.loginCount = (user.loginCount || 0) + 1;
+      user.lastLoginAt = nowLoginIso;
+      user.lastActiveAt = nowLoginIso;
+      user.updatedAt = nowLoginIso;
+      saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
       return user;
     });
 
@@ -3876,36 +4184,82 @@ async function startServer() {
     }
   });
 
-  // Public DASTAAN M+ LIVE digital TV channel state (full-duration playback; advances only on natural end)
+  // Public DASTAAN M+ LIVE digital TV channel state.
+  // CRITICAL ISOLATION RULE (P18): Public viewer playback failures or arbitrary skip flags
+  // MUST NEVER skip or advance the central LIVE broadcast for all viewers.
+  const isolatedLiveClientErrors: Array<{
+    timestamp: string;
+    episodeId: string;
+    reason: string;
+    ipHash: string;
+  }> = [];
+
+  app.post('/api/live-broadcast/report-client-error', (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const episodeId = typeof body.episodeId === 'string' ? body.episodeId.trim().slice(0, 120) : 'unknown';
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 220) : 'viewer_playback_error';
+    const ipHash = String(req.ip || 'unknown').slice(-8);
+    isolatedLiveClientErrors.unshift({
+      timestamp: new Date().toISOString(),
+      episodeId,
+      reason,
+      ipHash,
+    });
+    if (isolatedLiveClientErrors.length > 50) isolatedLiveClientErrors.length = 50;
+    recordLiveAgentExternalEvent(
+      'alert',
+      'warning',
+      `Isolated viewer playback error on ${episodeId} (central LIVE schedule preserved)`,
+      reason
+    );
+    return res.json({
+      ok: true,
+      isolated: true,
+      globalBroadcastSkipped: false,
+      message: 'Playback issue logged locally for diagnostics without skipping the central LIVE broadcast.',
+    });
+  });
+
   app.get('/api/live-broadcast/now', async (req, res) => {
     const advance = String(req.query.advance || '') === '1';
-    const forceSkipCurrent = String(req.query.skip || '') === '1';
     const finishedEpisodeId =
       typeof req.query.finishedEpisodeId === 'string' ? req.query.finishedEpisodeId.trim() : undefined;
-    const failedEpisodeId =
-      typeof req.query.failedEpisodeId === 'string' ? req.query.failedEpisodeId.trim() : undefined;
-    const failureReason =
-      typeof req.query.failureReason === 'string' ? req.query.failureReason.trim().slice(0, 220) : undefined;
+    const ignoredClientFailure =
+      String(req.query.skip || '') === '1' ||
+      (typeof req.query.failedEpisodeId === 'string' && req.query.failedEpisodeId.trim().length > 0);
 
-    if (advance || forceSkipCurrent || failedEpisodeId) {
+    // Log ignored client skip attempts safely without disturbing central LIVE broadcast
+    if (ignoredClientFailure) {
+      const reason =
+        typeof req.query.failureReason === 'string'
+          ? req.query.failureReason.trim().slice(0, 220)
+          : 'viewer_client_failure_ignored';
+      const epId =
+        typeof req.query.failedEpisodeId === 'string' ? req.query.failedEpisodeId.trim().slice(0, 120) : 'unknown';
+      isolatedLiveClientErrors.unshift({
+        timestamp: new Date().toISOString(),
+        episodeId: epId,
+        reason,
+        ipHash: String(req.ip || 'unknown').slice(-8),
+      });
+      if (isolatedLiveClientErrors.length > 50) isolatedLiveClientErrors.length = 50;
+    }
+
+    // Only allow natural episode completion to advance when finishedEpisodeId matches the active episode
+    if (advance && finishedEpisodeId && !ignoredClientFailure) {
       const result = await withStoreLock(() => {
         const store = loadStore();
         ensureDastaanLiveChannel(store);
         const resolved = resolveCurrentLiveBroadcast(store, {
-          advance,
+          advance: true,
           finishedEpisodeId,
-          failedEpisodeId,
-          failureReason,
-          forceSkipCurrent,
         });
         if (resolved.mutated) {
           saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
           recordLiveAgentExternalEvent(
-            failedEpisodeId ? 'recovery' : 'advance',
-            failedEpisodeId ? 'warning' : 'ok',
-            failedEpisodeId
-              ? `Skipped failed episode (${failureReason || 'playback error'}) → Now airing ${resolved.response.current ? `${resolved.response.current.dramaTitle} Ep ${resolved.response.current.episodeNumber}` : 'standby'}`
-              : `Broadcast advanced → Now airing ${resolved.response.current ? `${resolved.response.current.dramaTitle} Ep ${resolved.response.current.episodeNumber}` : 'standby'}`,
+            'advance',
+            'ok',
+            `Broadcast advanced naturally → Now airing ${resolved.response.current ? `${resolved.response.current.dramaTitle} Ep ${resolved.response.current.episodeNumber}` : 'standby'}`,
             `Reason: ${resolved.response.reason}`
           );
         }
@@ -3926,7 +4280,931 @@ async function startServer() {
         }
       });
     }
-    res.json(resolved.response);
+    // Backend guest LIVE playback gate (Section 11.4): keep public listings visible,
+    // only gate the stream source URL when Owner sets allowGuestLivePlayback = false.
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const userCookie = typeof req.headers.cookie === 'string'
+      ? req.headers.cookie.match(/(?:^|;\s*)dm_(?:user|admin)_session=([^;]+)/)?.[1]
+      : undefined;
+    const candidateToken = bearerToken || (userCookie ? decodeURIComponent(userCookie) : '');
+    const callerAuthenticated = Boolean(candidateToken && verifySessionToken(candidateToken));
+    const allowGuestLive = store.appSettings?.allowGuestLivePlayback !== false;
+    const gatedResponse =
+      !allowGuestLive && !callerAuthenticated && resolved.response.current
+        ? {
+            ...resolved.response,
+            loginRequiredForPlayback: true,
+            current: {
+              ...resolved.response.current,
+              source: {
+                kind: 'none' as const,
+                url: '',
+                availableQualities: [],
+                subtitles: [],
+                audioTracks: [],
+              },
+            },
+          }
+        : {
+            ...resolved.response,
+            loginRequiredForPlayback: false,
+          };
+
+    res.json({
+      ...gatedResponse,
+      ...(ignoredClientFailure ? { isolatedClientError: true, globalBroadcastSkipped: false } : {}),
+    });
+  });
+
+  // Owner-only AI Command Center, Workers Control Center CRUD, Knowledge Store,
+  // Second-Accurate Duration/Schedule Validation, Off-Air Progress & User Analytics APIs
+  app.get('/api/admin/ai/command-center', requireAdmin, (_req, res) => {
+    res.json(getAiCommandCenterDashboard());
+  });
+
+  app.post('/api/admin/ai/command-center/execute', requireAdmin, async (req: AuthedRequest, res) => {
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 600) : '';
+    const targetWorkerId = typeof req.body?.targetWorkerId === 'string' ? req.body.targetWorkerId.trim() : undefined;
+    if (!message) {
+      return res.status(400).json({ ok: false, error: 'Please provide an instruction.' });
+    }
+    try {
+      const outcome = await executeMasterCommandPipeline({
+        message,
+        actorEmail: req.adminSession!.email,
+        targetWorkerId: targetWorkerId || undefined,
+      });
+      await withStoreLock(() => {
+        const store = loadStore();
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'ai_command_execute',
+          'system',
+          outcome.entry.taskId,
+          outcome.entry.intent,
+          `Executed AI command (${outcome.entry.language}): ${message.slice(0, 120)}`
+        );
+        saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
+      });
+      return res.status(outcome.job ? 202 : 200).json({ ok: true, ...outcome });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Command execution failed.',
+      });
+    }
+  });
+
+  app.post('/api/admin/ai/command-center/commands/:taskId/decision', requireAdmin, (req: AuthedRequest, res) => {
+    const taskId = String(req.params.taskId || '').trim();
+    const decision = String(req.body?.decision || '');
+    if (decision !== 'approved' && decision !== 'dismissed') {
+      return res.status(400).json({ ok: false, error: 'Decision must be "approved" or "dismissed".' });
+    }
+    const updated = decideCommandApproval(taskId, decision, req.adminSession!.email);
+    if (!updated) return res.status(404).json({ ok: false, error: 'Command task not found.' });
+    return res.json({ ok: true, entry: updated });
+  });
+
+  // Owner-only Drama Timers, Grounded Gemini Research & Typed Tool Registry APIs
+  app.get('/api/admin/ai/timers', requireAdmin, (_req, res) => {
+    res.json(getFullTimerDashboardSummary());
+  });
+
+  app.get('/api/admin/ai/timers/audit', requireAdmin, (_req, res) => {
+    res.json({ ok: true, ...auditTimerIntegrity() });
+  });
+
+  app.get('/api/admin/ai/tools', requireAdmin, (_req, res) => {
+    res.json({ ok: true, tools: MASTER_AI_TOOL_REGISTRY });
+  });
+
+  // Real 8-Service System Health Matrix (never shows green when unavailable)
+  app.get('/api/admin/ai/system-health', requireAdmin, (_req, res) => {
+    res.json({ ok: true, ...getRealSystemHealthMatrix() });
+  });
+
+  // Multi-Provider Search Status, Discovery, Evidence & Continuous Monitoring Config
+  app.get('/api/admin/ai/providers', requireAdmin, (_req, res) => {
+    res.json({
+      ok: true,
+      providers: getSearchProvidersStatus(),
+      aiProviders: getAiProvidersStatus(),
+      routingConfig: loadAiRoutingConfig(),
+      resilience: listAllProviderMetrics(),
+    });
+  });
+
+  app.get('/api/admin/ai/model-providers', requireAdmin, (_req, res) => {
+    res.json({
+      ok: true,
+      aiProviders: getAiProvidersStatus(),
+      routingConfig: loadAiRoutingConfig(),
+      resilience: listAllProviderMetrics(),
+    });
+  });
+
+  app.put('/api/admin/ai/model-providers/routing', requireAdmin, (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const updated = saveAiRoutingConfig(body);
+    res.json({ ok: true, routingConfig: updated, aiProviders: getAiProvidersStatus() });
+  });
+
+  app.post('/api/admin/ai/resilience/:providerId/reset', requireAdmin, (req, res) => {
+    const providerId = String(req.params.providerId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60);
+    if (!providerId) return res.status(400).json({ ok: false, error: 'Invalid providerId' });
+    const metrics = resetProviderCircuit(providerId);
+    return res.json({ ok: true, metrics });
+  });
+
+  // Episode Duration Intelligence (exact ISO 8601 + official YouTube Data API v3)
+  app.get('/api/admin/ai/durations/summary', requireAdmin, (_req, res) => {
+    res.json({ ok: true, ...getEpisodeDurationIntelligenceSummary() });
+  });
+
+  app.post('/api/admin/ai/durations/verify', requireAdmin, async (req, res) => {
+    const contentId = typeof req.body?.contentId === 'string' ? req.body.contentId.trim() : undefined;
+    const episodeIds = Array.isArray(req.body?.episodeIds)
+      ? req.body.episodeIds.map((id: unknown) => String(id).trim()).filter(Boolean)
+      : undefined;
+    const limit = typeof req.body?.limit === 'number' ? Math.max(1, Math.min(200, Math.floor(req.body.limit))) : 50;
+    const out = await verifyAndSaveEpisodeDurations({ contentId, episodeIds, limit });
+    res.json(out);
+  });
+
+  app.post('/api/admin/ai/durations/parse-iso', requireAdmin, (req, res) => {
+    const iso = typeof req.body?.iso === 'string' ? req.body.iso : '';
+    const seconds = parseIso8601DurationToSeconds(iso);
+    res.json({ ok: seconds !== null, iso, seconds, readable: formatSecondsReadable(seconds) });
+  });
+
+  // 8-Drama Old Drama Rotation Governance (Khuda Aur Mohabbat removed; never guesses 2nd exclusion)
+  app.get('/api/admin/ai/rotation', requireAdmin, (_req, res) => {
+    res.json({ ok: true, ...getOldDramaRotationStatus() });
+  });
+
+  app.put('/api/admin/ai/rotation/second-exclusion', requireAdmin, (req: AuthedRequest, res) => {
+    const title = req.body?.title === null ? null : typeof req.body?.title === 'string' ? req.body.title : '';
+    const result = setSecondExcludedOldDrama(title, req.adminSession!.email);
+    if (!result.ok) return res.status(400).json(result);
+    return res.json({ ...result, status: getOldDramaRotationStatus() });
+  });
+
+  app.post('/api/admin/ai/rotation/override', requireAdmin, (req: AuthedRequest, res) => {
+    const date = typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date) ? req.body.date : '';
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 260) : '';
+    const kind =
+      req.body?.kind === 'extra_episode' ||
+      req.body?.kind === 'replace_drama' ||
+      req.body?.kind === 'insert_movie' ||
+      req.body?.kind === 'specific_episode'
+        ? req.body.kind
+        : 'custom_note';
+    if (!date || !note) {
+      return res.status(400).json({ ok: false, error: 'Valid YYYY-MM-DD date and override note are required.' });
+    }
+    const entry = addDateSpecificOverride({
+      date,
+      kind,
+      contentId: typeof req.body?.contentId === 'string' ? req.body.contentId : undefined,
+      dramaTitle: typeof req.body?.dramaTitle === 'string' ? req.body.dramaTitle : undefined,
+      episodeNumber: typeof req.body?.episodeNumber === 'number' ? req.body.episodeNumber : undefined,
+      maxDailyEpisodesOverride:
+        typeof req.body?.maxDailyEpisodesOverride === 'number' && req.body.maxDailyEpisodesOverride >= 1
+          ? Math.min(6, Math.floor(req.body.maxDailyEpisodesOverride))
+          : undefined,
+      note,
+      createdBy: req.adminSession!.email,
+    });
+    return res.json({ ok: true, override: entry, governance: loadSchedulerGovernance() });
+  });
+
+  // Authoritative Daily Scheduler (same engine for manual, NL commands, movie insertion & auto)
+  app.post('/api/admin/ai/authoritative-schedule/preview', requireAdmin, (req, res) => {
+    const date = typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date) ? req.body.date : undefined;
+    const insertOneMovie = Boolean(req.body?.insertOneMovie);
+    const requestedMovieTitle = typeof req.body?.requestedMovieTitle === 'string' ? req.body.requestedMovieTitle : null;
+    const requestedDramaTitles = Array.isArray(req.body?.requestedDramaTitles)
+      ? req.body.requestedDramaTitles.map((t: unknown) => String(t).trim()).filter(Boolean)
+      : undefined;
+    const includeBlocks = Array.isArray(req.body?.includeBlocks)
+      ? (req.body.includeBlocks as ScheduleBlockId[])
+      : undefined;
+    const plan = generateAuthoritativeSchedule({
+      date,
+      includeBlocks,
+      insertOneMovie,
+      requestedMovieTitle,
+      requestedDramaTitles,
+    });
+    res.json(plan);
+  });
+
+  app.post('/api/admin/ai/authoritative-schedule/apply', requireAdmin, async (req: AuthedRequest, res) => {
+    const date = typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date) ? req.body.date : undefined;
+    const insertOneMovie = Boolean(req.body?.insertOneMovie);
+    const requestedMovieTitle = typeof req.body?.requestedMovieTitle === 'string' ? req.body.requestedMovieTitle : null;
+    const replaceDate = Boolean(req.body?.replaceDate);
+    const plan = generateAuthoritativeSchedule({ date, insertOneMovie, requestedMovieTitle });
+    const applied = await applyAuthoritativeSchedulePlan(plan, req.adminSession!.email, { replaceDate });
+    if (!applied.ok) return res.status(400).json({ ...applied, plan });
+    return res.json({ ...applied, plan });
+  });
+
+  app.post('/api/admin/ai/authoritative-schedule/repair-runtime', requireAdmin, async (req: AuthedRequest, res) => {
+    const episodeId = typeof req.body?.episodeId === 'string' ? req.body.episodeId.trim() : '';
+    const newDurationSeconds = Number(req.body?.newDurationSeconds);
+    if (!episodeId || !Number.isFinite(newDurationSeconds) || newDurationSeconds <= 0) {
+      return res.status(400).json({ ok: false, error: 'Valid episodeId and positive newDurationSeconds are required.' });
+    }
+    const result = await repairScheduleForEpisodeRuntimeChange({
+      episodeId,
+      newDurationSeconds,
+      actorEmail: req.adminSession!.email,
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get('/api/admin/ai/discovery', requireAdmin, (_req, res) => {
+    res.json({
+      ok: true,
+      items: loadDiscoveredDramas(),
+      runs: loadDiscoveryRuns().slice(0, 20),
+      config: loadDiscoveryConfig(),
+      providers: getSearchProvidersStatus(),
+    });
+  });
+
+  app.post('/api/admin/ai/discovery/run', requireAdmin, async (req: AuthedRequest, res) => {
+    const mode =
+      req.body?.mode === 'upcoming' || req.body?.mode === 'channel_refresh'
+        ? (req.body.mode as 'upcoming' | 'channel_refresh')
+        : 'full_on_air';
+    const channels = Array.isArray(req.body?.channels)
+      ? req.body.channels.map((c: unknown) => String(c).trim()).filter(Boolean)
+      : undefined;
+
+    const job = startDurableJob({
+      type: 'ai_audit',
+      label: `Discovery: ${mode === 'upcoming' ? 'Upcoming Dramas' : 'All Channels On-Air'}`,
+      actorEmail: req.adminSession!.email,
+      idempotencyKey: `discovery_run_${mode}`,
+      runner: async ({ updateProgress }) => {
+        const result = await runMultiProviderDiscovery({
+          mode,
+          channels,
+          onProgress: (pct, msg) => updateProgress(pct, msg),
+        });
+        return {
+          summary: `Discovered ${result.report.totalDiscovered} drama(s) across ${result.report.channelsSearched.length} channel(s): ${result.report.verifiedOnAir} ON-AIR, ${result.report.upcoming} UPCOMING, ${result.report.pendingVerification} pending (${result.report.providersFailed.length} provider failure(s)).`,
+          data: result.report as unknown as Record<string, unknown>,
+        };
+      },
+    });
+    return res.status(202).json({ ok: true, job });
+  });
+
+  app.post('/api/admin/ai/discovery/items/:id/promote', requireAdmin, async (req: AuthedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const rawTarget = String(req.body?.targetStatus || 'ON-AIR').toUpperCase();
+    const targetStatus: 'ON-AIR' | 'UPCOMING' | 'OFF-AIR' =
+      rawTarget === 'UPCOMING' ? 'UPCOMING' : rawTarget === 'OFF-AIR' ? 'OFF-AIR' : 'ON-AIR';
+    const result = await applyDiscoveredDramaToCatalog(id, targetStatus, req.adminSession!.email);
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, error: result.error || 'Could not update drama status.' });
+    }
+    return res.json(result);
+  });
+
+  app.get('/api/admin/ai/discovery/config', requireAdmin, (_req, res) => {
+    res.json({ ok: true, config: loadDiscoveryConfig() });
+  });
+
+  app.put('/api/admin/ai/discovery/config', requireAdmin, (req: AuthedRequest, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const updated = saveDiscoveryConfig({
+      continuousMonitoringEnabled:
+        typeof body.continuousMonitoringEnabled === 'boolean' ? body.continuousMonitoringEnabled : undefined,
+      intervalMinutes: typeof body.intervalMinutes === 'number' ? body.intervalMinutes : undefined,
+      configuredChannels: Array.isArray(body.configuredChannels)
+        ? body.configuredChannels.map((c) => String(c))
+        : undefined,
+    });
+    res.json({ ok: true, config: updated });
+  });
+
+  app.get('/api/admin/ai/evidence', requireAdmin, (_req, res) => {
+    res.json({ ok: true, evidence: loadEvidenceStore().slice(0, 200) });
+  });
+
+  // Persistent Worker Task Queue & Event Bus
+  app.get('/api/admin/ai/tasks', requireAdmin, (_req, res) => {
+    res.json({
+      ok: true,
+      tasks: loadWorkerTasks().slice(0, 120),
+      events: loadSystemEvents().slice(0, 120),
+    });
+  });
+
+  app.get('/api/admin/ai/events', requireAdmin, (_req, res) => {
+    res.json({ ok: true, events: loadSystemEvents().slice(0, 150) });
+  });
+
+  app.post('/api/admin/ai/tasks/:taskId/retry', requireAdmin, (req: AuthedRequest, res) => {
+    const updated = retryWorkerTask(String(req.params.taskId || '').trim());
+    if (!updated) return res.status(404).json({ ok: false, error: 'Task not found.' });
+    res.json({ ok: true, task: updated });
+  });
+
+  app.post('/api/admin/ai/tasks/:taskId/cancel', requireAdmin, (req: AuthedRequest, res) => {
+    const updated = cancelWorkerTask(String(req.params.taskId || '').trim());
+    if (!updated) return res.status(404).json({ ok: false, error: 'Task not found.' });
+    res.json({ ok: true, task: updated });
+  });
+
+  // Episode Timer Control & Episode → Channel Worker Handoff
+  app.post('/api/admin/ai/timers/:dramaId/handoff-channel', requireAdmin, (req: AuthedRequest, res) => {
+    const dramaId = String(req.params.dramaId || '').trim();
+    try {
+      const handoff = handoffTimerToChannelWorker(dramaId, req.adminSession!.email);
+      return res.json({ ok: true, ...handoff });
+    } catch (err) {
+      return res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'Handoff failed.' });
+    }
+  });
+
+  app.post('/api/admin/ai/timers/:dramaId/control', requireAdmin, (req: AuthedRequest, res) => {
+    const dramaId = String(req.params.dramaId || '').trim();
+    const action = String(req.body?.action || '');
+    if (action !== 'pause' && action !== 'resume' && action !== 'cancel' && action !== 'retry') {
+      return res.status(400).json({ ok: false, error: 'action must be pause, resume, cancel, or retry.' });
+    }
+    const timer = controlDramaTimer(dramaId, action, req.adminSession!.email);
+    if (!timer) return res.status(404).json({ ok: false, error: 'Timer not found.' });
+    return res.json({ ok: true, timer });
+  });
+
+  app.post('/api/admin/ai/channel-tasks/:taskId/execute', requireAdmin, async (req: AuthedRequest, res) => {
+    const taskId = String(req.params.taskId || '').trim();
+    try {
+      const result = await executeChannelAvailabilityCheck(taskId, req.adminSession!.email);
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      return res.status(404).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Channel availability check failed.',
+      });
+    }
+  });
+
+  // Exact Priority 11 Approved 10-Drama Off-Air Scheduler (8:00 PM – 7:00 AM PKT)
+  app.get('/api/admin/ai/off-air-schedule/preview', requireAdmin, (req, res) => {
+    const startDate = typeof req.query.date === 'string' ? req.query.date.trim() : undefined;
+    const estMin = Number(req.query.estimatedFallbackMinutes || 0);
+    const estSec = Number.isFinite(estMin) && estMin > 0 ? Math.round(estMin * 60) : null;
+    res.json(buildApprovedOffAirNightlySchedule({ startDate, estimatedFallbackSeconds: estSec }));
+  });
+
+  app.post('/api/admin/ai/off-air-schedule/apply', requireAdmin, async (req: AuthedRequest, res) => {
+    const startDate = typeof req.body?.date === 'string' ? req.body.date.trim() : undefined;
+    const estMin = Number(req.body?.estimatedFallbackMinutes || 0);
+    const estSec = Number.isFinite(estMin) && estMin > 0 ? Math.round(estMin * 60) : null;
+    const result = await applyApprovedOffAirNightlySchedule({
+      startDate,
+      actorEmail: req.adminSession!.email,
+      estimatedFallbackSeconds: estSec,
+    });
+    if (!result.ok) return res.status(400).json(result);
+    return res.json(result);
+  });
+
+  app.post('/api/admin/ai/timers/sync-all', requireAdmin, async (req: AuthedRequest, res) => {
+    const runGeminiResearch = req.body?.runGeminiResearch === true;
+    const synced = ensureAllOnAirTimerRecords();
+    await withStoreLock(() => {
+      const store = loadStore();
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'ai_timers_sync_all',
+        'system',
+        'drama_timers',
+        'On-Air Drama Timers',
+        `Synced all ${synced.totalOnAir} On-Air dramas (${synced.createdCount} new, ${synced.verifiedCount} verified, ${synced.unknownCount} unknown).`
+      );
+      saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
+    });
+
+    if (!runGeminiResearch) {
+      return res.json({ ok: true, ...synced, audit: auditTimerIntegrity() });
+    }
+
+    const targets = synced.timers.filter(
+      (t) => t.category === 'on_air' && !t.verificationStatus.startsWith('Verified')
+    );
+    const job = startDurableJob({
+      type: 'ai_audit',
+      label: `Grounded Timer Research (${targets.length} On-Air dramas)`,
+      actorEmail: req.adminSession!.email,
+      idempotencyKey: 'drama_timers_batch_research',
+      runner: async ({ updateProgress }) => {
+        let processed = 0;
+        let verified = 0;
+        let errors = 0;
+        for (const t of targets) {
+          processed += 1;
+          updateProgress(
+            Math.round((processed / Math.max(1, targets.length)) * 95),
+            `Researching ${t.dramaTitle} (${processed}/${targets.length})...`
+          );
+          const result = await researchSingleDramaTimerWithGemini(t.dramaId);
+          if (result.lastError) errors += 1;
+          else if (result.verificationStatus.startsWith('Verified')) verified += 1;
+        }
+        return {
+          summary: `Completed grounded research across all ${targets.length} unverified On-Air drama(s): ${verified} verified, ${errors} error(s).`,
+        };
+      },
+    });
+    return res.status(202).json({ ok: true, ...synced, job });
+  });
+
+  app.post('/api/admin/ai/timers/:dramaId/research', requireAdmin, async (req: AuthedRequest, res) => {
+    const dramaId = String(req.params.dramaId || '').trim();
+    if (!dramaId) {
+      return res.status(400).json({ ok: false, error: 'dramaId is required.' });
+    }
+    try {
+      const record = await researchSingleDramaTimerWithGemini(dramaId);
+      await withStoreLock(() => {
+        const store = loadStore();
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'ai_timer_research',
+          'content',
+          dramaId,
+          record.dramaTitle,
+          `Researched timer for ${record.dramaTitle}: status=${record.verificationStatus}, TV=${record.originalTvBroadcastTime || 'Unknown'}, Online=${record.officialOnlineUploadTime || 'Unknown'}.`
+        );
+        saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
+      });
+      return res.json({ ok: true, timer: record });
+    } catch (err) {
+      return res.status(404).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to research drama timer.',
+      });
+    }
+  });
+
+  app.put('/api/admin/ai/timers/:dramaId', requireAdmin, async (req: AuthedRequest, res) => {
+    const dramaId = String(req.params.dramaId || '').trim();
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const allowedStatuses = new Set<TimerVerificationStatus>([
+      'Verified Official',
+      'Verified from Multiple Reliable Sources',
+      'Historically Observed',
+      'Estimated',
+      'Unverified',
+      'Conflicting',
+      'Unknown',
+    ]);
+    const verificationStatus =
+      typeof body.verificationStatus === 'string' &&
+      allowedStatuses.has(body.verificationStatus as TimerVerificationStatus)
+        ? (body.verificationStatus as TimerVerificationStatus)
+        : undefined;
+
+    const updated = updateDramaTimerManual(dramaId, req.adminSession!.email, {
+      broadcastDays: Array.isArray(body.broadcastDays)
+        ? body.broadcastDays.map((d) => String(d))
+        : undefined,
+      originalTvBroadcastTime:
+        body.originalTvBroadcastTime === null || typeof body.originalTvBroadcastTime === 'string'
+          ? (body.originalTvBroadcastTime as string | null)
+          : undefined,
+      officialOnlineUploadTime:
+        body.officialOnlineUploadTime === null || typeof body.officialOnlineUploadTime === 'string'
+          ? (body.officialOnlineUploadTime as string | null)
+          : undefined,
+      expectedAvailabilityTime:
+        body.expectedAvailabilityTime === null || typeof body.expectedAvailabilityTime === 'string'
+          ? (body.expectedAvailabilityTime as string | null)
+          : undefined,
+      verificationStatus,
+      note: typeof body.note === 'string' ? body.note.slice(0, 300) : undefined,
+    });
+    if (!updated) return res.status(404).json({ ok: false, error: 'Drama timer record not found.' });
+    await withStoreLock(() => {
+      const store = loadStore();
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'ai_timer_manual_update',
+        'content',
+        dramaId,
+        updated.dramaTitle,
+        `Manually updated timer for ${updated.dramaTitle}: TV=${updated.originalTvBroadcastTime || 'Unknown'}, Upload=${updated.officialOnlineUploadTime || 'Unknown'}, Status=${updated.verificationStatus}.`
+      );
+      saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
+    });
+    return res.json({ ok: true, timer: updated });
+  });
+
+  app.post('/api/admin/ai/workers/create', requireAdmin, (req: AuthedRequest, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const name = typeof body.name === 'string' ? body.name : '';
+    const role = typeof body.role === 'string' ? body.role : '';
+    const description = typeof body.description === 'string' ? body.description : '';
+    const priority = body.priority === 'low' || body.priority === 'high' ? body.priority : 'normal';
+    const result = createCustomWorker({ name, role, description, priority });
+    if (!result.ok) {
+      return res.status(409).json(result);
+    }
+    return res.status(201).json({ ok: true, worker: result.worker, workers: listAllManagedWorkers() });
+  });
+
+  app.put('/api/admin/ai/workers/:id/control', requireAdmin, (req: AuthedRequest, res) => {
+    const workerId = String(req.params.id || '').trim();
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const action = body.action;
+    if (action !== 'pause' && action !== 'resume' && action !== 'retire' && action !== 'update') {
+      return res.status(400).json({ ok: false, error: 'Action must be pause, resume, retire, or update.' });
+    }
+    const priority = body.priority === 'low' || body.priority === 'normal' || body.priority === 'high' ? body.priority : undefined;
+    const customNotes = typeof body.customNotes === 'string' ? body.customNotes : undefined;
+    const result = updateWorkerControl(workerId, action, { priority, customNotes });
+    if (!result.ok) return res.status(404).json(result);
+    return res.json({ ok: true, worker: result.worker, workers: listAllManagedWorkers() });
+  });
+
+  app.get('/api/admin/ai/knowledge', requireAdmin, (_req, res) => {
+    res.json({ ok: true, items: loadKnowledgeStore() });
+  });
+
+  app.post('/api/admin/ai/knowledge', requireAdmin, (req: AuthedRequest, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+    const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 600) : '';
+    if (!title || !summary) {
+      return res.status(400).json({ ok: false, error: 'Title and summary are required.' });
+    }
+    const category =
+      body.category === 'research' ||
+      body.category === 'procedure' ||
+      body.category === 'failure_pattern' ||
+      body.category === 'schedule_rule' ||
+      body.category === 'performance'
+        ? body.category
+        : 'research';
+    const item = addKnowledgeEntry({
+      category,
+      title,
+      summary,
+      source: typeof body.source === 'string' && body.source.trim() ? body.source.trim().slice(0, 80) : req.adminSession!.email,
+      confidence: body.confidence === 'estimated' ? 'estimated' : 'verified',
+    });
+    return res.status(201).json({ ok: true, item });
+  });
+
+  app.get('/api/admin/live-broadcast/duration-audit', requireAdmin, (_req, res) => {
+    const store = loadStoreReadOnly();
+    res.json({ ok: true, audit: auditCatalogDurations(store.content, store.episodes) });
+  });
+
+  app.get('/api/admin/live-broadcast/validate-schedule', requireAdmin, (_req, res) => {
+    const store = loadStoreReadOnly();
+    const cfg = getOrInitLiveBroadcast(store);
+    res.json({ ok: true, validation: validateScheduleSecondAccurate(cfg.schedule || []) });
+  });
+
+  app.get('/api/admin/live-broadcast/off-air-progress', requireAdmin, (_req, res) => {
+    res.json({ ok: true, items: getOffAirProgressSnapshot() });
+  });
+
+  app.put('/api/admin/live-broadcast/off-air-progress/:contentId', requireAdmin, async (req: AuthedRequest, res) => {
+    const contentId = String(req.params.contentId || '').trim();
+    if (!contentId) return res.status(400).json({ ok: false, error: 'contentId is required.' });
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const record = await updateOffAirDramaProgress(contentId, req.adminSession!.email, {
+      dramaTitle: typeof body.dramaTitle === 'string' ? body.dramaTitle.trim().slice(0, 120) : undefined,
+      currentEpisodeNumber: typeof body.currentEpisodeNumber === 'number' ? body.currentEpisodeNumber : undefined,
+      morningSlotTime: typeof body.morningSlotTime === 'string' ? body.morningSlotTime.trim().slice(0, 10) : undefined,
+      afternoonSlotTime: typeof body.afternoonSlotTime === 'string' ? body.afternoonSlotTime.trim().slice(0, 10) : undefined,
+      completionStatus:
+        body.completionStatus === 'active' || body.completionStatus === 'completed' || body.completionStatus === 'paused'
+          ? body.completionStatus
+          : undefined,
+      note: typeof body.note === 'string' ? body.note.trim().slice(0, 200) : undefined,
+    });
+    res.json({ ok: true, record });
+  });
+
+  // Safe Privacy-Preserving User Analytics APIs (NEVER exposes passwordHash or tokens)
+  app.get('/api/admin/analytics/users', requireAdmin, (_req, res) => {
+    const store = loadStoreReadOnly();
+    const nowMs = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const users = store.users.map((u) => ({
+      uid: u.uid,
+      displayName: u.displayName,
+      email: u.email,
+      authProvider: u.authProvider || 'custom',
+      emailVerified: Boolean(u.emailVerified),
+      createdAt: u.createdAt,
+      lastActiveAt: u.lastActiveAt || u.updatedAt || u.createdAt,
+      lastLoginAt: u.lastLoginAt || u.createdAt,
+      loginCount: u.loginCount || 1,
+      favoritesCount: (u.watchlist || []).length,
+      continueWatchingCount: (u.history || []).filter((h) => !h.completed).length,
+      historyCount: (u.history || []).length,
+      ratingsCount: (u.ratings || []).length,
+      accountStatus: u.emailVerified ? 'active' : 'pending_verification',
+    }));
+    const googleUsers = users.filter((u) => u.authProvider === 'firebase_google').length;
+    const appleUsers = users.filter((u) => String(u.authProvider).includes('apple')).length;
+    const activeLast7Days = users.filter((u) => nowMs - Date.parse(u.lastActiveAt) <= 7 * dayMs).length;
+    const returningUsers = users.filter((u) => u.loginCount > 1).length;
+    const totalLogins = users.reduce((sum, u) => sum + u.loginCount, 0);
+    res.json({
+      ok: true,
+      summary: {
+        totalRegisteredUsers: users.length,
+        googleUsers,
+        appleUsers,
+        emailUsers: Math.max(0, users.length - googleUsers - appleUsers),
+        totalLogins,
+        activeLast7Days,
+        returningUsers,
+      },
+      users,
+    });
+  });
+
+  app.get('/api/admin/analytics/users/:uid', requireAdmin, (req, res) => {
+    const uid = String(req.params.uid || '').trim();
+    const store = loadStoreReadOnly();
+    const u = store.users.find((x) => x.uid === uid);
+    if (!u) return res.status(404).json({ ok: false, error: 'User not found.' });
+    const contentById = new Map(store.content.map((c) => [c.id, c]));
+    return res.json({
+      ok: true,
+      user: {
+        uid: u.uid,
+        displayName: u.displayName,
+        email: u.email,
+        authProvider: u.authProvider || 'custom',
+        emailVerified: Boolean(u.emailVerified),
+        createdAt: u.createdAt,
+        lastActiveAt: u.lastActiveAt || u.updatedAt || u.createdAt,
+        lastLoginAt: u.lastLoginAt || u.createdAt,
+        loginCount: u.loginCount || 1,
+        accountStatus: u.emailVerified ? 'active' : 'pending_verification',
+        favorites: (u.watchlist || []).slice(0, 30).map((w) => ({
+          contentId: w.contentId,
+          title: contentById.get(w.contentId)?.title || w.contentId,
+          addedAt: w.addedAt,
+        })),
+        continueWatching: (u.history || []).slice(0, 30).map((h) => ({
+          contentId: h.contentId,
+          episodeId: h.episodeId,
+          title: contentById.get(h.contentId)?.title || h.contentId,
+          progressSeconds: h.progressSeconds,
+          completed: h.completed,
+          updatedAt: h.updatedAt,
+        })),
+        totalRatings: (u.ratings || []).length,
+      },
+    });
+  });
+
+  // Owner-only Multi-Agent Master AI, Durable Jobs & Old Drama Priority Pool APIs
+  const VALID_WORKER_IDS = new Set<SpecialistWorkerId>([
+    'scheduling_worker',
+    'channel_sync_worker',
+    'episode_metadata_worker',
+    'upcoming_discovery_worker',
+    'backup_worker',
+    'player_diagnostics_worker',
+    'performance_worker',
+    'app_issue_diagnosis_worker',
+    'error_monitoring_worker',
+    'technology_research_worker',
+    'banner_sync_worker',
+  ]);
+
+  app.get('/api/admin/ai/workers', requireAdmin, (_req, res) => {
+    const store = loadStoreReadOnly();
+    const cfg = getOrInitLiveBroadcast(store);
+    res.json({
+      ok: true,
+      workers: loadSpecialistWorkers(),
+      proposals: loadImprovementProposals(),
+      jobs: loadDurableJobs().slice(0, 25),
+      isolatedLiveClientErrors: isolatedLiveClientErrors.slice(0, 15),
+      oldDramaPriorityPool:
+        Array.isArray(cfg.oldDramaPriorityPool) && cfg.oldDramaPriorityPool.length > 0
+          ? cfg.oldDramaPriorityPool
+          : DEFAULT_OLD_DRAMA_PRIORITY_POOL,
+    });
+  });
+
+  app.post('/api/admin/ai/workers/:id/run', requireAdmin, (req: AuthedRequest, res) => {
+    const workerId = String(req.params.id || '') as SpecialistWorkerId;
+    if (!VALID_WORKER_IDS.has(workerId)) {
+      return res.status(400).json({ ok: false, error: 'Unknown specialist worker ID.' });
+    }
+    const job = startDurableJob({
+      type: 'worker_run',
+      label: `Specialist AI Worker: ${workerId}`,
+      actorEmail: req.adminSession!.email,
+      idempotencyKey: `worker_${workerId}`,
+      runner: async ({ updateProgress }) => {
+        updateProgress(25, `Auditing live data for ${workerId}...`);
+        const result = runSpecialistWorker(workerId);
+        updateProgress(90, `Persisted ${result.worker.name} report.`);
+        return {
+          summary: result.worker.lastResultSummary || `${result.worker.name} completed.`,
+          data: {
+            workerId,
+            status: result.worker.status,
+            newProposals: result.newProposals.length,
+          },
+        };
+      },
+    });
+    return res.status(202).json({ ok: true, job });
+  });
+
+  app.post('/api/admin/ai/workers/run-all', requireAdmin, (req: AuthedRequest, res) => {
+    const job = startDurableJob({
+      type: 'ai_audit',
+      label: 'Full 11-Worker Master AI Audit',
+      actorEmail: req.adminSession!.email,
+      idempotencyKey: 'worker_audit_all',
+      runner: async ({ updateProgress }) => {
+        updateProgress(15, 'Running all 11 real backend specialist workers...');
+        const audit = runAllSpecialistWorkersAudit();
+        const errors = audit.workers.filter((w) => w.status === 'error').length;
+        const proposedCount = audit.proposals.filter((p) => p.status === 'proposed').length;
+        updateProgress(95, `Completed 11 workers (${errors} error(s)).`);
+        return {
+          summary: `All 11 specialist workers completed live audit (${errors} error(s), ${proposedCount} proposed upgrade(s) awaiting approval).`,
+          data: {
+            workersRun: audit.workers.length,
+            errors,
+            completedAt: audit.completedAt,
+          },
+        };
+      },
+    });
+    return res.status(202).json({ ok: true, job });
+  });
+
+  app.post('/api/admin/ai/proposals/:id/decision', requireAdmin, async (req: AuthedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const decision = String(req.body?.decision || '');
+    if (decision !== 'approved' && decision !== 'dismissed') {
+      return res.status(400).json({ ok: false, error: 'Decision must be "approved" or "dismissed".' });
+    }
+    const updated = updateProposalDecision(id, decision);
+    if (!updated) {
+      return res.status(404).json({ ok: false, error: 'Improvement proposal not found.' });
+    }
+    await withStoreLock(() => {
+      const store = loadStore();
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'ai_proposal_decision',
+        'system',
+        id,
+        updated.title,
+        `Owner marked AI improvement proposal as ${decision}.`
+      );
+      saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
+    });
+    return res.json({ ok: true, proposal: updated });
+  });
+
+  app.post('/api/admin/ai/command', requireAdmin, async (req: AuthedRequest, res) => {
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 600) : '';
+    if (!message) {
+      return res.status(400).json({ ok: false, error: 'Please provide a command message.' });
+    }
+    const { intent } = interpretMultilingualAiIntent(message);
+    const store = loadStoreReadOnly();
+
+    if (intent === 'worker_status' || intent === 'error_audit') {
+      const workerId: SpecialistWorkerId =
+        intent === 'error_audit' ? 'error_monitoring_worker' : 'app_issue_diagnosis_worker';
+      const result = runSpecialistWorker(workerId);
+      return res.json({
+        ok: true,
+        intent,
+        reply: result.worker.lastResultSummary || 'Worker audit completed.',
+        workers: loadSpecialistWorkers(),
+      });
+    }
+    if (intent === 'banner_sync_verify') {
+      const result = runSpecialistWorker('banner_sync_worker');
+      return res.json({ ok: true, intent, reply: result.worker.lastResultSummary || 'Banner check complete.' });
+    }
+    if (intent === 'database_health') {
+      const result = runSpecialistWorker('backup_worker');
+      return res.json({ ok: true, intent, reply: result.worker.lastResultSummary || 'Database backup check complete.' });
+    }
+    if (intent === 'unknown_duration_audit' || intent === 'duplicate_episodes') {
+      const result = runSpecialistWorker('episode_metadata_worker');
+      return res.json({ ok: true, intent, reply: result.worker.lastResultSummary || 'Episode metadata audit complete.' });
+    }
+    if (intent === 'improvement_plan') {
+      const result = runSpecialistWorker('technology_research_worker');
+      return res.json({
+        ok: true,
+        intent,
+        reply: result.worker.lastResultSummary || 'Research audit complete.',
+        proposals: loadImprovementProposals(),
+      });
+    }
+    if (intent === 'old_drama_pool') {
+      const cfg = getOrInitLiveBroadcast(store);
+      const pool =
+        Array.isArray(cfg.oldDramaPriorityPool) && cfg.oldDramaPriorityPool.length > 0
+          ? cfg.oldDramaPriorityPool
+          : DEFAULT_OLD_DRAMA_PRIORITY_POOL;
+      return res.json({
+        ok: true,
+        intent,
+        reply: `Owner-approved Old Drama Priority Pool (${pool.length} dramas): ${pool.join(', ')}.`,
+        oldDramaPriorityPool: pool,
+      });
+    }
+    if (intent === 'missing_episodes') {
+      const missed = findMissedEpisodesReport(store);
+      return res.json({
+        ok: true,
+        intent,
+        reply: `Found ${missed.length} On-Air drama(s) needing episode review${missed.length > 0 ? `: ${missed.slice(0, 5).map((m) => m.title).join(', ')}` : '.'}`,
+      });
+    }
+    if (intent === 'on_air_today') {
+      const onAir = store.content.filter((c) => c.releaseStatus === 'on_air' && c.isPublished);
+      return res.json({
+        ok: true,
+        intent,
+        reply: `Currently ${onAir.length} published On-Air drama(s): ${onAir.slice(0, 10).map((d) => d.title).join(', ')}${onAir.length > 10 ? '…' : ''}.`,
+      });
+    }
+    const agentReply = await runLiveControlAgentCommand(store, message);
+    return res.json({ ok: true, intent, reply: agentReply.reply, agent: agentReply });
+  });
+
+  app.get('/api/admin/jobs', requireAdmin, (_req, res) => {
+    return res.json({ ok: true, jobs: loadDurableJobs() });
+  });
+
+  app.get('/api/admin/jobs/:jobId', requireAdmin, (req, res) => {
+    const job = getDurableJobById(String(req.params.jobId || ''));
+    if (!job) return res.status(404).json({ ok: false, error: 'Job not found.' });
+    return res.json({ ok: true, job });
+  });
+
+  app.put('/api/admin/live-broadcast/old-drama-pool', requireAdmin, async (req: AuthedRequest, res) => {
+    const rawPool = Array.isArray(req.body?.pool) ? (req.body.pool as unknown[]) : null;
+    if (!rawPool) {
+      return res.status(400).json({ ok: false, error: 'Provide pool as an array of drama titles.' });
+    }
+    const cleanPool: string[] = Array.from(
+      new Set(
+        rawPool
+          .map((item: unknown) => (typeof item === 'string' ? item.trim() : ''))
+          .filter((s: string) => s.length > 0)
+          .slice(0, 40)
+      )
+    );
+    const savedPool: string[] =
+      cleanPool.length > 0 ? cleanPool : [...DEFAULT_OLD_DRAMA_PRIORITY_POOL];
+    await withStoreLock(() => {
+      const store = loadStore();
+      const cfg = getOrInitLiveBroadcast(store);
+      cfg.oldDramaPriorityPool = savedPool;
+      cfg.updatedAt = new Date().toISOString();
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'update_old_drama_pool',
+        'system',
+        'live_broadcast',
+        'Old Drama Priority Pool',
+        `Updated Owner-approved Old Drama priority pool (${savedPool.length} dramas).`
+      );
+      saveStore(store, { skipEpisodesWrite: true });
+    });
+    return res.json({ ok: true, oldDramaPriorityPool: savedPool });
   });
 
   // Owner-only DASTAAN M+ LIVE Broadcast Management APIs
@@ -4155,6 +5433,81 @@ async function startServer() {
     res.json({ ok: true, config: updated });
   });
 
+  app.post('/api/admin/live-broadcast/schedule/bulk-delete', requireAdmin, async (req: AuthedRequest, res) => {
+    const rawIds = req.body?.ids;
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Select at least one schedule entry to delete.' });
+    }
+    const cleanIds = Array.from(
+      new Set(
+        rawIds
+          .filter((v): v is string => typeof v === 'string')
+          .map((v) => v.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 500);
+    if (cleanIds.length === 0) {
+      return res.status(400).json({ ok: false, error: 'No valid schedule entry IDs provided.' });
+    }
+
+    const result = await withStoreLock(() => {
+      const store = loadStore();
+      const cfg = getOrInitLiveBroadcast(store);
+      const lockedSet = new Set(Array.isArray(cfg.ownerLockedSlotIds) ? cfg.ownerLockedSlotIds : []);
+      const targetSet = new Set(cleanIds);
+      const deletedIds: string[] = [];
+      const deletedTitles: string[] = [];
+      const skipped: Array<{ id: string; reason: string }> = [];
+      const foundIds = new Set<string>();
+
+      const remaining = cfg.schedule.filter((item) => {
+        if (!targetSet.has(item.id)) return true;
+        foundIds.add(item.id);
+        if (cfg.currentEpisodeId && item.episodeId === cfg.currentEpisodeId) {
+          skipped.push({ id: item.id, reason: `Currently airing (${item.dramaTitle} Ep ${item.episodeNumber})` });
+          return true;
+        }
+        if (item.locked || lockedSet.has(item.id)) {
+          skipped.push({ id: item.id, reason: `Owner-locked slot (${item.dramaTitle} Ep ${item.episodeNumber})` });
+          return true;
+        }
+        deletedIds.push(item.id);
+        deletedTitles.push(`${item.dramaTitle} Ep ${item.episodeNumber} (${item.date} ${item.startTime})`);
+        return false;
+      });
+
+      for (const id of cleanIds) {
+        if (!foundIds.has(id)) {
+          skipped.push({ id, reason: 'Entry no longer exists.' });
+        }
+      }
+
+      if (deletedIds.length > 0) {
+        cfg.schedule = remaining;
+        cfg.updatedAt = new Date().toISOString();
+        addAuditLog(
+          store,
+          req.adminSession!.email,
+          'bulk_delete_live_broadcast_schedule',
+          'channel',
+          DASTAAN_LIVE_CHANNEL_ID,
+          DASTAAN_LIVE_CHANNEL_NAME,
+          `Bulk deleted ${deletedIds.length} schedule slot(s) (${skipped.length} skipped). Deleted: ${deletedTitles.slice(0, 12).join('; ')}`
+        );
+        saveStore(store, { skipEpisodesWrite: true });
+      }
+
+      return {
+        deletedIds,
+        deletedCount: deletedIds.length,
+        skipped,
+        config: cfg,
+      };
+    });
+
+    res.json({ ok: true, ...result });
+  });
+
   app.post('/api/admin/live-broadcast/advance', requireAdmin, async (req: AuthedRequest, res) => {
     const forceSkipCurrent = req.body?.forceSkip !== false;
     const updated = await withStoreLock(() => {
@@ -4369,6 +5722,299 @@ async function startServer() {
     });
     recordLiveAgentExternalEvent('confirm', 'ok', applied.message);
     res.json({ ok: true, ...applied });
+  });
+
+  // System 2 — Separate LIVE Broadcasting Server-Side Paginated Search API
+  // Searches full catalog across drama title, channel, actor name, episode number, season, and category
+  // without loading the full catalog in the browser or touching On-Air Timing Calendar.
+  app.get('/api/admin/live-broadcast/search-catalog', requireAdmin, (req, res) => {
+    const store = loadStoreReadOnly();
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const channel = typeof req.query.channel === 'string' ? req.query.channel.trim().toLowerCase() : '';
+    const category = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
+    const seasonFilter = req.query.season !== undefined && String(req.query.season).trim() !== ''
+      ? Number(req.query.season)
+      : null;
+    const epNumFilter = req.query.episodeNumber !== undefined && String(req.query.episodeNumber).trim() !== ''
+      ? Number(req.query.episodeNumber)
+      : null;
+    const page = Math.max(1, Number(req.query.page || 1) || 1);
+    const limit = Math.min(40, Math.max(1, Number(req.query.limit || 12) || 12));
+
+    const epsByContent = new Map<string, typeof store.episodes>();
+    for (const ep of store.episodes) {
+      let arr = epsByContent.get(ep.contentId);
+      if (!arr) {
+        arr = [];
+        epsByContent.set(ep.contentId, arr);
+      }
+      arr.push(ep);
+    }
+
+    const qNumMatch = q.match(/\b(?:ep(?:isode)?\.?\s*)?(\d{1,4})\b/);
+    const qAsEpNum = qNumMatch ? Number(qNumMatch[1]) : null;
+    const isNumericOnly = /^\d+$/.test(q);
+
+    const matched: Array<{
+      id: string;
+      title: string;
+      type: string;
+      channelOrStudio: string;
+      posterUrl: string;
+      releaseStatus: string;
+      genres: string[];
+      castNames: string[];
+      totalEpisodes: number;
+      playableEpisodesCount: number;
+      averageDurationSeconds: number;
+      availability: 'playable' | 'partial' | 'unavailable';
+      episodes: Array<{
+        id: string;
+        title: string;
+        seasonNumber: number;
+        episodeNumber: number;
+        durationSeconds: number;
+        playable: boolean;
+        isPublished: boolean;
+      }>;
+    }> = [];
+
+    for (const c of store.content) {
+      if (category && category !== 'all') {
+        if (category === 'drama' && c.type !== 'drama') continue;
+        else if (category === 'movie' && c.type !== 'movie') continue;
+        else if (category === 'on_air' && c.releaseStatus !== 'on_air' && c.releaseStatus !== 'releasing_today') continue;
+        else if (category !== 'drama' && category !== 'movie' && category !== 'on_air') {
+          const gMatch = (c.genres || []).some((g) => String(g).toLowerCase().includes(category));
+          if (!gMatch) continue;
+        }
+      }
+      if (channel && channel !== 'all') {
+        if (!String(c.channelOrStudio || '').toLowerCase().includes(channel)) continue;
+      }
+
+      const contentEps = (epsByContent.get(c.id) || []).slice().sort((a, b) => {
+        const sDiff = (a.seasonNumber || 1) - (b.seasonNumber || 1);
+        return sDiff !== 0 ? sDiff : (a.episodeNumber || 0) - (b.episodeNumber || 0);
+      });
+      const castNames = (c.cast || []).map((m) => String(m?.name || '').trim()).filter(Boolean);
+
+      let matchesQuery = true;
+      if (q) {
+        const titleHit = String(c.title || '').toLowerCase().includes(q);
+        const channelHit = String(c.channelOrStudio || '').toLowerCase().includes(q);
+        const actorHit = castNames.some((n) => n.toLowerCase().includes(q));
+        const genreHit = (c.genres || []).some((g) => String(g).toLowerCase().includes(q));
+        const epHit = qAsEpNum !== null && contentEps.some((e) => Number(e.episodeNumber) === qAsEpNum);
+        const epTitleHit = !isNumericOnly && contentEps.some((e) => String(e.title || '').toLowerCase().includes(q));
+        matchesQuery = titleHit || channelHit || actorHit || genreHit || epHit || epTitleHit;
+      }
+      if (!matchesQuery) continue;
+
+      let filteredEps = contentEps;
+      if (seasonFilter !== null && Number.isFinite(seasonFilter)) {
+        filteredEps = filteredEps.filter((e) => Number(e.seasonNumber || 1) === seasonFilter);
+      }
+      if (epNumFilter !== null && Number.isFinite(epNumFilter)) {
+        filteredEps = filteredEps.filter((e) => Number(e.episodeNumber) === epNumFilter);
+      } else if (isNumericOnly && qAsEpNum !== null) {
+        const exact = filteredEps.filter((e) => Number(e.episodeNumber) === qAsEpNum);
+        if (exact.length > 0) filteredEps = exact;
+      }
+      if ((seasonFilter !== null || epNumFilter !== null) && filteredEps.length === 0) continue;
+
+      const playableCount = contentEps.filter((e) => Boolean(e.source?.url && e.source.kind !== 'none')).length;
+      const getEpSec = (e: (typeof contentEps)[number]) => {
+        const raw = e as { durationSeconds?: number; durationMinutes?: number };
+        if (Number(raw.durationSeconds) > 0) return Number(raw.durationSeconds);
+        if (Number(raw.durationMinutes) > 0) return Number(raw.durationMinutes) * 60;
+        return 0;
+      };
+      const durations = contentEps.map(getEpSec).filter((d) => d > 0);
+      const avgDur = durations.length > 0 ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : (Number(c.durationMinutes || 40) * 60);
+
+      matched.push({
+        id: c.id,
+        title: c.title,
+        type: c.type,
+        channelOrStudio: c.channelOrStudio || 'Unknown',
+        posterUrl: c.posterUrl || c.backdropUrl || '',
+        releaseStatus: c.releaseStatus,
+        genres: c.genres || [],
+        castNames: castNames.slice(0, 6),
+        totalEpisodes: contentEps.length,
+        playableEpisodesCount: playableCount,
+        averageDurationSeconds: avgDur,
+        availability: playableCount === 0 ? 'unavailable' : playableCount === contentEps.length ? 'playable' : 'partial',
+        episodes: filteredEps.slice(0, 60).map((e) => ({
+          id: e.id,
+          title: e.title,
+          seasonNumber: e.seasonNumber || 1,
+          episodeNumber: e.episodeNumber || 0,
+          durationSeconds: getEpSec(e) || avgDur || 2400,
+          playable: Boolean(e.source?.url && e.source.kind !== 'none'),
+          isPublished: Boolean(e.isPublished),
+        })),
+      });
+    }
+
+    matched.sort((a, b) => {
+      if (q) {
+        const aExact = a.title.toLowerCase().startsWith(q) ? 1 : 0;
+        const bExact = b.title.toLowerCase().startsWith(q) ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+      }
+      if (a.availability !== b.availability) {
+        const rank = (x: string) => (x === 'playable' ? 2 : x === 'partial' ? 1 : 0);
+        return rank(b.availability) - rank(a.availability);
+      }
+      return b.totalEpisodes - a.totalEpisodes;
+    });
+
+    const total = matched.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const offset = (page - 1) * limit;
+    res.json({
+      ok: true,
+      query: q,
+      total,
+      page,
+      limit,
+      totalPages,
+      items: matched.slice(offset, offset + limit),
+    });
+  });
+
+  // System 1 — Dedicated On-Air Drama Timing Calendar APIs (STRICTLY separate from LIVE schedules)
+  // Feeds Auto Sync timing hints without ever modifying manual LIVE broadcast schedules.
+  app.get('/api/admin/on-air-timings', requireAdmin, (_req, res) => {
+    const store = loadStoreReadOnly();
+    const onAirDramas = store.content
+      .filter((c) => c.type === 'drama' && (c.releaseStatus === 'on_air' || c.releaseStatus === 'releasing_today' || c.onAirTimingSchedule))
+      .map((c) => ({
+        id: c.id,
+        title: c.title,
+        channelOrStudio: c.channelOrStudio || 'Unknown',
+        posterUrl: c.posterUrl || c.backdropUrl || '',
+        releaseStatus: c.releaseStatus,
+        isPublished: c.isPublished,
+        broadcastSchedule: c.broadcastSchedule || '',
+        weeklySchedule: c.weeklySchedule || [],
+        onAirTimingSchedule: c.onAirTimingSchedule || null,
+        episodeCount: c.episodeCount || 0,
+      }))
+      .sort((a, b) => {
+        const aHas = a.onAirTimingSchedule ? 1 : 0;
+        const bHas = b.onAirTimingSchedule ? 1 : 0;
+        if (aHas !== bHas) return bHas - aHas;
+        return a.title.localeCompare(b.title);
+      });
+    res.json({ ok: true, count: onAirDramas.length, scheduledCount: onAirDramas.filter((d) => d.onAirTimingSchedule).length, items: onAirDramas });
+  });
+
+  app.put('/api/admin/on-air-timings/:contentId', requireAdmin, async (req: AuthedRequest, res) => {
+    const contentId = String(req.params.contentId || '').trim();
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const validDays = new Set(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']);
+    const rawDays = Array.isArray(body.broadcastDays) ? body.broadcastDays : [];
+    const broadcastDays = rawDays
+      .map((d) => String(d))
+      .filter((d): d is 'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday' | 'Saturday' | 'Sunday' => validDays.has(d));
+    const recurrence: 'weekly' | 'daily' = body.recurrence === 'daily' ? 'daily' : 'weekly';
+    const broadcastTime = typeof body.broadcastTime === 'string' && /^\d{2}:\d{2}$/.test(body.broadcastTime)
+      ? body.broadcastTime
+      : '20:00';
+    const appReleaseTime = typeof body.appReleaseTime === 'string' && /^\d{2}:\d{2}$/.test(body.appReleaseTime)
+      ? body.appReleaseTime
+      : '21:00';
+    const appReleaseDayOffset = Math.min(7, Math.max(0, Number(body.appReleaseDayOffset || 0) || 0));
+    const publicationDelayMinutes = Math.min(1440, Math.max(0, Number(body.publicationDelayMinutes || 0) || 0));
+    const nextBroadcastDate = typeof body.nextBroadcastDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.nextBroadcastDate)
+      ? body.nextBroadcastDate
+      : undefined;
+    const nextAppReleaseDate = typeof body.nextAppReleaseDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.nextAppReleaseDate)
+      ? body.nextAppReleaseDate
+      : undefined;
+    const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : undefined;
+
+    const updated = await withStoreLock(() => {
+      const store = loadStore();
+      const drama = store.content.find((c) => c.id === contentId);
+      if (!drama) return null;
+      const nowIso = new Date().toISOString();
+      const schedule = {
+        broadcastDays: recurrence === 'daily'
+          ? (['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as Array<'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday' | 'Saturday' | 'Sunday'>)
+          : broadcastDays,
+        broadcastTime,
+        appReleaseDayOffset,
+        appReleaseTime,
+        publicationDelayMinutes,
+        recurrence,
+        nextBroadcastDate,
+        nextAppReleaseDate,
+        notes,
+        updatedAt: nowIso,
+      };
+      drama.onAirTimingSchedule = schedule;
+      drama.weeklySchedule = schedule.broadcastDays.map((day) => ({ day, time: broadcastTime }));
+      drama.broadcastSchedule =
+        recurrence === 'daily'
+          ? `Daily at ${broadcastTime} PKT (App release +${appReleaseDayOffset}d ${appReleaseTime})`
+          : `${schedule.broadcastDays.join(', ')} at ${broadcastTime} PKT (App release +${appReleaseDayOffset}d ${appReleaseTime})`;
+      drama.updatedAt = nowIso;
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'update_on_air_timing_calendar',
+        'content',
+        drama.id,
+        drama.title,
+        `Saved On-Air timing (${drama.broadcastSchedule}). Delay: ${publicationDelayMinutes}m.`
+      );
+      saveStore(store);
+      return { id: drama.id, title: drama.title, onAirTimingSchedule: schedule, broadcastSchedule: drama.broadcastSchedule };
+    });
+
+    if (!updated) return res.status(404).json({ ok: false, error: 'Drama not found.' });
+    res.json({ ok: true, item: updated });
+  });
+
+  app.delete('/api/admin/on-air-timings/:contentId', requireAdmin, async (req: AuthedRequest, res) => {
+    const contentId = String(req.params.contentId || '').trim();
+    const removed = await withStoreLock(() => {
+      const store = loadStore();
+      const drama = store.content.find((c) => c.id === contentId);
+      if (!drama) return null;
+      delete drama.onAirTimingSchedule;
+      drama.weeklySchedule = [];
+      drama.broadcastSchedule = '';
+      drama.updatedAt = new Date().toISOString();
+      addAuditLog(
+        store,
+        req.adminSession!.email,
+        'delete_on_air_timing_calendar',
+        'content',
+        drama.id,
+        drama.title,
+        'Removed On-Air timing calendar entry.'
+      );
+      saveStore(store);
+      return { id: drama.id, title: drama.title };
+    });
+    if (!removed) return res.status(404).json({ ok: false, error: 'Drama not found.' });
+    res.json({ ok: true, removed });
+  });
+
+  app.get('/api/admin/catalog-cleanup-report', requireAdmin, (_req, res) => {
+    try {
+      const p = path.resolve(process.cwd(), 'data', 'master-cleanup-report-2026-12-26.json');
+      if (!fs.existsSync(p)) return res.status(404).json({ ok: false, error: 'Cleanup report not found.' });
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      res.json({ ok: true, report: parsed });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed reading report.' });
+    }
   });
 
   app.post('/api/admin/live-broadcast/play-now', requireAdmin, async (req: AuthedRequest, res) => {
@@ -5309,7 +6955,14 @@ async function startServer() {
   });
 
   app.put('/api/admin/settings/apk', requireAdmin, (req: AuthedRequest, res) => {
-    const { apkDownloadUrl, apkVersion, apkReleaseNotes } = req.body || {};
+    const {
+      apkDownloadUrl,
+      apkVersion,
+      apkReleaseNotes,
+      allowGuestLivePlayback,
+      updatePolicy,
+      minSupportedVersion,
+    } = req.body || {};
     const rawUrl = typeof apkDownloadUrl === 'string' ? apkDownloadUrl.trim() : '';
     if (rawUrl) {
       const check = validateSafeExternalUrl(rawUrl);
@@ -5320,16 +6973,30 @@ async function startServer() {
       }
     }
     const store = loadStore();
+    const prevSettings = store.appSettings;
     store.appSettings = {
+      ...prevSettings,
       apkDownloadUrl: rawUrl,
       apkVersion:
         typeof apkVersion === 'string' && apkVersion.trim()
           ? apkVersion.trim().slice(0, 40)
-          : store.appSettings?.apkVersion || '1.0.0',
+          : prevSettings?.apkVersion || APPROVED_APP_VERSION_NAME,
       apkReleaseNotes:
         typeof apkReleaseNotes === 'string'
           ? apkReleaseNotes.trim().slice(0, 500)
           : '',
+      allowGuestLivePlayback:
+        typeof allowGuestLivePlayback === 'boolean'
+          ? allowGuestLivePlayback
+          : prevSettings?.allowGuestLivePlayback !== false,
+      updatePolicy:
+        updatePolicy === 'mandatory' || updatePolicy === 'optional'
+          ? updatePolicy
+          : prevSettings?.updatePolicy || 'optional',
+      minSupportedVersion:
+        typeof minSupportedVersion === 'string' && minSupportedVersion.trim()
+          ? minSupportedVersion.trim().slice(0, 40)
+          : prevSettings?.minSupportedVersion || APPROVED_APP_VERSION_NAME,
       apkUpdatedAt: new Date().toISOString(),
     };
     addAuditLog(
@@ -5340,7 +7007,7 @@ async function startServer() {
       'apk',
       'Android APK',
       rawUrl
-        ? `Updated public APK download link (v${store.appSettings.apkVersion}).`
+        ? `Updated public APK download link (${store.appSettings.apkVersion}).`
         : 'Cleared custom APK download link.'
     );
     saveStore(store, { skipEpisodesWrite: true });
@@ -5361,7 +7028,10 @@ async function startServer() {
       localApkBuilt: Boolean(apkPath),
       localApkPath: apkPath ? path.relative(process.cwd(), apkPath) : null,
       apkSizeBytes: apkPath ? fs.statSync(apkPath).size : 0,
-      apkVersion: store.appSettings?.apkVersion || manifest?.version || '1.0.0',
+      apkVersion: store.appSettings?.apkVersion || manifest?.version || APPROVED_APP_VERSION_NAME,
+      allowGuestLivePlayback: store.appSettings?.allowGuestLivePlayback !== false,
+      updatePolicy: store.appSettings?.updatePolicy || 'optional',
+      minSupportedVersion: store.appSettings?.minSupportedVersion || APPROVED_APP_VERSION_NAME,
       externalApkUrl,
       manifest,
       keystoreConfigured: keystorePresent,
@@ -5520,7 +7190,7 @@ async function startServer() {
       channels: store.channels,
       bannerDramaIds: store.bannerDramaIds || [],
       staleOnAirCount,
-      appSettings: store.appSettings || { apkDownloadUrl: '', apkVersion: '1.0.0' },
+      appSettings: store.appSettings || { apkDownloadUrl: '', apkVersion: APPROVED_APP_VERSION_NAME },
       auditLogs: store.auditLogs,
       integrations: {
         firebaseConfigured: Boolean(loadFirebaseConfig()?.projectId),

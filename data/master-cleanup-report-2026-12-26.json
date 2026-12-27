@@ -1,0 +1,2922 @@
+{
+  "generatedAt": "2026-12-26T11:44:05.812Z",
+  "preBackupPath": "backups/pre-master-upgrade-backup-2026-12-26.json.gz",
+  "removedArchivePath": "backups/master-upgrade-removed-2026-12-26.json.gz",
+  "beforeCounts": {
+    "totalContent": 1149,
+    "dramas": 957,
+    "movies": 185,
+    "osts": 7,
+    "episodes": 53490,
+    "promos": 1001
+  },
+  "afterCounts": {
+    "totalContent": 1085,
+    "dramas": 900,
+    "movies": 178,
+    "osts": 7,
+    "episodes": 46561,
+    "promos": 1001
+  },
+  "removedSummary": {
+    "totalContent": 64,
+    "totalEpisodes": 6929,
+    "byReason": {
+      "drama_typed_eid_compilation": 3,
+      "episode_scene_clips": 15,
+      "talent_show_non_drama": 1,
+      "pasandeeda_scenes_clips": 19,
+      "character_or_actor_journey_compilation": 5,
+      "rewind_button_clip_compilation": 1,
+      "old_foreign_zero_ep_movie_1970": 1,
+      "old_foreign_zero_ep_movie_1991": 1,
+      "old_foreign_zero_ep_movie_1996": 1,
+      "old_foreign_zero_ep_movie_2004": 1,
+      "audience_feedback_clips": 1,
+      "comedy_adda_non_drama_show": 2,
+      "clip_compilation_duplicate_of_bulbulay": 1,
+      "best_of_clip_compilation": 3,
+      "talk_show_non_drama": 3,
+      "comedy_kings_non_drama_show": 3,
+      "old_foreign_zero_ep_movie_1987": 1,
+      "mixed_youtube_upload_feed_dump": 2
+    },
+    "removedBannerIds": []
+  },
+  "removedItems": [
+    {
+      "id": "cnt_1a8b01a16b2147",
+      "type": "drama",
+      "title": "Eid Special",
+      "channel": "Green Entertainment",
+      "episodes": 120,
+      "reason": "drama_typed_eid_compilation"
+    },
+    {
+      "id": "cnt_271fae9bc98740",
+      "type": "drama",
+      "title": "Eid Special 2026",
+      "channel": "Green Entertainment",
+      "episodes": 8,
+      "reason": "drama_typed_eid_compilation"
+    },
+    {
+      "id": "cnt_e5430f83dda44c",
+      "type": "movie",
+      "title": "Feroze Khan & Sana Javed | Romantic Scenes | Dino Ki Dulhaniya | HD",
+      "channel": "Geo TV",
+      "episodes": 0,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_8e1644fab4f243",
+      "type": "movie",
+      "title": "Feroz Khan & Sana Javed | Comedy Scene | Dino Ki Dulhaniya | HD",
+      "channel": "Geo TV",
+      "episodes": 0,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_ffcf9d761fe444",
+      "type": "drama",
+      "title": "Pakistan's Got Talent",
+      "channel": "Geo TV",
+      "releaseYear": 2026,
+      "episodes": 4,
+      "reason": "talent_show_non_drama"
+    },
+    {
+      "id": "cnt_e81ca8c7406f4d",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Manjhli",
+      "channel": "HUM TV",
+      "episodes": 43,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_7b3a893b3d0e4d",
+      "type": "drama",
+      "title": "Episdoe 12 Scenes | Manjhli",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_750784173bc94b",
+      "type": "drama",
+      "title": "Episdoe 13 Scenes | Manjhli",
+      "channel": "HUM TV",
+      "episodes": 6,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_aec0e0c6d2064e",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Ism-e-Yaraan",
+      "channel": "HUM TV",
+      "episodes": 36,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_dc91a40c602044",
+      "type": "drama",
+      "title": "Mega Episode 15 - PART 1 Scenes | Ism-e-Yaraan",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_fc4280cadfb74d",
+      "type": "drama",
+      "title": "Mega Episode 15 - PART 2 Scenes | Ism-e-Yaraan",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_da681c11110d4d",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Goonj",
+      "channel": "HUM TV",
+      "episodes": 9,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_37f4c94f1e2541",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Ek Jhooti Kahani",
+      "channel": "HUM TV",
+      "episodes": 10,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_9fffe372a5b748",
+      "type": "drama",
+      "title": "Love Scenes | Ishq Murshid",
+      "channel": "HUM TV",
+      "episodes": 1,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_6f7d30d903254a",
+      "type": "drama",
+      "title": "Laadli | Pasandeeda Scenes",
+      "channel": "HUM TV",
+      "episodes": 66,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_10924c1df5e24d",
+      "type": "drama",
+      "title": "Mega Last Episode 35 - PART 2 Scenes | Ism-e-Yaraan",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_1e637765e6bc49",
+      "type": "drama",
+      "title": "Mega Last Episode 35 - PART 1 Scenes | Ism-e-Yaraan",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_e8d264af24a446",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Sultan Salahuddin Ayyubi",
+      "channel": "HUM TV",
+      "episodes": 34,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_df90611fefc542",
+      "type": "drama",
+      "title": "Masoom | Pasandeeda Scenes",
+      "channel": "HUM TV",
+      "episodes": 9,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_4bcd0e35db7f40",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Parizaad",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_9572875bf0e44b",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Meem Se Mohabbat",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_9ec381e990f149",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Zindagi Gulzar Hai",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_130ecfe9f8794e",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Anaa",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_8cff86d2d10048",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Bichoo",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_522198ea516540",
+      "type": "drama",
+      "title": "Mega Last Episode 39 - Part 1 Scenes | Raaja Rani",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_4a2e133b6de54f",
+      "type": "drama",
+      "title": "Mega Last Episode 39 - Part 2 Scenes | Raaja Rani",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_260ea34115e443",
+      "type": "drama",
+      "title": "Mega Episode 43 - Part 1 Scenes | Laadli",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_6d4bb2b55b4947",
+      "type": "drama",
+      "title": "Mega Episode 43 - Part 2 Scenes | Laadli",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_5584d8dbb2ca47",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Jinn Ki Shadi Unki Shadi",
+      "channel": "HUM TV",
+      "episodes": 6,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_87e2b7be97ff46",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Wafa Be Mol",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_23a64154847140",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Mere Humdam",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_79a50b54414a4c",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Rah E Junoon",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_2b8bb9ed2b544d",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Badnaseeb",
+      "channel": "HUM TV",
+      "episodes": 5,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_2f6eec579b354b",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Jama Taqseem",
+      "channel": "HUM TV",
+      "episodes": 6,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_932ecf5e845f48",
+      "type": "drama",
+      "title": "Pasandeeda Scenes | Alif Allah Aur Insaan",
+      "channel": "HUM TV",
+      "episodes": 3,
+      "reason": "pasandeeda_scenes_clips"
+    },
+    {
+      "id": "cnt_3a0c2542cd6941",
+      "type": "drama",
+      "title": "Eid Show",
+      "channel": "HUM TV",
+      "episodes": 2,
+      "reason": "drama_typed_eid_compilation"
+    },
+    {
+      "id": "cnt_9af20855e8fc4e",
+      "type": "drama",
+      "title": "Zanjeerain’s Journey",
+      "channel": "HUM TV",
+      "episodes": 39,
+      "reason": "character_or_actor_journey_compilation"
+    },
+    {
+      "id": "cnt_80ba2452861546",
+      "type": "drama",
+      "title": "The Rewind Button⏪ Udaari",
+      "channel": "HUM TV",
+      "episodes": 89,
+      "reason": "rewind_button_clip_compilation"
+    },
+    {
+      "id": "cnt_398425e2477847",
+      "type": "drama",
+      "title": "Sarbiya's Journey 😍",
+      "channel": "HUM TV",
+      "episodes": 11,
+      "reason": "character_or_actor_journey_compilation"
+    },
+    {
+      "id": "cnt_fbb9fa52a98947",
+      "type": "drama",
+      "title": "Aap Ki Izzat (Journey)",
+      "channel": "HUM TV",
+      "episodes": 11,
+      "reason": "character_or_actor_journey_compilation"
+    },
+    {
+      "id": "cnt_5aba089596b043",
+      "type": "drama",
+      "title": "Aangan | Scene Stealers 👀🔥",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_d28139dcd44743",
+      "type": "drama",
+      "title": "Sajal Aly's Journey",
+      "channel": "HUM TV",
+      "episodes": 4,
+      "reason": "character_or_actor_journey_compilation"
+    },
+    {
+      "id": "cnt_38b9282e55d846",
+      "type": "drama",
+      "title": "Hurmat’s Journey",
+      "channel": "HUM TV",
+      "episodes": 11,
+      "reason": "character_or_actor_journey_compilation"
+    },
+    {
+      "id": "cnt_3973aafc175b4d",
+      "type": "movie",
+      "title": "Mere Humsafar",
+      "channel": "Labela Films",
+      "releaseYear": 1970,
+      "episodes": 0,
+      "reason": "old_foreign_zero_ep_movie_1970"
+    },
+    {
+      "id": "cnt_91ac11bec3b149",
+      "type": "movie",
+      "title": "Hook",
+      "channel": "TriStar Pictures",
+      "releaseYear": 1991,
+      "episodes": 0,
+      "reason": "old_foreign_zero_ep_movie_1991"
+    },
+    {
+      "id": "cnt_a0296b192d3348",
+      "type": "movie",
+      "title": "Dastak",
+      "channel": "Vishesh Films",
+      "releaseYear": 1996,
+      "episodes": 0,
+      "reason": "old_foreign_zero_ep_movie_1996"
+    },
+    {
+      "id": "cnt_6e839eadddf245",
+      "type": "movie",
+      "title": "Ishq Hai Tumse",
+      "channel": "Padmalaya Studios",
+      "releaseYear": 2004,
+      "episodes": 0,
+      "reason": "old_foreign_zero_ep_movie_2004"
+    },
+    {
+      "id": "cnt_7aacf7c8a48849",
+      "type": "drama",
+      "title": "Exceptional Scenes",
+      "channel": "ARY Digital",
+      "episodes": 73,
+      "reason": "episode_scene_clips"
+    },
+    {
+      "id": "cnt_7b8c3b40d5e649",
+      "type": "drama",
+      "title": "Feedback",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "episodes": 4,
+      "reason": "audience_feedback_clips"
+    },
+    {
+      "id": "cnt_50d74ba6431d4d",
+      "type": "drama",
+      "title": "Comedy Adda",
+      "channel": "ARY Digital",
+      "episodes": 6,
+      "reason": "comedy_adda_non_drama_show"
+    },
+    {
+      "id": "cnt_e4b23d7a0bd340",
+      "type": "drama",
+      "title": "Bulbulay - Non Stop Comedy",
+      "channel": "ARY Digital",
+      "episodes": 696,
+      "reason": "clip_compilation_duplicate_of_bulbulay"
+    },
+    {
+      "id": "cnt_f5ab8f92a28b4f",
+      "type": "drama",
+      "title": "Comedy Adda Season 2",
+      "channel": "ARY Digital",
+      "episodes": 14,
+      "reason": "comedy_adda_non_drama_show"
+    },
+    {
+      "id": "cnt_1aa68bef21004f",
+      "type": "drama",
+      "title": "Best of Kaisi Teri Khudgharzi",
+      "channel": "ARY Digital",
+      "episodes": 48,
+      "reason": "best_of_clip_compilation"
+    },
+    {
+      "id": "cnt_09c91f78e2d940",
+      "type": "drama",
+      "title": "The Knock Knock Show",
+      "channel": "ARY Digital",
+      "episodes": 26,
+      "reason": "talk_show_non_drama"
+    },
+    {
+      "id": "cnt_083a2c4933e346",
+      "type": "drama",
+      "title": "Best of The Knock Knock Show",
+      "channel": "ARY Digital",
+      "episodes": 92,
+      "reason": "talk_show_non_drama"
+    },
+    {
+      "id": "cnt_aca7b850198f45",
+      "type": "drama",
+      "title": "Best of ARY Digital | 2024",
+      "channel": "ARY Digital",
+      "episodes": 178,
+      "reason": "best_of_clip_compilation"
+    },
+    {
+      "id": "cnt_d5fbabc6dfa748",
+      "type": "drama",
+      "title": "The Knock Knock Show - 2024",
+      "channel": "ARY Digital",
+      "episodes": 13,
+      "reason": "talk_show_non_drama"
+    },
+    {
+      "id": "cnt_9326fb55495f43",
+      "type": "drama",
+      "title": "Comedy Kings - S1",
+      "channel": "ARY Digital",
+      "episodes": 19,
+      "reason": "comedy_kings_non_drama_show"
+    },
+    {
+      "id": "cnt_70fa599d65b940",
+      "type": "drama",
+      "title": "Comedy Kings S2",
+      "channel": "ARY Digital",
+      "episodes": 21,
+      "reason": "comedy_kings_non_drama_show"
+    },
+    {
+      "id": "cnt_72b3a20b3c7749",
+      "type": "drama",
+      "title": "Comedy Kings Season 3",
+      "channel": "ARY Digital",
+      "episodes": 19,
+      "reason": "comedy_kings_non_drama_show"
+    },
+    {
+      "id": "cnt_663ff79f86cf4f",
+      "type": "drama",
+      "title": "Best of ARY Digital: Most Watched Dramas",
+      "channel": "ARY Digital",
+      "episodes": 129,
+      "reason": "best_of_clip_compilation"
+    },
+    {
+      "id": "cnt_9e783c29f3cc4f",
+      "type": "movie",
+      "title": "Ijaazat",
+      "channel": "Goldmines Telefilms",
+      "releaseYear": 1987,
+      "episodes": 0,
+      "reason": "old_foreign_zero_ep_movie_1987"
+    },
+    {
+      "id": "cnt_027009aa309d41",
+      "type": "drama",
+      "title": "What's New",
+      "channel": "ARY Digital",
+      "releaseYear": 2026,
+      "episodes": 4692,
+      "reason": "mixed_youtube_upload_feed_dump"
+    },
+    {
+      "id": "cnt_96bbc7f1fea140",
+      "type": "drama",
+      "title": "What's New Scooby-Doo?",
+      "channel": "ARY Digital",
+      "releaseYear": 2026,
+      "episodes": 285,
+      "reason": "mixed_youtube_upload_feed_dump"
+    }
+  ],
+  "preservedSpecialChecks": {
+    "danishTaimoorFerozeKhanPre2016": [
+      {
+        "id": "cnt_aa5f06bf0f4040",
+        "title": "Kitni Girhain Baaki Hain",
+        "year": 2011
+      },
+      {
+        "id": "cnt_0b7d0a4d9ebc49",
+        "title": "Chup Raho",
+        "year": 2014
+      }
+    ],
+    "aryHookDramaPreserved": true,
+    "eidTelefilmMoviesPreserved": 105,
+    "geoKhanDramaPreservedForMetadataFix": true
+  },
+  "ownerReviewPre2024UnverifiedCount": 199,
+  "ownerReviewPre2024Sample": [
+    {
+      "id": "cnt_875269df7d494a",
+      "title": "Aangan",
+      "channel": "HUM TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_0b4451087a3b4a",
+      "title": "Chupke Chupke",
+      "channel": "HUM TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 15,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_0d5eaaab793c47",
+      "title": "Ishq Murshid",
+      "channel": "HUM TV",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 32,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6d3d51464aca49",
+      "title": "Meray Paas Tum Ho",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_84337796cc7a46",
+      "title": "Mere HumSafar",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 40,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2889bd99941248",
+      "title": "Kabuli Pulao",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 19,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e36df1c5e8e447",
+      "title": "Tumharey Husn Kay Naam",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_acb41f56c95a40",
+      "title": "Shanaas",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 22,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_11e135438c1647",
+      "title": "College Gate",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_95e33b3d3bc449",
+      "title": "Daurr",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 10,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d3e486d3c86344",
+      "title": "Nauroz",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 16,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e323682530ed41",
+      "title": "101 Talaqain",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_03109a47148b42",
+      "title": "22 Qadam",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 32,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_650268a35a3945",
+      "title": "Working Women",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 16,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_974d2a65db5743",
+      "title": "Fatima Feng",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 39,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d555953539a448",
+      "title": "Shikaari",
+      "channel": "Green Entertainment",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 20,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_846dfa2ec27740",
+      "title": "Gumn",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 14,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_969495d181644d",
+      "title": "Mor Chaal",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 36,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c10a6a0d41ab4d",
+      "title": "Standup Girl",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 35,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_f1f4409b66d940",
+      "title": "Serial Killer",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 11,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_33e156bc10564d",
+      "title": "Rafta Rafta",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 7,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e5df22c5126f4a",
+      "title": "Farzar",
+      "channel": "Green Entertainment",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_759850ea5e354c",
+      "title": "Jindo",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 52,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_4fd23ced568f4e",
+      "title": "Laaj",
+      "channel": "Green Entertainment",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 50,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b6c5664138a441",
+      "title": "Wafa",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 20,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6694694fb60347",
+      "title": "Dhaani (serial)",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_739e3e6ed12e4b",
+      "title": "Izn-e-Rukhsat",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 44,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_65f8924105604c",
+      "title": "Marzi",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 3,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c618253754754e",
+      "title": "Thora Sa Aasman",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 21,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_447c82f5d5074b",
+      "title": "Khuda Aur Muhabbat season 2",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 6,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_62662b5e4f2d42",
+      "title": "Tere Bina",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_9cd77c4ab23a4a",
+      "title": "Yaar-e-Bewafa",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c5882d6015584a",
+      "title": "Khaali Haath",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_1d313814890948",
+      "title": "Bholi Bano",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 49,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_999f5ad6bfeb41",
+      "title": "Hiddat",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 29,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_34d5b656f9654c",
+      "title": "Malkin",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 22,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_92e6e180d68643",
+      "title": "Adhoora Bandhan",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 42,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_9ae1f68668364e",
+      "title": "Tishnagi Dil Ki",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_f788fd7335e24b",
+      "title": "Shayad",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 23,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_12c64212564944",
+      "title": "Bedardi Saiyaan",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_55a960e7431d43",
+      "title": "Aik Thi Rania",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_4fa8941c541242",
+      "title": "Zamani Manzil Kay Maskharay",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 48,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_83fb6d54af4b43",
+      "title": "Mera Haq",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 65,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_a8b2a74e7ce44b",
+      "title": "Hina Ki Khushboo",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 53,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_83f559ff0b5547",
+      "title": "Silsilay",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_09d3552c4fb847",
+      "title": "Ghar Titli Ka Par",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 35,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_3bef083722014e",
+      "title": "Khalish",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 36,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_1907e27a073f43",
+      "title": "Kaif-e-Baharan",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d89d02e0f0ff42",
+      "title": "Sangdil",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 64,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_14c4e1cfad4846",
+      "title": "Tohmat",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 39,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_086acfbee23245",
+      "title": "Seerat",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 50,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2f20f046d26940",
+      "title": "Dolly Darling",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 66,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_115cccb3eae94d",
+      "title": "Darr Khuda Say",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 40,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_8de8bb89b2df41",
+      "title": "Meray Mohsin",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_1ad9fa14dcc94f",
+      "title": "Dil-e-Gumshuda",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 34,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6b30998c29884c",
+      "title": "Ramz-e-Ishq",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 28,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_24e641c8ec7541",
+      "title": "Alif",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_76991d84e21d49",
+      "title": "Meray Dost Meray Yaar",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 7,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_62c5e1ead0764e",
+      "title": "Kahin Deep Jalay",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 33,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_637b3a1d079e46",
+      "title": "Mohabbat Na Kariyo",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    }
+  ],
+  "ownerReviewAll": [
+    {
+      "id": "cnt_875269df7d494a",
+      "title": "Aangan",
+      "channel": "HUM TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_0b4451087a3b4a",
+      "title": "Chupke Chupke",
+      "channel": "HUM TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 15,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_0d5eaaab793c47",
+      "title": "Ishq Murshid",
+      "channel": "HUM TV",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 32,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6d3d51464aca49",
+      "title": "Meray Paas Tum Ho",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_84337796cc7a46",
+      "title": "Mere HumSafar",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 40,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2889bd99941248",
+      "title": "Kabuli Pulao",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 19,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e36df1c5e8e447",
+      "title": "Tumharey Husn Kay Naam",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_acb41f56c95a40",
+      "title": "Shanaas",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 22,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_11e135438c1647",
+      "title": "College Gate",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_95e33b3d3bc449",
+      "title": "Daurr",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 10,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d3e486d3c86344",
+      "title": "Nauroz",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 16,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e323682530ed41",
+      "title": "101 Talaqain",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_03109a47148b42",
+      "title": "22 Qadam",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 32,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_650268a35a3945",
+      "title": "Working Women",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 16,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_974d2a65db5743",
+      "title": "Fatima Feng",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 39,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d555953539a448",
+      "title": "Shikaari",
+      "channel": "Green Entertainment",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 20,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_846dfa2ec27740",
+      "title": "Gumn",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 14,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_969495d181644d",
+      "title": "Mor Chaal",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 36,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c10a6a0d41ab4d",
+      "title": "Standup Girl",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 35,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_f1f4409b66d940",
+      "title": "Serial Killer",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 11,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_33e156bc10564d",
+      "title": "Rafta Rafta",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 7,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e5df22c5126f4a",
+      "title": "Farzar",
+      "channel": "Green Entertainment",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_759850ea5e354c",
+      "title": "Jindo",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 52,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_4fd23ced568f4e",
+      "title": "Laaj",
+      "channel": "Green Entertainment",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 50,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b6c5664138a441",
+      "title": "Wafa",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 20,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6694694fb60347",
+      "title": "Dhaani (serial)",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_739e3e6ed12e4b",
+      "title": "Izn-e-Rukhsat",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 44,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_65f8924105604c",
+      "title": "Marzi",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 3,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c618253754754e",
+      "title": "Thora Sa Aasman",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 21,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_447c82f5d5074b",
+      "title": "Khuda Aur Muhabbat season 2",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 6,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_62662b5e4f2d42",
+      "title": "Tere Bina",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_9cd77c4ab23a4a",
+      "title": "Yaar-e-Bewafa",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c5882d6015584a",
+      "title": "Khaali Haath",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_1d313814890948",
+      "title": "Bholi Bano",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 49,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_999f5ad6bfeb41",
+      "title": "Hiddat",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 29,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_34d5b656f9654c",
+      "title": "Malkin",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 22,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_92e6e180d68643",
+      "title": "Adhoora Bandhan",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 42,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_9ae1f68668364e",
+      "title": "Tishnagi Dil Ki",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_f788fd7335e24b",
+      "title": "Shayad",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 23,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_12c64212564944",
+      "title": "Bedardi Saiyaan",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_55a960e7431d43",
+      "title": "Aik Thi Rania",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_4fa8941c541242",
+      "title": "Zamani Manzil Kay Maskharay",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 48,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_83fb6d54af4b43",
+      "title": "Mera Haq",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 65,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_a8b2a74e7ce44b",
+      "title": "Hina Ki Khushboo",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 53,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_83f559ff0b5547",
+      "title": "Silsilay",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_09d3552c4fb847",
+      "title": "Ghar Titli Ka Par",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 35,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_3bef083722014e",
+      "title": "Khalish",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 36,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_1907e27a073f43",
+      "title": "Kaif-e-Baharan",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d89d02e0f0ff42",
+      "title": "Sangdil",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 64,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_14c4e1cfad4846",
+      "title": "Tohmat",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 39,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_086acfbee23245",
+      "title": "Seerat",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 50,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2f20f046d26940",
+      "title": "Dolly Darling",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 66,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_115cccb3eae94d",
+      "title": "Darr Khuda Say",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 40,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_8de8bb89b2df41",
+      "title": "Meray Mohsin",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_1ad9fa14dcc94f",
+      "title": "Dil-e-Gumshuda",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 34,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6b30998c29884c",
+      "title": "Ramz-e-Ishq",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 28,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_24e641c8ec7541",
+      "title": "Alif",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_76991d84e21d49",
+      "title": "Meray Dost Meray Yaar",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 7,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_62c5e1ead0764e",
+      "title": "Kahin Deep Jalay",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 33,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_637b3a1d079e46",
+      "title": "Mohabbat Na Kariyo",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_85fa6a156f6f4b",
+      "title": "Tu Mera Junoon",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 58,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_601e26f631ec44",
+      "title": "Mohabbat Tumse Nafrat Hai",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 9,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_3a6b57d6a77f41",
+      "title": "Munafiq",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 53,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c78a713b57a041",
+      "title": "Khoob Seerat",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 78,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_74d8b0337a4c45",
+      "title": "Muqaddar",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 38,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_77705693c6be4f",
+      "title": "Raaz-e-Ulfat",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 38,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_01c0382ed7fd42",
+      "title": "Dikhawa",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_49de297ecbf846",
+      "title": "Tamanna",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 62,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b4eeff203b734b",
+      "title": "Umeed",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 73,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_96ecd01c717e4b",
+      "title": "Fitrat",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 93,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_da6eb1dcbaf74d",
+      "title": "Main Agar Chup Hoon",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 93,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c1b57a5d603440",
+      "title": "Qayamat",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 47,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_fa0f68cfe12948",
+      "title": "Fitoor",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 47,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_9a691ff3897e4d",
+      "title": "Mujhe Khuda Pay Yaqeen Hai",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 105,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_8705f6b685cd4a",
+      "title": "Ishq Jalebi",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 33,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_ad44a22698f14a",
+      "title": "Mohlat",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 65,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d2577c3b434846",
+      "title": "Dour",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 41,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_07af7b89a8eb4a",
+      "title": "Bechari Qudsia",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 69,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_42e6edd2dcc849",
+      "title": "Rang Mahal",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 92,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c79b8ed440124c",
+      "title": "Banno",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 108,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_4f9724edc4db42",
+      "title": "Mohabbat Chor Di Maine",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 51,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_5b59a6aa43434c",
+      "title": "Dil-e-Momin",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 49,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_a4ab2bca9d1a48",
+      "title": "Fasiq",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 106,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_37c71af0902548",
+      "title": "Jo Bichar Gaye",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 14,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_bc940d56966e48",
+      "title": "Inteqam",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 74,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e2b5f1a9fc344f",
+      "title": "Badzaat",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 44,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e4b9de128cb64f",
+      "title": "Meray Humnasheen",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 43,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_34638bd90d5043",
+      "title": "Dil Awaiz (2022 TV series)",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 41,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_10271156dc454e",
+      "title": "Chauraha",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 34,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_815e2ab74d3644",
+      "title": "Team Muhafiz",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 10,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c75d328cc0a946",
+      "title": "Zakham",
+      "channel": "Geo TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 46,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_3d035b9e903a49",
+      "title": "Guddu",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 74,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_622ac2a81a274c",
+      "title": "Qalandar",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 60,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_402345870cc240",
+      "title": "Tere Bin (2022 TV series)",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 58,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_68883da93ae84f",
+      "title": "Heer",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 22,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_69a9539973874d",
+      "title": "Heer Da Hero",
+      "channel": "Geo TV",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 33,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_830f16297b6647",
+      "title": "Sirf Tum",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 48,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e1bb75aa42534e",
+      "title": "Jannat Se Aagay",
+      "channel": "Geo TV",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b275c3be514947",
+      "title": "Hadsa",
+      "channel": "Geo TV",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b21cb446cfea49",
+      "title": "Mannat Murad",
+      "channel": "Geo TV",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 33,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_cb9b6cd7128a4d",
+      "title": "Beyhadh",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 41,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_baadc764056340",
+      "title": "Aafat",
+      "channel": "Geo TV",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 80,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_329016c8315147",
+      "title": "Guddi",
+      "channel": "Geo TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 115,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_75922c2e20474e",
+      "title": "Daayan",
+      "channel": "Geo TV",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 88,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_64f62403f5694a",
+      "title": "Kathputli",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 112,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e3efa3a6b30d4d",
+      "title": "#hashtag",
+      "channel": "Geo TV",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 4,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_12aa62d7b76a45",
+      "title": "Masoom",
+      "channel": "HUM TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 38,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_153e94c9520b4d",
+      "title": "Sang-e-Mah",
+      "channel": "HUM TV",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_bf123715d41c4b",
+      "title": "Phir Wohi Mohabbat",
+      "channel": "HUM TV",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 22,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c329824675dd49",
+      "title": "Dil Lagi",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2fae58aecb3d4d",
+      "title": "Mein Mehru Hoon",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 100,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_78d33b60605b41",
+      "title": "Naimat",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_ecc2a96786ce4f",
+      "title": "Khuda Mera Bhi Hai",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 38,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_87b6b01deee84a",
+      "title": "Waada",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 23,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_4f2bbafc74ba43",
+      "title": "Bay Khudi",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_fa999cfdaf4242",
+      "title": "Yeh Ishq",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 21,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_ddee5aee97bd45",
+      "title": "Muqabil",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_9a251519565940",
+      "title": "Sun Yaara",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 28,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_df2fc648b80642",
+      "title": "Rasm E Duniya",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 57,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_804bc50463f84f",
+      "title": "Iltija",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 29,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_297cddcae52241",
+      "title": "Mubarak Ho Beti Hui Hai",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_94758086369242",
+      "title": "Zakham",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2349fb1b7e1249",
+      "title": "Teri Raza",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c1fee03ed08645",
+      "title": "Badnaam",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 29,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_84c68de68f9a46",
+      "title": "Ghairat",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 16,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e2084646281649",
+      "title": "Aangan (2018 TV series)",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 36,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_03891820e6ba45",
+      "title": "Qurban",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 45,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_9a899674855543",
+      "title": "Pukaar",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6952d713785345",
+      "title": "Aakhri Station",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 7,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b9c553c8c76c4d",
+      "title": "Noor ul Ain",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 23,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_4300dd07567544",
+      "title": "Bay Dardi",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 21,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e6f27977b5514d",
+      "title": "Visaal",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6f4f14d9ecd140",
+      "title": "Lashkara",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 54,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_bbebf757362642",
+      "title": "Khasara",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 21,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_da19a30d14a145",
+      "title": "Meri Guriya",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 14,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_6a59e3b48b344e",
+      "title": "Mere Khudaya",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d8048e88008e47",
+      "title": "Koi Chand Rakh",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 28,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_a630fd974ff74f",
+      "title": "Haiwan",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 22,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_46cfe52c2fb042",
+      "title": "Dil Mom Ka Diya",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 52,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_017d7c01670349",
+      "title": "Khudparast",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_a176b10ca8564d",
+      "title": "Balaa",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 72,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2513eae902f343",
+      "title": "Beti",
+      "channel": "ARY Digital",
+      "releaseYear": 2018,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_70ee2eed831842",
+      "title": "Cheekh",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_cbf26230146d44",
+      "title": "Kaisa Hai Naseeban",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_91f70bc52f964d",
+      "title": "Hania",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_70b49ef4ae1a48",
+      "title": "Do Bol",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_f893cb676f4241",
+      "title": "Gul-o-Gulzar",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_63d873fa917048",
+      "title": "Surkh Chandni",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_af073d65c13d49",
+      "title": "Jhooti",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 26,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_467d4b4e6fb146",
+      "title": "Mera Dil Mera Dushman",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 64,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_698b409ba45e4f",
+      "title": "Bikhray Moti",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 25,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_204baeae365249",
+      "title": "Jalan",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_baa07e98796d43",
+      "title": "Dushman e Jaan",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 28,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_dee13b53025b4c",
+      "title": "Log Kya Kahenge (2020 TV series)",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b1fefc5afd464a",
+      "title": "Nand",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 146,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2acecad961d04e",
+      "title": "Ghisi Piti Mohabbat",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 28,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_dfc4f7cd1ca849",
+      "title": "Prem Gali",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 32,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_16fab1d9910c4b",
+      "title": "Dunk",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 32,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d32d7c69f0de4d",
+      "title": "Pehli Si Muhabbat",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 37,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_95456e8eac9141",
+      "title": "Azmaish",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 62,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d331ab1c2a004c",
+      "title": "Neeli Zinda Hai",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 39,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_eddbcc657c4548",
+      "title": "Berukhi",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 31,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_ff00b4b93d384b",
+      "title": "Sinf-e-Aahan",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 23,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_1cf8ee6dc23043",
+      "title": "Teri Rah Mein",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 63,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2d427e54f4354f",
+      "title": "Yeh Na Thi Hamari Qismat",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 32,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_f8386fb9a9ff41",
+      "title": "Aik Sitam Aur",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 62,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_a2fa847b77104d",
+      "title": "Fraud",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 35,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_33c59270024945",
+      "title": "Pyar Deewangi Hai",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 30,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_8f063e505a4947",
+      "title": "Woh Pagal Si",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 62,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_bea8f507826349",
+      "title": "Tamasha",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 48,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_173d5efbcb8949",
+      "title": "Taqdeer",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 56,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_59a231addbf147",
+      "title": "Betiyaan",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 71,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b3910ad8835942",
+      "title": "Pinjra",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 28,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_c06216104e154f",
+      "title": "Mujhe Pyaar Hua Tha",
+      "channel": "ARY Digital",
+      "releaseYear": 2022,
+      "viewCount": 0,
+      "episodes": 32,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_eb91b050ff0244",
+      "title": "Hook",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 33,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_38c71f0906e048",
+      "title": "Samjhota",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 53,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_01e1133e036c42",
+      "title": "Kuch Ankahi",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 27,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d8cd5392ae0849",
+      "title": "Sar-e-Rah",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 6,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_983c91807ca244",
+      "title": "Tere Ishq Ke Naam",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 34,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e071a3921c4749",
+      "title": "Baby Baji",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 65,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_917ee0bd83bb43",
+      "title": "Mayi Ri",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 66,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_f7d2fc3db51145",
+      "title": "Jaisay Aapki Marzi",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 36,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_427ad540deb941",
+      "title": "Ehsaan Faramosh",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 64,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_181a5514178445",
+      "title": "Dhoka",
+      "channel": "ARY Digital",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 34,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_3a1c3b4df55546",
+      "title": "Kaafir",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 22,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_569e07dfb68449",
+      "title": "Aisi Hai Tanhai",
+      "channel": "ARY Digital",
+      "releaseYear": 2017,
+      "viewCount": 0,
+      "episodes": 53,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_b992127eb67741",
+      "title": "Bharam",
+      "channel": "ARY Digital",
+      "releaseYear": 2019,
+      "viewCount": 0,
+      "episodes": 75,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_f76a750099de41",
+      "title": "Nakaab",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 62,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_dcd792fa8aee47",
+      "title": "Mera Yaar Miladay",
+      "channel": "ARY Digital",
+      "releaseYear": 2016,
+      "viewCount": 0,
+      "episodes": 44,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_303129b57d1d42",
+      "title": "Wonderland",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 13,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e6fb19d1007646",
+      "title": "Breaking News",
+      "channel": "Green Entertainment",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 24,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_e2168a2f4de344",
+      "title": "Rani",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 44,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d618a76c678e48",
+      "title": "Khan!",
+      "channel": "Geo TV",
+      "releaseYear": 1975,
+      "viewCount": 0,
+      "episodes": 161,
+      "reason": "Wrong 1975 CBS metadata attached to real 161-ep Geo TV drama — preserved for Owner metadata fix"
+    },
+    {
+      "id": "cnt_040ec6dd429a40",
+      "title": "Uraan (2010 TV series)",
+      "channel": "Geo TV",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 44,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_811847ddf79047",
+      "title": "Khuda aur Mohabbat",
+      "channel": "Geo TV",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 39,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_068783037df64f",
+      "title": "Nikah (serial)",
+      "channel": "Geo TV",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 97,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_2a2f4ece16d14e",
+      "title": "Bojh",
+      "channel": "Geo TV",
+      "releaseYear": 2023,
+      "viewCount": 0,
+      "episodes": 77,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_d14212c0f8bf40",
+      "title": "Ghar Jamai",
+      "channel": "ARY Digital",
+      "releaseYear": 2020,
+      "viewCount": 0,
+      "episodes": 101,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    },
+    {
+      "id": "cnt_ccf50750510d4b",
+      "title": "Mein Hari Piya",
+      "channel": "ARY Digital",
+      "releaseYear": 2021,
+      "viewCount": 0,
+      "episodes": 63,
+      "reason": "Pre-2024 drama with no verified external view count (never auto-deleted)"
+    }
+  ]
+}
