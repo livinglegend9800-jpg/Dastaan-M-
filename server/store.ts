@@ -45,6 +45,9 @@ export interface StoredUser {
   lastLoginAt?: string;
   loginCount?: number;
   lastInactivityReminderAt?: string;
+  appActiveSeconds?: number;
+  watchTimeSeconds?: number;
+  dailyMetrics?: Record<string, { appSeconds: number; watchSeconds: number; plays: number }>;
   createdAt: string;
   updatedAt: string;
 }
@@ -128,6 +131,10 @@ export interface AppStoreData {
   analytics: {
     guestSessions: number;
     totalPlays: number;
+    dailyMetrics?: Record<
+      string,
+      { appSeconds: number; watchSeconds: number; plays: number; guestActiveSessions: number }
+    >;
     recentPlayEvents: {
       contentId: string;
       episodeId?: string;
@@ -334,6 +341,7 @@ const DEFAULT_STORE: AppStoreData = {
   analytics: {
     guestSessions: 0,
     totalPlays: 0,
+    dailyMetrics: {},
     recentPlayEvents: [],
   },
 };

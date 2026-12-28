@@ -2,18 +2,53 @@
   "workerEnabled": true,
   "status": "waiting",
   "workerStartedAt": "2026-12-27T11:24:39.490Z",
-  "lastTickAt": "2026-12-27T13:52:53.687Z",
-  "nextScheduledTickAt": "2026-12-27T13:53:53.687Z",
+  "lastTickAt": "2026-12-28T05:13:53.375Z",
+  "nextScheduledTickAt": "2026-12-28T05:14:53.375Z",
   "tickIntervalSeconds": 60,
-  "ticksCompleted": 88,
+  "ticksCompleted": 91,
   "recoveriesPerformed": 0,
   "schedulesAutoCreated": 2,
   "autoAdvancesPerformed": 6,
   "consecutiveWorkerErrors": 0,
   "lastError": null,
-  "lastActionSummary": "Healthy (scheduled): Now \"Zabt Ep 3\" → Next \"Zabt Ep 4\" · 12 PKT slot(s) · 0 missed On-Air gaps · AutoSync jobs: 3",
+  "lastActionSummary": "Healthy (scheduled): Now \"Zabt Ep 3\" → Next \"Zabt Ep 4\" · 20 PKT slot(s) · 0 missed On-Air gaps · AutoSync jobs: 3",
   "alerts": [],
   "activityLog": [
+    {
+      "id": "lalog_831a3eaf84",
+      "timestamp": "2026-12-28T05:13:53.463Z",
+      "pktTime": "2026-12-28 10:13 PKT",
+      "type": "monitor",
+      "status": "ok",
+      "summary": "Healthy (scheduled): Now \"Zabt Ep 3\" → Next \"Zabt Ep 4\" · 20 PKT slot(s) · 0 missed On-Air gaps · AutoSync jobs: 3",
+      "details": "Mode=auto, Enabled=true, ActiveFailed=0"
+    },
+    {
+      "id": "lalog_e265a957cc",
+      "timestamp": "2026-12-28T05:12:53.467Z",
+      "pktTime": "2026-12-28 10:12 PKT",
+      "type": "monitor",
+      "status": "ok",
+      "summary": "Healthy (scheduled): Now \"Zabt Ep 3\" → Next \"Zabt Ep 4\" · 20 PKT slot(s) · 0 missed On-Air gaps · AutoSync jobs: 3",
+      "details": "Mode=auto, Enabled=true, ActiveFailed=0"
+    },
+    {
+      "id": "lalog_f6a4860c57",
+      "timestamp": "2026-12-28T05:11:57.546Z",
+      "pktTime": "2026-12-28 10:11 PKT",
+      "type": "monitor",
+      "status": "ok",
+      "summary": "Healthy (scheduled): Now \"Zabt Ep 3\" → Next \"Zabt Ep 4\" · 20 PKT slot(s) · 0 missed On-Air gaps · AutoSync jobs: 3",
+      "details": "Mode=auto, Enabled=true, ActiveFailed=0"
+    },
+    {
+      "id": "lalog_908b38e607",
+      "timestamp": "2026-12-28T05:11:53.372Z",
+      "pktTime": "2026-12-28 10:11 PKT",
+      "type": "worker",
+      "status": "ok",
+      "summary": "Continuous backend LIVE Control Agent worker started (15s timeline tick / 60s monitor tick)."
+    },
     {
       "id": "lalog_32d43185be",
       "timestamp": "2026-12-27T13:52:53.778Z",
@@ -869,32 +904,6 @@
       "status": "ok",
       "summary": "Healthy (scheduled): Now \"Zabt Ep 2\" → Next \"Zabt Ep 3\" · 12 PKT slot(s) · 0 missed On-Air gaps · AutoSync jobs: 3",
       "details": "Mode=auto, Enabled=true, ActiveFailed=0"
-    },
-    {
-      "id": "lalog_f4c7a493e9",
-      "timestamp": "2026-12-27T11:25:39.568Z",
-      "pktTime": "2026-12-27 16:25 PKT",
-      "type": "monitor",
-      "status": "ok",
-      "summary": "Healthy (scheduled): Now \"Zabt Ep 2\" → Next \"Zabt Ep 3\" · 12 PKT slot(s) · 0 missed On-Air gaps · AutoSync jobs: 3",
-      "details": "Mode=auto, Enabled=true, ActiveFailed=0"
-    },
-    {
-      "id": "lalog_c1e7a995fc",
-      "timestamp": "2026-12-27T11:24:45.097Z",
-      "pktTime": "2026-12-27 16:24 PKT",
-      "type": "recovery",
-      "status": "ok",
-      "summary": "Auto-built 12-slot PKT schedule for 2026-12-27 · Broadcast timeline advanced to Zabt Ep 2 (timeline_advance_schedule)",
-      "details": "Mode=auto, Enabled=true, ActiveFailed=0"
-    },
-    {
-      "id": "lalog_ed4ffd6f30",
-      "timestamp": "2026-12-27T11:24:39.490Z",
-      "pktTime": "2026-12-27 16:24 PKT",
-      "type": "worker",
-      "status": "ok",
-      "summary": "Continuous backend LIVE Control Agent worker started (15s timeline tick / 60s monitor tick)."
     }
   ]
 }

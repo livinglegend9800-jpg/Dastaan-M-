@@ -35,6 +35,9 @@ interface ProfileSettingsScreenProps {
     version?: string;
     releaseNotes?: string;
     externalRedirect?: boolean;
+    sha256?: string | null;
+    leanbackReady?: boolean;
+    workflowPresent?: boolean;
   };
   integrations: {
     firebaseConfigured: boolean;
@@ -633,16 +636,28 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
               <Smartphone className="h-5 w-5 text-[#38BDF8]" />
             </div>
             <div className="space-y-1">
-              <h3 className="font-display font-semibold text-base text-white">
-                Dastaan M+ for Android{apkInfo.version ? ` (v${apkInfo.version})` : ''}
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-display font-semibold text-base text-white">
+                  Dastaan M+ for Android{apkInfo.version ? ` (${apkInfo.version})` : ''}
+                </h3>
+                {apkInfo.leanbackReady && (
+                  <span className="px-2 py-0.5 rounded-md bg-[#0EA5E9]/15 border border-[#0EA5E9]/35 text-[10px] font-semibold text-[#38BDF8]">
+                    Mobile + Android TV Ready
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-[#C0C7C4] leading-relaxed">
                 {apkInfo.available
-                  ? 'Download the official Android APK directly to install Dastaan M+ on your device.'
-                  : 'Official Android APK direct download link can be published by the Admin.'}
+                  ? 'Download the official Android APK directly to install Dastaan M+ on your phone or Android TV.'
+                  : 'Official Android APK binary has not been published to this server yet.'}
                 {apkSizeMb ? ` Package size: ${apkSizeMb}.` : ''}
                 {apkInfo.releaseNotes ? ` ${apkInfo.releaseNotes}` : ''}
               </p>
+              {apkInfo.sha256 && (
+                <p className="text-[11px] font-mono text-[#8295AD] break-all">
+                  SHA-256: <span className="text-[#DCEBFA]">{apkInfo.sha256.slice(0, 16)}…{apkInfo.sha256.slice(-8)}</span>
+                </p>
+              )}
             </div>
           </div>
 
@@ -756,6 +771,10 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
             />
             Cloudflare Stream: {integrations.cloudflareConfigured ? 'Connected' : 'Secrets Required'}
           </span>
+        </div>
+        <div className="pt-2.5 mt-2.5 border-t border-white/10 text-[11px] text-[#9EB0C7] leading-relaxed">
+          <strong className="text-white font-semibold">Privacy &amp; Usage Analytics:</strong>{' '}
+          Dastaan M+ records watchlist items, playback progress, foreground active time, and video watch time to sync Continue Watching across your devices and improve live reliability. Passwords and authentication tokens are never exposed in analytics.
         </div>
       </section>
     </div>

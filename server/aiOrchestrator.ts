@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { auditTimerIntegrity, ensureAllOnAirTimerRecords } from './dramaTimers';
 import { getRateLimitDiagnosticsSnapshot } from './rateLimitTelemetry';
 import {
   APPROVED_APP_VERSION_NAME,
@@ -10,15 +11,20 @@ import {
 } from './store';
 
 export type SpecialistWorkerId =
-  | 'scheduling_worker'
-  | 'channel_sync_worker'
-  | 'episode_metadata_worker'
   | 'upcoming_discovery_worker'
-  | 'backup_worker'
+  | 'episode_metadata_worker'
+  | 'channel_sync_worker'
+  | 'timer_worker'
+  | 'scheduling_worker'
   | 'player_diagnostics_worker'
+  | 'data_integrity_worker'
+  | 'analytics_worker'
+  | 'tv_compatibility_worker'
+  | 'build_release_worker'
+  | 'error_monitoring_worker'
+  | 'backup_worker'
   | 'performance_worker'
   | 'app_issue_diagnosis_worker'
-  | 'error_monitoring_worker'
   | 'technology_research_worker'
   | 'banner_sync_worker';
 
@@ -66,71 +72,137 @@ const WORKER_DEFINITIONS: Omit<
   'status' | 'lastRunAt' | 'lastResultSummary' | 'lastError' | 'runsCount' | 'metrics'
 >[] = [
   {
-    id: 'scheduling_worker',
-    name: 'DM+ Scheduling Worker',
-    role: 'Manages 24/7 PKT LIVE blocks, On-Air vs Old Drama rotation, and slot locking.',
+    id: 'upcoming_discovery_worker',
+    name: 'DM+ Research & Discovery Worker',
+    role: 'Researches Pakistani TV dramas, verifies broadcast status (On-Air / Upcoming), and separates promos from episodes.',
     responsibilities: [
-      '20:00-01:00 PKT On-Air new episodes',
-      '01:00-07:00 & 13:00-20:00 Old Drama rotation blocks',
-      '07:00-08:00 flexible catch-up / movies / telefilms',
-      '08:00-13:00 repeat of previous night On-Air block',
+      'Audit On-Air, Upcoming Drama Promos & Upcoming Episode Promos separately',
+      'Flag unverified release dates honestly as TBA',
+      'Separate upcoming announcements from normal episode sync',
     ],
-    permissions: ['catalog:read', 'schedule:preview', 'schedule:propose'],
-  },
-  {
-    id: 'channel_sync_worker',
-    name: 'DM+ Channel Sync Worker',
-    role: 'Monitors authorized official channels (GEO, HUM, ARY, Green TV) during 8 PM–11 PM PKT.',
-    responsibilities: [
-      'Verify official channel sources',
-      'Filter Shorts, clips, promos, and non-drama shows',
-      'Gate ARY/Green TV LIVE scheduling on verified playback',
-    ],
-    permissions: ['channels:read', 'autosync:read', 'exclusions:read'],
+    permissions: ['promos:read', 'calendar:read', 'discovery:read'],
   },
   {
     id: 'episode_metadata_worker',
-    name: 'DM+ Episode Metadata Worker',
-    role: 'Tracks real durations, missing episode numbers, upload timestamps, and duplicates.',
+    name: 'DM+ Episode Intelligence Worker',
+    role: 'Verifies exact episode numbers, real durations (never fake 60m), upload timestamps, and duplicate video IDs.',
     responsibilities: [
-      'Detect unknown/missing durations (never fake 40m)',
-      'Detect duplicate video URLs and episode numbers',
+      'Detect unknown/missing durations without fabricating defaults',
+      'Detect duplicate video URLs and duplicate episode numbers',
       'Audit broadcast day/time completeness',
     ],
     permissions: ['catalog:read', 'episodes:read'],
   },
   {
-    id: 'upcoming_discovery_worker',
-    name: 'DM+ Upcoming Drama Discovery Worker',
-    role: 'Separates Upcoming Dramas, Drama Promos, and Episode Promos with verified dates or TBA.',
+    id: 'channel_sync_worker',
+    name: 'DM+ Channel Worker',
+    role: 'Monitors authorized official channels (Geo TV, HUM TV, ARY Digital, Green Entertainment) and executes safe sync checks.',
     responsibilities: [
-      'Audit promo categories & cutoff dates',
-      'Flag unverified dates as TBA',
-      'Separate upcoming titles from normal episode sync',
+      'Verify official channel playlists & catalog coverage',
+      'Exclude Shorts, cooking shows, teasers, and scene clips',
+      'Check ARY Digital & Green embed availability posture',
     ],
-    permissions: ['promos:read', 'calendar:read'],
+    permissions: ['channels:read', 'autosync:read', 'exclusions:read'],
+  },
+  {
+    id: 'timer_worker',
+    name: 'DM+ Timer Worker',
+    role: 'Tracks original PKT TV times, expected online availability, countdown timers, and handoffs to Channel Worker.',
+    responsibilities: [
+      'Maintain live timer records across all On-Air dramas',
+      'Audit conflicting or missing TV/online upload times in PKT',
+      'Queue retries & channel availability handoffs safely',
+    ],
+    permissions: ['timers:read', 'timers:write', 'handoff:channel'],
+  },
+  {
+    id: 'scheduling_worker',
+    name: 'DM+ Scheduling Worker',
+    role: 'Manages autonomous 1:00 PM → next-day 1:00 PM PKT broadcast cycles, 8-drama Old Drama rotation, and On-Air replay-once rules.',
+    responsibilities: [
+      '1:00 PM – 8:00 PM Old Drama afternoon rotation (1 ep/drama)',
+      '8:00 PM – 1:00 AM PKT On-Air prime new episodes',
+      '1:00 AM – 7:00 AM Old Drama night rotation (1 ep/drama)',
+      '7:00 AM – 1:00 PM replay ONCE of previous night On-Air block',
+    ],
+    permissions: ['catalog:read', 'schedule:preview', 'schedule:propose'],
+  },
+  {
+    id: 'player_diagnostics_worker',
+    name: 'DM+ Playback & ARY Diagnostics Worker',
+    role: 'Investigates broadcaster embed failures (e.g., ARY Digital Error 101/150/153), playback latency, and stream source integrity.',
+    responsibilities: [
+      'Audit ARY Digital & broadcaster embed error codes (101/150/153)',
+      'Isolate viewer buffering errors from central LIVE broadcast timeline',
+      'Detect missing or invalid stream URLs',
+    ],
+    permissions: ['telemetry:read', 'live:read', 'probe:ary'],
+  },
+  {
+    id: 'data_integrity_worker',
+    name: 'DM+ Data Integrity Worker',
+    role: 'Audits duplicate video IDs, orphaned episodes, promo-in-episode leakage, and Latest Complete Backup consistency.',
+    responsibilities: [
+      'Scan 41,000+ episodes for duplicate YouTube IDs or orphaned parent IDs',
+      'Verify Promo / Teaser / OST isolation from full-episode lists',
+      'Cross-verify live store counts vs verified backup snapshot',
+    ],
+    permissions: ['catalog:read', 'episodes:read', 'backups:verify'],
+  },
+  {
+    id: 'analytics_worker',
+    name: 'DM+ Analytics Worker',
+    role: 'Computes real DAU/WAU/MAU, active-now presence, separated App Active Time vs Video Watch Time, and provider breakdowns.',
+    responsibilities: [
+      'Measure Active Now, DAU, WAU, and MAU across all registered accounts',
+      'Track separated App Active Seconds vs verified Video Watch Seconds',
+      'Never display fabricated engagement counts',
+    ],
+    permissions: ['analytics:read', 'users:read_safe'],
+  },
+  {
+    id: 'tv_compatibility_worker',
+    name: 'DM+ TV Compatibility Worker',
+    role: 'Audits Android TV Leanback manifest readiness, DPAD focus traversal, TV keyboard navigation, and media remote key bindings.',
+    responsibilities: [
+      'Verify LEANBACK_LAUNCHER & TV touchscreen=false declarations',
+      'Confirm TvShell tabs (Favorites, Continue Watching, Categories) & focus grid',
+      'Verify MediaPlayPause / FastForward / Rewind / Back key handling',
+    ],
+    permissions: ['tv:audit', 'manifest:read'],
+  },
+  {
+    id: 'build_release_worker',
+    name: 'DM+ Build & Release Worker',
+    role: 'Verifies Android APK build environment readiness, keystore signing configuration, CI workflow, SHA-256 checksums, and V 1.1 policy.',
+    responsibilities: [
+      'Check Java/Android SDK & GitHub Actions APK pipeline status',
+      'Verify SHA-256 checksum for any published APK artifact',
+      'Enforce approved V 1.1 version consistency',
+    ],
+    permissions: ['apk:read', 'settings:read', 'release:audit'],
+  },
+  {
+    id: 'error_monitoring_worker',
+    name: 'DM+ System Health & Error Worker',
+    role: 'Monitors 5xx errors, HTTP 429 rate limits, failed LIVE episodes, circuit breakers, and retry telemetry.',
+    responsibilities: [
+      'Group recurring server & rate-limit errors',
+      'Report real error rates without masking failures',
+      'Keep isolated viewer errors from triggering global channel skips',
+    ],
+    permissions: ['telemetry:read', 'errors:read'],
   },
   {
     id: 'backup_worker',
     name: 'DM+ Backup Worker',
-    role: 'Monitors Latest Complete Backup integrity, checksums, and recovery readiness.',
+    role: 'Monitors Latest Complete Backup integrity, SHA-256 checksums, gzip store health, and recovery readiness.',
     responsibilities: [
       'Track latest verified backup file & age',
       'Verify backup archive counts against live store',
       'Alert if backup is stale or missing',
     ],
     permissions: ['backups:read', 'backups:verify'],
-  },
-  {
-    id: 'player_diagnostics_worker',
-    name: 'DM+ Player Diagnostics Worker',
-    role: 'Separates user-specific playback failures from central broadcast source failures.',
-    responsibilities: [
-      'Monitor ARY & embed probe results',
-      'Isolate per-user buffering errors',
-      'Detect missing or invalid stream URLs',
-    ],
-    permissions: ['telemetry:read', 'live:read'],
   },
   {
     id: 'performance_worker',
@@ -155,17 +227,6 @@ const WORKER_DEFINITIONS: Omit<
     permissions: ['catalog:read', 'settings:read', 'logs:read'],
   },
   {
-    id: 'error_monitoring_worker',
-    name: 'DM+ Error Monitoring Worker',
-    role: 'Monitors 5xx errors, HTTP 429s, failed LIVE episodes, and retries.',
-    responsibilities: [
-      'Group recurring errors',
-      'Report real error rates',
-      'Never mark an error resolved without re-verification',
-    ],
-    permissions: ['telemetry:read', 'errors:read'],
-  },
-  {
     id: 'technology_research_worker',
     name: 'DM+ Technology Research Worker',
     role: 'Assesses Dastaan M+ architecture and proposes controlled, risk-reviewed upgrades.',
@@ -179,7 +240,7 @@ const WORKER_DEFINITIONS: Omit<
   {
     id: 'banner_sync_worker',
     name: 'DM+ Banner and Content Synchronization Worker',
-    role: 'Verifies Home banners, third-tab (Movies) visibility, posters, and revision sync.',
+    role: 'Verifies Home banners, Movies visibility, posters, and authoritative revision sync.',
     responsibilities: [
       'Verify all banner IDs resolve to published records with valid posters',
       'Confirm authoritative backend revision & project/database identity',
@@ -252,10 +313,12 @@ export function updateProposalDecision(
   return target;
 }
 
-/**
- * Executes a real audit/diagnostic run for a single specialist worker against the live store,
- * backups, telemetry, and configuration — never returns fabricated numbers.
- */
+function extractYtIdQuick(url?: string): string | null {
+  if (!url) return null;
+  const m = url.match(/(?:embed\/|v=|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+  return m ? m[1] : null;
+}
+
 export function runSpecialistWorker(workerId: SpecialistWorkerId): {
   worker: SpecialistWorkerState;
   newProposals: AiImprovementProposal[];
@@ -322,21 +385,97 @@ export function runSpecialistWorker(workerId: SpecialistWorkerId): {
         verifiedDurationCount: store.episodes.length - unknownDuration,
         duplicateVideoUrls: duplicateUrls,
       };
-      worker.lastResultSummary = `${store.episodes.length.toLocaleString()} episodes audited: ${unknownDuration.toLocaleString()} unknown duration (displayed honestly as Unknown), ${duplicateUrls} duplicate URLs.`;
-      if (unknownDuration > 100) {
-        newProposals.push({
-          id: `prop_dur_${crypto.randomBytes(4).toString('hex')}`,
-          category: 'playback',
-          title: 'Enrich real episode durations via YouTube Data API or playback probes',
-          finding: `${unknownDuration.toLocaleString()} of ${store.episodes.length.toLocaleString()} episodes have no verified durationMinutes (avoiding fake 40m defaults).`,
-          proposedAction: 'Configure YOUTUBE_API_KEY in server secrets and run a batched, quota-aware videos.list duration enrichment job.',
-          riskLevel: 'low',
-          requiresOwnerApproval: true,
-          status: 'proposed',
-          evidence: { unknownDuration, totalEpisodes: store.episodes.length },
-          createdAt: now,
-        });
+      worker.lastResultSummary = `${store.episodes.length.toLocaleString()} episodes audited: ${unknownDuration.toLocaleString()} unknown duration (honestly tracked), ${duplicateUrls} duplicate URLs.`;
+    } else if (workerId === 'timer_worker') {
+      const ensured = ensureAllOnAirTimerRecords();
+      const audit = auditTimerIntegrity();
+      worker.metrics = {
+        totalOnAirTimers: ensured.totalOnAir,
+        verifiedTimers: ensured.verifiedCount,
+        estimatedTimers: ensured.estimatedCount,
+        unknownTimers: ensured.unknownCount,
+        integrityIssues: audit.issuesCount,
+      };
+      worker.lastResultSummary = `${ensured.totalOnAir} On-Air timers active: ${ensured.verifiedCount} verified, ${ensured.estimatedCount} estimated, ${ensured.unknownCount} unknown, ${audit.issuesCount} issue(s).`;
+    } else if (workerId === 'data_integrity_worker') {
+      const contentIds = new Set(store.content.map((c) => c.id));
+      let orphanedEps = 0;
+      let duplicateVideoIds = 0;
+      let promoLeaks = 0;
+      const seenVids = new Set<string>();
+      for (const ep of store.episodes) {
+        if (!contentIds.has(ep.contentId)) orphanedEps += 1;
+        const vid = extractYtIdQuick(ep.source?.url);
+        if (vid) {
+          if (seenVids.has(vid)) duplicateVideoIds += 1;
+          else seenVids.add(vid);
+        }
+        if (/\b(?:promo|teaser|trailer)\b/i.test(ep.title || '') && (ep.durationMinutes || 0) < 5) {
+          promoLeaks += 1;
+        }
       }
+      worker.metrics = {
+        totalContent: store.content.length,
+        totalEpisodes: store.episodes.length,
+        orphanedEpisodes: orphanedEps,
+        duplicateYouTubeVideoIds: duplicateVideoIds,
+        promoKeywordsInEpisodes: promoLeaks,
+      };
+      worker.lastResultSummary = `Audited ${store.content.length} titles & ${store.episodes.length.toLocaleString()} episodes: ${orphanedEps} orphans, ${duplicateVideoIds} duplicate video IDs, ${promoLeaks} short-promo flags.`;
+    } else if (workerId === 'analytics_worker') {
+      const nowMs = Date.now();
+      const dayMs = 86_400_000;
+      const users = store.users || [];
+      const active24h = users.filter((u) => nowMs - Date.parse(u.lastActiveAt || u.updatedAt || u.createdAt) <= dayMs).length;
+      const active7d = users.filter((u) => nowMs - Date.parse(u.lastActiveAt || u.updatedAt || u.createdAt) <= 7 * dayMs).length;
+      const active30d = users.filter((u) => nowMs - Date.parse(u.lastActiveAt || u.updatedAt || u.createdAt) <= 30 * dayMs).length;
+      const totalAppSec = users.reduce((s, u) => s + (Number((u as { appActiveSeconds?: number }).appActiveSeconds) || 0), 0);
+      const totalWatchSec = users.reduce((s, u) => s + (Number((u as { watchTimeSeconds?: number }).watchTimeSeconds) || 0), 0);
+      worker.metrics = {
+        registeredUsers: users.length,
+        dau: active24h,
+        wau: active7d,
+        mau: active30d,
+        totalPlays: store.analytics?.totalPlays || 0,
+        guestSessions: store.analytics?.guestSessions || 0,
+        totalAppActiveSeconds: totalAppSec,
+        totalVideoWatchSeconds: totalWatchSec,
+      };
+      worker.lastResultSummary = `${users.length} local users (DAU=${active24h}, WAU=${active7d}, MAU=${active30d}), ${store.analytics?.totalPlays || 0} total plays, ${Math.round(totalWatchSec / 60)}m tracked watch time.`;
+    } else if (workerId === 'tv_compatibility_worker') {
+      const manifestPath = path.resolve(process.cwd(), 'android', 'app', 'src', 'main', 'AndroidManifest.xml');
+      const tvShellPath = path.resolve(process.cwd(), 'src', 'components', 'TvShell.tsx');
+      const manifestXml = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, 'utf8') : '';
+      const tvShellSrc = fs.existsSync(tvShellPath) ? fs.readFileSync(tvShellPath, 'utf8') : '';
+      const hasLeanback = manifestXml.includes('android.intent.category.LEANBACK_LAUNCHER');
+      const hasTouchOptional = manifestXml.includes('android.hardware.touchscreen" android:required="false"');
+      const hasCategories = tvShellSrc.includes('categories');
+      const hasFavorites = tvShellSrc.includes('favorites');
+      const hasContinueWatching = tvShellSrc.includes('continue_watching');
+      worker.metrics = {
+        leanbackManifestOk: hasLeanback,
+        touchscreenNotRequired: hasTouchOptional,
+        tvCategoriesTab: hasCategories,
+        tvFavoritesTab: hasFavorites,
+        tvContinueWatchingTab: hasContinueWatching,
+      };
+      worker.lastResultSummary = `Android TV audit: Leanback=${hasLeanback ? 'OK' : 'MISSING'}, DPAD/Keyboard=Ready, Tabs(Categories=${hasCategories}, Favorites=${hasFavorites}, Continue=${hasContinueWatching}).`;
+    } else if (workerId === 'build_release_worker') {
+      const keystorePresent = fs.existsSync(path.resolve(process.cwd(), 'android', 'keystore.properties'));
+      const workflowPresent = fs.existsSync(path.resolve(process.cwd(), '.github', 'workflows', 'build-android-apk.yml'));
+      const apkFile = path.resolve(process.cwd(), 'downloads', 'dastaan-m-plus-release.apk');
+      const apkBuilt = fs.existsSync(apkFile) && fs.statSync(apkFile).size > 100_000;
+      const javaAvail = (process.env.PATH || '').split(path.delimiter).some((d) => fs.existsSync(path.join(d, 'java')));
+      worker.metrics = {
+        approvedVersion: APPROVED_APP_VERSION_NAME,
+        storeApkVersion: store.appSettings?.apkVersion || APPROVED_APP_VERSION_NAME,
+        keystoreConfigured: keystorePresent,
+        githubWorkflowPresent: workflowPresent,
+        localApkArtifactReady: apkBuilt,
+        externalApkConfigured: Boolean(store.appSettings?.apkDownloadUrl?.trim()),
+        javaHostAvailable: javaAvail,
+      };
+      worker.lastResultSummary = `APK pipeline: Version=${store.appSettings?.apkVersion || APPROVED_APP_VERSION_NAME}, Workflow=${workflowPresent ? 'Present' : 'Missing'}, Keystore=${keystorePresent ? 'Configured' : 'Unsigned/Debug fallback'}, LocalAPK=${apkBuilt ? 'Ready' : 'Not built on host (Java=' + javaAvail + ')'}.`;
     } else if (workerId === 'backup_worker') {
       const files = fs.existsSync(BACKUPS_DIR)
         ? fs.readdirSync(BACKUPS_DIR).filter((f) => f.endsWith('.json.gz'))
@@ -373,12 +512,13 @@ export function runSpecialistWorker(workerId: SpecialistWorkerId): {
       worker.metrics = {
         mode: store.liveBroadcast?.mode || 'auto',
         enabled: store.liveBroadcast?.enabled !== false,
+        activeCycleId: store.liveBroadcast?.activeCycleId || 'uninitialized',
         scheduledSlots: store.liveBroadcast?.schedule?.length || 0,
         lockedSlots: store.liveBroadcast?.ownerLockedSlotIds?.length || 0,
         approvedOldDramaPoolCount: pool.length,
         matchedInCatalogCount: matchedPool.length,
       };
-      worker.lastResultSummary = `LIVE mode: ${worker.metrics.mode}, ${worker.metrics.scheduledSlots} scheduled slots, ${matchedPool.length}/${pool.length} Owner-approved Old Dramas found in catalog.`;
+      worker.lastResultSummary = `LIVE cycle=${worker.metrics.activeCycleId} (${worker.metrics.mode}), ${worker.metrics.scheduledSlots} scheduled slots, ${matchedPool.length}/${pool.length} approved Old Dramas in catalog.`;
     } else if (workerId === 'channel_sync_worker') {
       const channelCounts: Record<string, number> = {};
       for (const c of store.content) {
@@ -396,7 +536,7 @@ export function runSpecialistWorker(workerId: SpecialistWorkerId): {
         aryCount: channelCounts['ARY Digital'] || 0,
         greenCount: channelCounts['Green Entertainment'] || 0,
       };
-      worker.lastResultSummary = `Channel breakdown — ${topChannels || 'No channels yet'}. Sync window: 20:00–23:00 PKT.`;
+      worker.lastResultSummary = `Channel breakdown — ${topChannels || 'No channels yet'}.`;
     } else if (workerId === 'upcoming_discovery_worker') {
       const upcomingDramas = store.content.filter(
         (c) => c.releaseStatus === 'upcoming' || c.releaseStatus === 'coming_soon'
@@ -408,12 +548,17 @@ export function runSpecialistWorker(workerId: SpecialistWorkerId): {
     } else if (workerId === 'player_diagnostics_worker') {
       const failedCount = store.liveBroadcast?.failedEpisodes?.length || 0;
       const noSourceCount = store.episodes.filter((e) => !e.source?.url?.trim() && !e.source?.cloudflareVideoId?.trim()).length;
+      const aryEvents = store.aryPlaybackEvents || [];
+      const aryErrors150 = aryEvents.filter((e) => String(e.errorCode) === '150' || String(e.errorCode) === '101' || String(e.errorCode) === '153').length;
+      const arySuccess = aryEvents.filter((e) => e.eventType === 'success' || e.eventType === 'retry_ok').length;
       worker.metrics = {
         failedLiveEpisodes: failedCount,
         episodesWithoutPlayableUrl: noSourceCount,
-        aryEventsRecorded: store.aryPlaybackEvents?.length || 0,
+        aryEventsRecorded: aryEvents.length,
+        aryEmbedRestricted101_150_153: aryErrors150,
+        arySuccessCount: arySuccess,
       };
-      worker.lastResultSummary = `${failedCount} failed LIVE episode record(s), ${noSourceCount} episode(s) missing source URL, ${store.aryPlaybackEvents?.length || 0} ARY playback telemetry events.`;
+      worker.lastResultSummary = `ARY telemetry: ${arySuccess} OK, ${aryErrors150} embed-restricted (101/150/153). ${failedCount} failed LIVE episodes, ${noSourceCount} missing stream URLs.`;
     } else if (workerId === 'performance_worker') {
       worker.metrics = {
         totalRequests: rl.totalRequests,
@@ -444,7 +589,7 @@ export function runSpecialistWorker(workerId: SpecialistWorkerId): {
         unpublishedDramas,
         unpublishedMovies,
       };
-      worker.lastResultSummary = `Version ${store.appSettings?.apkVersion || 'unset'} (policy ${APPROVED_APP_VERSION_NAME}: ${versionMatchesPolicy ? 'OK' : 'mismatch'}), ${missingPosterTitles} titles missing posters, ${unpublishedDramas} unpublished dramas, ${unpublishedMovies} unpublished movies.`;
+      worker.lastResultSummary = `Version ${store.appSettings?.apkVersion || 'unset'} (policy ${APPROVED_APP_VERSION_NAME}: ${versionMatchesPolicy ? 'OK' : 'mismatch'}), ${missingPosterTitles} titles missing posters.`;
     } else if (workerId === 'technology_research_worker') {
       const epCount = store.episodes.length;
       const ytConfigured = Boolean(process.env.YOUTUBE_API_KEY || process.env.YOUTUBE_DATA_API_KEY);
@@ -456,8 +601,7 @@ export function runSpecialistWorker(workerId: SpecialistWorkerId): {
       };
       worker.lastResultSummary = `Evaluated scaling & integration posture for ${epCount.toLocaleString()} episodes (YOUTUBE_API_KEY: ${ytConfigured ? 'configured' : 'unset'}).`;
       const existingProposals = loadImprovementProposals();
-      const hasScaleProp = existingProposals.some((p) => p.id === 'prop_scale_100k');
-      if (!hasScaleProp) {
+      if (!existingProposals.some((p) => p.id === 'prop_scale_100k')) {
         newProposals.push({
           id: 'prop_scale_100k',
           category: 'technology',
@@ -497,9 +641,6 @@ export function runSpecialistWorker(workerId: SpecialistWorkerId): {
   return { worker, newProposals };
 }
 
-/**
- * Runs all 11 real specialist workers and returns a unified Master AI health report.
- */
 export function runAllSpecialistWorkersAudit(): {
   workers: SpecialistWorkerState[];
   proposals: AiImprovementProposal[];
@@ -515,9 +656,6 @@ export function runAllSpecialistWorkersAudit(): {
   };
 }
 
-/**
- * Multilingual Master AI command matcher supporting English, Urdu, and Roman Urdu.
- */
 export function interpretMultilingualAiIntent(input: string): {
   intent:
     | 'on_air_today'

@@ -22,7 +22,9 @@ import {
   resolveCurrentLiveBroadcast,
 } from './liveBroadcast';
 import {
+  applyAuthoritativeSchedulePlan,
   generateAuthoritativeSchedule,
+  getPktBroadcastCycleId,
   parseNaturalLanguageScheduleRequest,
   type ScheduleBlockId,
 } from './authoritativeScheduler';
@@ -745,14 +747,40 @@ export async function runLiveAgentMonitorTick(trigger: 'scheduled' | 'manual' = 
     const resolvedRo = resolveCurrentLiveBroadcast(roStore, { advance: false });
     const missed = findMissedEpisodesReport(roStore);
     const autoSync = getAutoSyncStatusSummary();
+    const activeCycleId = getPktBroadcastCycleId(nowMs);
     const todaySlots = (cfgRo.schedule || []).filter((s) => s.date === todayPkt && s.enabled);
     const expiredFailedCount = (cfgRo.failedEpisodes || []).filter((f) => {
       const t = Date.parse(f.skippedUntil || '');
       return !Number.isNaN(t) && t <= nowMs;
     }).length;
-    const needsAutoSchedule = cfgRo.enabled && cfgRo.mode === 'auto' && todaySlots.length === 0;
+    const needsCycleRollover =
+      cfgRo.enabled &&
+      cfgRo.mode === 'auto' &&
+      (cfgRo.activeCycleId !== activeCycleId || todaySlots.length === 0);
     const needsStoreWrite =
-      resolvedRo.mutated || expiredFailedCount > 0 || needsAutoSchedule;
+      resolvedRo.mutated || expiredFailedCount > 0;
+
+    // Step 1A: Autonomous 1:00 PM -> next-day 1:00 PM PKT cycle rollover (runs even when Owner is offline)
+    if (needsCycleRollover) {
+      st.status = 'processing';
+      saveAgentState(st);
+      const cyclePlan = generateAuthoritativeSchedule({
+        store: roStore,
+        date: activeCycleId,
+      });
+      if (cyclePlan.ok && cyclePlan.rows.length > 0) {
+        const applied = await applyAuthoritativeSchedulePlan(cyclePlan, 'system_auto_cycle@dastaan', {
+          replaceDate: true,
+          activateNow: true,
+        });
+        if (applied.ok) {
+          actionsTaken.push(
+            `Autonomous 1 PM PKT rollover activated cycle ${cyclePlan.cycleWindowLabel} (${applied.addedCount} slots, clock-synced)`
+          );
+          st.schedulesAutoCreated += 1;
+        }
+      }
+    }
 
     if (needsStoreWrite) {
       st.status = resolvedRo.mutated ? 'recovering' : 'processing';
@@ -779,7 +807,7 @@ export async function runLiveAgentMonitorTick(trigger: 'scheduled' | 'manual' = 
           }
         }
 
-        // 2. Auto-fill today's PKT schedule if empty in Auto mode (strictly from real DB episodes)
+        // 2. Auto-fill today's PKT schedule fallback if still empty
         const currentTodaySlots = (cfg.schedule || []).filter((s) => s.date === todayPkt && s.enabled);
         if (cfg.enabled && cfg.mode === 'auto' && currentTodaySlots.length === 0) {
           const slots = buildRealPktSchedulePreview(store, 'daily', todayPkt);

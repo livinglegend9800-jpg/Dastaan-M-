@@ -186,6 +186,9 @@ export default function App() {
     releaseNotes?: string;
     externalRedirect?: boolean;
     allowGuestLivePlayback?: boolean;
+    sha256?: string | null;
+    leanbackReady?: boolean;
+    workflowPresent?: boolean;
   }>({ available: false, sizeBytes: 0, allowGuestLivePlayback: true });
   const [guestLoginPromptOpen, setGuestLoginPromptOpen] = useState(false);
   const pendingGuestActionRef = useRef<(() => void) | null>(null);
@@ -382,7 +385,18 @@ export default function App() {
   }, [screen, user.preferences.language]);
 
   useTVRemoteNavigation({
-    enabled: screen !== 'splash' && screen !== 'player' && !screen.startsWith('admin_'),
+    enabled:
+      screen !== 'splash' &&
+      screen !== 'player' &&
+      !screen.startsWith('admin_') &&
+      !(
+        tvMode &&
+        (screen === 'home' ||
+          screen === 'dramas' ||
+          screen === 'movies' ||
+          screen === 'live_channels' ||
+          screen === 'search')
+      ),
     onBack: () => {
       if (showNotifications) {
         setShowNotifications(false);
@@ -671,6 +685,10 @@ export default function App() {
         version: typeof h.apkVersion === 'string' ? h.apkVersion : undefined,
         releaseNotes: typeof h.apkReleaseNotes === 'string' ? h.apkReleaseNotes : undefined,
         externalRedirect: Boolean(h.apkExternalRedirect),
+        allowGuestLivePlayback: h.allowGuestLivePlayback !== false,
+        sha256: typeof h.apkSha256 === 'string' ? h.apkSha256 : null,
+        leanbackReady: Boolean(h.leanbackReady),
+        workflowPresent: Boolean(h.workflowPresent),
       });
     } catch {
       // ignore health refresh errors
@@ -1078,6 +1096,9 @@ export default function App() {
               releaseNotes: typeof h.apkReleaseNotes === 'string' ? h.apkReleaseNotes : undefined,
               externalRedirect: Boolean(h.apkExternalRedirect),
               allowGuestLivePlayback: h.allowGuestLivePlayback !== false,
+              sha256: typeof h.apkSha256 === 'string' ? h.apkSha256 : null,
+              leanbackReady: Boolean(h.leanbackReady),
+              workflowPresent: Boolean(h.workflowPresent),
             });
           }
         }
@@ -1167,6 +1188,35 @@ export default function App() {
       window.removeEventListener('popstate', onHashOrPop);
     };
   }, [loadCatalog]);
+
+  // Foreground App Active Time heartbeat (strictly separate from Video Watch Time; pauses when tab hidden)
+  useEffect(() => {
+    if (screen === 'splash' || screen.startsWith('admin_')) return;
+    let guestId = '';
+    try {
+      guestId = sessionStorage.getItem('dastaan_guest_hb_id') || '';
+      if (!guestId) {
+        guestId = `g_${Math.random().toString(36).slice(2, 12)}`;
+        sessionStorage.setItem('dastaan_guest_hb_id', guestId);
+      }
+    } catch {
+      guestId = 'g_anon';
+    }
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'visible' || isApiRateLimited()) return;
+      apiFetch('/api/analytics/heartbeat', {
+        method: 'POST',
+        token: authToken,
+        maxRetries: 0,
+        body: JSON.stringify({
+          kind: 'app',
+          deltaSeconds: 30,
+          guestId,
+        }),
+      }).catch(() => {});
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [screen, authToken]);
 
   // Listen to Firebase Auth state changes if Firebase is configured
   useEffect(() => {
@@ -1985,6 +2035,7 @@ export default function App() {
           t={t}
           preferredQuality={user.preferences.preferredQuality}
           autoPlayNext={user.preferences.autoPlayNext}
+          authToken={authToken}
           onBack={handlePlayerBack}
           onProgress={handleProgressSave}
           onSelectEpisode={handlePlayerSelectEpisode}
@@ -2010,18 +2061,14 @@ export default function App() {
           content={content}
           channels={channels}
           bannerIds={bannerDramaIds}
+          watchlist={watchlist}
+          history={history}
           displayName={user.displayName}
-          onSelectContent={(item) => {
-            setTvMode(false);
-            handleOpenDetails(item);
-          }}
+          onSelectContent={(item) => handleOpenDetails(item)}
           onPlayContent={(item) => handlePlayContent(item)}
           onPlayChannel={(ch) => void handlePlayChannel(ch)}
           onExitTvMode={() => setTvMode(false)}
-          onOpenProfile={() => {
-            setTvMode(false);
-            navigate('profile');
-          }}
+          onOpenProfile={() => navigate('profile')}
         />
         {guestLoginPromptOpen && (
           <div className="fixed inset-0 z-[120] bg-[#040B16]/85 backdrop-blur-md flex items-center justify-center p-4">

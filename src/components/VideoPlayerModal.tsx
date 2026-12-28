@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Captions,
   ChevronRight,
+  ExternalLink,
   Languages,
   ListVideo,
   Loader2,
@@ -50,6 +51,7 @@ interface VideoPlayerScreenProps {
   preferredQuality: VideoQuality;
   autoPlayNext: boolean;
   inlineMode?: boolean;
+  authToken?: string | null;
   onBack: () => void;
   onProgress: (progressSeconds: number, durationSeconds: number, completed: boolean) => void;
   onSelectEpisode?: (episode: Episode) => void;
@@ -88,6 +90,7 @@ interface YTNamespace {
     element: HTMLElement | string,
     options: {
       videoId: string;
+      host?: string;
       width?: string | number;
       height?: string | number;
       playerVars?: Record<string, string | number>;
@@ -205,6 +208,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   preferredQuality,
   autoPlayNext,
   inlineMode = false,
+  authToken = null,
   onBack,
   onProgress,
   onSelectEpisode,
@@ -307,6 +311,8 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
   const liveErrTriggeredForRef = useRef<string | null>(null);
   const ytLoadStartedAtRef = useRef<number>(Date.now());
   const ytTransientRetryDoneRef = useRef<boolean>(false);
+  const ytHostFallbackTriedRef = useRef<string | null>(null);
+  const [useNoCookieHost, setUseNoCookieHost] = useState<boolean>(false);
   const ytSuccessLoggedRef = useRef<boolean>(false);
   const lastTelemetryAtRef = useRef<number>(0);
 
@@ -818,8 +824,12 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
         ytSuccessLoggedRef.current = false;
         ytLoadStartedAtRef.current = Date.now();
         reportPlaybackTelemetry('start');
+        const embedHost = useNoCookieHost
+          ? 'https://www.youtube-nocookie.com'
+          : 'https://www.youtube.com';
         const player = new YT.Player(mountEl, {
           videoId: youtubeVideoId,
+          host: embedHost,
           width: '100%',
           height: '100%',
           playerVars: {
@@ -831,6 +841,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
             playsinline: 1,
             iv_load_policy: 3,
             origin: window.location.origin,
+            widget_referrer: window.location.origin,
             start: startSec,
           },
           events: {
@@ -845,6 +856,10 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
               }
               ytPlayerRef.current = p;
               try {
+                const createdIframe = ytHostRef.current?.querySelector('iframe');
+                if (createdIframe) {
+                  createdIframe.referrerPolicy = 'strict-origin-when-cross-origin';
+                }
                 p.setVolume(Math.round((isMutedRef.current ? 0 : volumeRef.current) * 100));
                 if (isMutedRef.current) p.mute();
                 else p.unMute();
@@ -954,17 +969,29 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
               }
               setIsBuffering(false);
               setIsPlaying(false);
-              if (data === 101 || data === 150) {
-                const msg = 'Owner restricted embedded playback (possible regional licensing restriction).';
+              if (data === 101 || data === 150 || data === 153) {
+                const attemptKey = `${youtubeVideoId}_${target.episodeId || 'vod'}`;
+                if (ytHostFallbackTriedRef.current !== attemptKey) {
+                  ytHostFallbackTriedRef.current = attemptKey;
+                  reportPlaybackTelemetry('interruption', {
+                    errorCode: data,
+                    errorMessage: `Embed error ${data}; switching embed host once (${useNoCookieHost ? 'youtube.com' : 'youtube-nocookie.com'}).`,
+                  });
+                  setUseNoCookieHost((prev) => !prev);
+                  setRetryCount((c) => c + 1);
+                  return;
+                }
+                const msg =
+                  data === 153
+                    ? 'YouTube embed blocked by browser referrer/privacy policy (Error 153). Watch on official YouTube or switch episode.'
+                    : 'Broadcaster disabled third-party embedded playback for this video (Error 150/101 — may also be region-restricted).';
                 reportPlaybackTelemetry('error', { errorCode: data, errorMessage: msg });
                 if (target.isLiveBroadcast && onLiveBroadcastErrorRef.current && liveErrTriggeredForRef.current !== target.episodeId) {
                   liveErrTriggeredForRef.current = target.episodeId || 'live_err';
                   onLiveBroadcastErrorRef.current(target.episodeId, msg);
                   return;
                 }
-                setStreamError(
-                  'The content owner restricted embedded playback for this video (may be region-restricted). Try the next episode or use a supported region.'
-                );
+                setStreamError(msg);
               } else if (data === 100) {
                 const msg = 'Video removed or marked private on YouTube.';
                 reportPlaybackTelemetry('expired_url', { errorCode: data, errorMessage: msg });
@@ -1054,7 +1081,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isYouTubeControlled, youtubeVideoId, resolvingSource, streamError, retryCount, target.episodeId]);
+  }, [isYouTubeControlled, youtubeVideoId, resolvingSource, streamError, retryCount, useNoCookieHost, target.episodeId]);
 
   // Apply pending resume seek whenever video duration becomes available
   const tryApplyPendingSeek = useCallback(() => {
@@ -1163,6 +1190,32 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
       flushProgress();
     };
   }, [hasConfiguredSource, isRawExternalEmbed, isYouTubeControlled, isPlaying, target.isLive, flushProgress]);
+
+  // Real Video Watch Time heartbeat (only fires while actively playing & unbuffered in foreground)
+  useEffect(() => {
+    if (inlineMode || !hasConfiguredSource || !isPlaying || isBuffering || streamError) return;
+    let guestId = '';
+    try {
+      guestId = sessionStorage.getItem('dastaan_guest_hb_id') || '';
+    } catch {
+      guestId = 'g_anon';
+    }
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'visible' || isApiRateLimited()) return;
+      apiFetch('/api/analytics/heartbeat', {
+        method: 'POST',
+        token: authToken,
+        maxRetries: 0,
+        body: JSON.stringify({
+          kind: 'watch',
+          deltaSeconds: 30,
+          contentId: target.contentId,
+          guestId,
+        }),
+      }).catch(() => {});
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [inlineMode, hasConfiguredSource, isPlaying, isBuffering, streamError, target.contentId, authToken]);
 
   const seekToTime = useCallback(
     (seconds: number) => {
@@ -1346,20 +1399,40 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
     scheduleHideControls();
   }, [isYouTubeControlled, orientationMode, restoreTimestampIfReset, scheduleHideControls]);
 
-  // Desktop & TV Remote keyboard shortcuts (Space/Enter play-pause, Left/Right 10s, M mute, F fullscreen, Escape/Backspace exit)
+  // Desktop & TV Remote keyboard shortcuts (Space/MediaPlayPause/DPAD OK, Left/Right/Rewind/FastForward 10s, M mute, F fullscreen, Escape/Backspace/GoBack exit)
   useEffect(() => {
     if (inlineMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.code === 'Space') {
+      const code = e.keyCode;
+      if (
+        e.code === 'Space' ||
+        e.key === 'MediaPlayPause' ||
+        code === 85
+      ) {
         e.preventDefault();
         togglePlay();
-      } else if (e.code === 'ArrowLeft') {
+      } else if (e.key === 'MediaPlay' || code === 126) {
+        e.preventDefault();
+        if (!isPlaying) togglePlay();
+      } else if (e.key === 'MediaPause' || code === 127) {
+        e.preventDefault();
+        if (isPlaying) togglePlay();
+      } else if (
+        (e.key === 'Enter' || e.key === 'NumpadEnter' || code === 23) &&
+        document.activeElement?.tagName !== 'BUTTON' &&
+        document.activeElement?.tagName !== 'A'
+      ) {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.code === 'ArrowLeft' || e.key === 'MediaRewind' || code === 89 || code === 21) {
         e.preventDefault();
         skipBy(-10);
-      } else if (e.code === 'ArrowRight') {
+      } else if (e.code === 'ArrowRight' || e.key === 'MediaFastForward' || code === 90 || code === 22) {
         e.preventDefault();
         skipBy(10);
+      } else if (e.code === 'ArrowUp' || e.code === 'ArrowDown' || code === 19 || code === 20) {
+        scheduleHideControls();
       } else if (e.key === 'm' || e.key === 'M') {
         setIsMuted((prev) => {
           const next = !prev;
@@ -1373,7 +1446,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
         });
       } else if (e.key === 'f' || e.key === 'F') {
         toggleFullscreen();
-      } else if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'GoBack') {
+      } else if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'GoBack' || e.key === 'BrowserBack' || code === 4) {
         e.preventDefault();
         if (activePanel !== 'none') {
           setActivePanel('none');
@@ -1386,7 +1459,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activePanel, flushProgress, inlineMode, isYouTubeControlled, scheduleHideControls, skipBy, toggleFullscreen, togglePlay]);
+  }, [activePanel, flushProgress, inlineMode, isPlaying, isYouTubeControlled, scheduleHideControls, skipBy, toggleFullscreen, togglePlay]);
 
   // Android / Browser hardware Back button guard so Back returns cleanly to previous screen instead of exiting app.
   // Uses onBackRef & stable flushProgress so re-renders or background catalog updates NEVER re-trigger cleanup!
@@ -1724,6 +1797,7 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  ytHostFallbackTriedRef.current = null;
                   setStreamError(null);
                   setRetryCount((c) => c + 1);
                 }}
@@ -1731,6 +1805,17 @@ export const VideoPlayerScreen: React.FC<VideoPlayerScreenProps> = ({
               >
                 Retry Stream
               </button>
+              {youtubeVideoId && !target.isLiveBroadcast && (
+                <a
+                  href={`https://www.youtube.com/watch?v=${youtubeVideoId}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-5 py-2.5 rounded-full dm-row-btn text-[#19BDF2] border border-[#19BDF2]/40 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Watch on Official YouTube</span>
+                </a>
+              )}
               {!inlineMode && nextEpisode && onSelectEpisode && (
                 <button
                   type="button"

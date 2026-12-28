@@ -271,6 +271,7 @@ export function resolveCurrentLiveBroadcast(
     failedEpisodeId?: string;
     failureReason?: string;
     forceSkipCurrent?: boolean;
+    syncToClock?: boolean;
   } = {}
 ): { response: LiveBroadcastNowResponse; mutated: boolean } {
   const cfg = getOrInitLiveBroadcast(store);
@@ -336,66 +337,111 @@ export function resolveCurrentLiveBroadcast(
   const matchesActiveOrUnset = (id?: string) => !id || id === cfg.currentEpisodeId;
   const shouldAdvance =
     !active ||
+    Boolean(options.syncToClock) ||
     Boolean(options.forceSkipCurrent) ||
     durationCompleted ||
     (Boolean(options.failedEpisodeId) && matchesActiveOrUnset(options.failedEpisodeId)) ||
     (Boolean(options.advance) && matchesActiveOrUnset(options.finishedEpisodeId));
 
   if (shouldAdvance) {
-    const previousId = options.failedEpisodeId || active?.episode.id || cfg.currentEpisodeId || null;
+    const previousId = options.failedEpisodeId || (!options.syncToClock ? active?.episode.id || cfg.currentEpisodeId : null) || null;
+    let overrideStartedAtIso: string | null = null;
 
     // 1. Priority: Owner manual queue (skipping failed/blocked items safely)
     let nextPick: { episode: Episode; content: MediaContent } | null = null;
-    while (cfg.manualQueueEpisodeIds.length > 0 && !nextPick) {
-      const queuedId = cfg.manualQueueEpisodeIds.shift()!;
-      mutated = true;
-      const candidate = pickEpisodeRecord(queuedId, false);
-      if (candidate && candidate.episode.id !== previousId) {
-        nextPick = candidate;
-        reason = options.failedEpisodeId
-          ? 'failure_recovery_queue'
-          : durationCompleted
-            ? 'timeline_advance_queue'
-            : 'manual_queue';
+    if (!options.syncToClock) {
+      while (cfg.manualQueueEpisodeIds.length > 0 && !nextPick) {
+        const queuedId = cfg.manualQueueEpisodeIds.shift()!;
+        mutated = true;
+        const candidate = pickEpisodeRecord(queuedId, false);
+        if (candidate && candidate.episode.id !== previousId) {
+          nextPick = candidate;
+          reason = options.failedEpisodeId
+            ? 'failure_recovery_queue'
+            : durationCompleted
+              ? 'timeline_advance_queue'
+              : 'manual_queue';
+        }
       }
     }
 
-    // 2. Priority: Enabled broadcast schedule (date + startTime order in PKT-compatible sequence)
+    // 2. Priority: Clock-accurate lookup inside enabled broadcast schedule (PKT UTC+05:00)
+    //    NEVER rewinds to earlier completed slots (e.g. activating at 6:10 PM starts at 6:10 PM's episode mid-offset).
     if (!nextPick && upcomingSchedule.length > 0) {
-      if (previousId) {
-        const prevIdx = upcomingSchedule.findIndex((s) => s.episodeId === previousId);
+      const completedSet = new Set(cfg.completedSlotIds || []);
+      const chronological = upcomingSchedule
+        .map((item) => {
+          const slotStartMs = Date.parse(`${item.date}T${item.startTime}:00+05:00`);
+          const cand = pickEpisodeRecord(item.episodeId, false);
+          const durSec = cand
+            ? item.durationSeconds && item.durationSeconds > 0
+              ? item.durationSeconds
+              : getEpisodeDurationSeconds(cand.episode, cand.content)
+            : item.durationSeconds || 2400;
+          const slotEndMs = Number.isNaN(slotStartMs) ? NaN : slotStartMs + durSec * 1000;
+          return { item, cand, slotStartMs, slotEndMs };
+        })
+        .filter((x) => !Number.isNaN(x.slotStartMs))
+        .sort((a, b) => a.slotStartMs - b.slotStartMs);
+
+      // Mark already-elapsed slots cleanly in completedSlotIds
+      let completedMutated = false;
+      for (const s of chronological) {
+        if (s.slotEndMs <= nowMs && !completedSet.has(s.item.id)) {
+          completedSet.add(s.item.id);
+          completedMutated = true;
+        }
+      }
+      if (completedMutated) {
+        cfg.completedSlotIds = Array.from(completedSet).slice(-120);
+        mutated = true;
+      }
+
+      // First look for slot covering current PKT wall-clock time
+      const activeClockMatch = chronological.find(
+        (s) =>
+          s.cand &&
+          s.slotStartMs <= nowMs &&
+          nowMs < s.slotEndMs &&
+          (options.syncToClock || s.item.episodeId !== previousId)
+      );
+      if (activeClockMatch && activeClockMatch.cand) {
+        nextPick = activeClockMatch.cand;
+        overrideStartedAtIso = new Date(activeClockMatch.slotStartMs).toISOString();
+        reason = options.syncToClock
+          ? 'cycle_clock_sync'
+          : options.failedEpisodeId
+            ? 'failure_recovery_schedule_slot'
+            : durationCompleted
+              ? 'timeline_advance_schedule_slot'
+              : 'schedule_clock_match';
+      } else if (!options.syncToClock && previousId) {
+        // Sequential advance to next future/uncompleted slot when active slot finished naturally
+        const prevIdx = chronological.findIndex((s) => s.item.episodeId === previousId);
         if (prevIdx >= 0) {
-          for (let i = prevIdx + 1; i < upcomingSchedule.length; i++) {
-            const cand = pickEpisodeRecord(upcomingSchedule[i].episodeId, false);
-            if (cand && cand.episode.id !== previousId) {
-              nextPick = cand;
-              reason = options.failedEpisodeId
-                ? 'failure_recovery_schedule'
-                : durationCompleted
-                  ? 'timeline_advance_schedule'
-                  : 'schedule_sequence';
+          for (let i = prevIdx + 1; i < chronological.length; i++) {
+            const s = chronological[i];
+            if (s.cand && s.item.episodeId !== previousId && s.slotEndMs > nowMs) {
+              nextPick = s.cand;
+              reason = options.failedEpisodeId ? 'failure_recovery_schedule' : 'schedule_sequence';
               break;
             }
           }
         }
       }
+
+      // Otherwise pick earliest upcoming uncompleted slot within next 6 hours (never earlier elapsed slot)
       if (!nextPick) {
-        // Parse slot times as PKT (UTC+05:00) so server UTC clock never drifts by 5 hours
-        for (const item of upcomingSchedule) {
-          if (item.episodeId === previousId) continue;
-          const slotMs = Date.parse(`${item.date}T${item.startTime}:00+05:00`);
-          if (!Number.isNaN(slotMs) && slotMs <= nowMs + 6 * 60 * 60 * 1000) {
-            const cand = pickEpisodeRecord(item.episodeId, false);
-            if (cand) {
-              nextPick = cand;
-              reason = options.failedEpisodeId
-                ? 'failure_recovery_schedule_slot'
-                : durationCompleted
-                  ? 'timeline_advance_schedule_slot'
-                  : 'schedule_slot';
-              break;
-            }
-          }
+        const upcomingMatch = chronological.find(
+          (s) =>
+            s.cand &&
+            s.slotEndMs > nowMs &&
+            s.slotStartMs <= nowMs + 6 * 60 * 60 * 1000 &&
+            (options.syncToClock || s.item.episodeId !== previousId)
+        );
+        if (upcomingMatch && upcomingMatch.cand) {
+          nextPick = upcomingMatch.cand;
+          reason = 'schedule_upcoming_slot';
         }
       }
     }
@@ -424,24 +470,33 @@ export function resolveCurrentLiveBroadcast(
     }
 
     if (nextPick) {
-      if (cfg.currentEpisodeId && cfg.history.length > 0 && !cfg.history[0].endedAt) {
-        cfg.history[0].endedAt = nowIso;
+      const effectiveStartedIso = overrideStartedAtIso || nowIso;
+      if (
+        options.syncToClock &&
+        cfg.currentEpisodeId === nextPick.episode.id &&
+        cfg.currentStartedAt === effectiveStartedIso
+      ) {
+        active = nextPick;
+      } else {
+        if (cfg.currentEpisodeId && cfg.history.length > 0 && !cfg.history[0].endedAt) {
+          cfg.history[0].endedAt = nowIso;
+        }
+        cfg.currentEpisodeId = nextPick.episode.id;
+        cfg.currentContentId = nextPick.content.id;
+        cfg.currentStartedAt = effectiveStartedIso;
+        cfg.updatedAt = nowIso;
+        cfg.history.unshift({
+          episodeId: nextPick.episode.id,
+          contentId: nextPick.content.id,
+          title: nextPick.episode.title,
+          dramaTitle: nextPick.content.title,
+          startedAt: effectiveStartedIso,
+          reason,
+        });
+        if (cfg.history.length > 80) cfg.history.length = 80;
+        active = nextPick;
+        mutated = true;
       }
-      cfg.currentEpisodeId = nextPick.episode.id;
-      cfg.currentContentId = nextPick.content.id;
-      cfg.currentStartedAt = nowIso;
-      cfg.updatedAt = nowIso;
-      cfg.history.unshift({
-        episodeId: nextPick.episode.id,
-        contentId: nextPick.content.id,
-        title: nextPick.episode.title,
-        dramaTitle: nextPick.content.title,
-        startedAt: nowIso,
-        reason,
-      });
-      if (cfg.history.length > 80) cfg.history.length = 80;
-      active = nextPick;
-      mutated = true;
     }
   }
 
@@ -676,8 +731,85 @@ export function buildAryDiagnosticsSnapshot(store: AppStoreData): AryDiagnostics
   };
 }
 
+async function inspectYouTubeEmbeddability(vid: string): Promise<{
+  embeddableFlag?: boolean;
+  watchPageStatus?: string;
+  watchPageReason?: string;
+}> {
+  // Optional YouTube Data API v3 authoritative check when YOUTUBE_API_KEY is present
+  const ytKey = (process.env.YOUTUBE_API_KEY || '').trim();
+  if (ytKey) {
+    try {
+      const apiResp = await fetch(
+        `https://www.googleapis.com/youtube/v3/videos?part=status,contentDetails&id=${encodeURIComponent(vid)}&key=${encodeURIComponent(ytKey)}`,
+        { signal: AbortSignal.timeout(4500) }
+      );
+      if (apiResp.ok) {
+        const apiJson = (await apiResp.json()) as {
+          items?: Array<{
+            status?: { embeddable?: boolean; privacyStatus?: string };
+            contentDetails?: { regionRestriction?: { blocked?: string[]; allowed?: string[] } };
+          }>;
+        };
+        const item = apiJson.items?.[0];
+        if (!item) {
+          return { embeddableFlag: false, watchPageStatus: 'UNPLAYABLE_NOT_FOUND', watchPageReason: 'Video not returned by YouTube API (removed or private).' };
+        }
+        const embeddable = item.status?.embeddable !== false;
+        const blockedRegions = item.contentDetails?.regionRestriction?.blocked || [];
+        return {
+          embeddableFlag: embeddable,
+          watchPageStatus: embeddable
+            ? blockedRegions.length > 0
+              ? `EMBEDDABLE_REGION_RESTRICTED (${blockedRegions.length} regions)`
+              : 'OK'
+            : 'EMBED_DISABLED_BY_OWNER',
+          watchPageReason: !embeddable
+            ? 'Broadcaster disabled third-party embedding (status.embeddable=false — triggers Error 150/101).'
+            : blockedRegions.length > 0
+              ? `Blocked in ${blockedRegions.slice(0, 6).join(', ')} by rights holder.`
+              : undefined,
+        };
+      }
+    } catch {
+      // fall through to public watch page check
+    }
+  }
+
+  // Public official watch-page inspection (only checks standard playabilityStatus flags)
+  try {
+    const watchResp = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(vid)}`, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; DastaanMPlus/1.1)',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!watchResp.ok) return {};
+    const html = await watchResp.text();
+    const playableInEmbedMatch = html.match(/"playableInEmbed"\s*:\s*(true|false)/);
+    const statusMatch = html.match(/"playabilityStatus"\s*:\s*\{\s*"status"\s*:\s*"([A-Z_]+)"/);
+    const reasonMatch = html.match(/"reason"\s*:\s*"([^"]{4,160})"/);
+    const embeddableFlag =
+      playableInEmbedMatch?.[1] === 'false'
+        ? false
+        : playableInEmbedMatch?.[1] === 'true'
+          ? true
+          : undefined;
+    const watchPageStatus = statusMatch?.[1] || (embeddableFlag === false ? 'EMBED_DISABLED' : undefined);
+    const watchPageReason = reasonMatch?.[1]
+      ? reasonMatch[1].replace(/\\u0026/g, '&').replace(/\\"/g, '"')
+      : embeddableFlag === false
+        ? 'YouTube watch page reports playableInEmbed=false (triggers player Error 150/101).'
+        : undefined;
+    return { embeddableFlag, watchPageStatus, watchPageReason };
+  } catch {
+    return {};
+  }
+}
+
 /**
- * Runs a live authorized YouTube oEmbed reachability probe across sample episodes from every ARY drama.
+ * Runs a live authorized YouTube oEmbed + embeddability investigation across sample episodes from every ARY drama.
  * Never attempts to bypass geo-restrictions, DRM, or authentication.
  */
 export async function runLiveAryPlaybackProbe(
@@ -701,6 +833,7 @@ export async function runLiveAryPlaybackProbe(
       const vid = extractYouTubeVideoId(url);
       const t0 = Date.now();
       if (!vid) {
+        const isDirect = ep.source?.kind === 'hls' || ep.source?.kind === 'mp4';
         results.push({
           episodeId: ep.id,
           contentId: drama.id,
@@ -709,11 +842,9 @@ export async function runLiveAryPlaybackProbe(
           title: ep.title,
           videoId: null,
           oembedStatus: 0,
-          available: ep.source?.kind === 'hls' || ep.source?.kind === 'mp4',
-          reason:
-            ep.source?.kind === 'hls' || ep.source?.kind === 'mp4'
-              ? 'Direct stream URL (non-YouTube)'
-              : 'Missing YouTube video ID',
+          available: isDirect,
+          investigationCategory: isDirect ? 'playable' : 'invalid_url',
+          reason: isDirect ? 'Direct stream URL (non-YouTube)' : 'Missing YouTube video ID',
           latencyMs: Date.now() - t0,
           checkedAt: probedAt,
         });
@@ -721,18 +852,23 @@ export async function runLiveAryPlaybackProbe(
       }
 
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
-        const resp = await fetch(
-          `https://www.youtube.com/oembed?url=${encodeURIComponent(
-            `https://www.youtube.com/watch?v=${vid}`
-          )}&format=json`,
-          { signal: controller.signal }
-        );
-        clearTimeout(timer);
+        const [oembedResp, embedInfo] = await Promise.all([
+          fetch(
+            `https://www.youtube.com/oembed?url=${encodeURIComponent(
+              `https://www.youtube.com/watch?v=${vid}`
+            )}&format=json`,
+            { signal: AbortSignal.timeout(5000) }
+          ),
+          inspectYouTubeEmbeddability(vid),
+        ]);
         const latencyMs = Date.now() - t0;
-        if (resp.ok) {
-          const json = (await resp.json()) as { author_name?: string; title?: string };
+        if (oembedResp.ok) {
+          const json = (await oembedResp.json()) as { author_name?: string; title?: string };
+          const ownerBlocked = embedInfo.embeddableFlag === false;
+          const unplayable =
+            embedInfo.watchPageStatus === 'UNPLAYABLE' ||
+            embedInfo.watchPageStatus === 'ERROR' ||
+            embedInfo.watchPageStatus === 'LOGIN_REQUIRED';
           results.push({
             episodeId: ep.id,
             contentId: drama.id,
@@ -740,10 +876,23 @@ export async function runLiveAryPlaybackProbe(
             episodeNumber: ep.episodeNumber,
             title: ep.title,
             videoId: vid,
-            oembedStatus: resp.status,
-            available: true,
+            oembedStatus: oembedResp.status,
+            available: !ownerBlocked && !unplayable,
+            embeddableFlag: embedInfo.embeddableFlag,
+            watchPageStatus: embedInfo.watchPageStatus,
+            investigationCategory: ownerBlocked
+              ? 'embed_restricted'
+              : unplayable
+                ? 'removed_or_private'
+                : 'playable',
             author: json.author_name || 'YouTube',
-            reason: 'oEmbed verified & embeddable (browser playback still subject to viewer region)',
+            reason: ownerBlocked
+              ? embedInfo.watchPageReason ||
+                'oEmbed returned 200, but broadcaster disabled embedded playback (Error 150/101).'
+              : unplayable
+                ? embedInfo.watchPageReason || `Watch page returned ${embedInfo.watchPageStatus}`
+                : embedInfo.watchPageReason ||
+                  'oEmbed & watch metadata verified embeddable (playback still honors viewer region/referrer policy).',
             latencyMs,
             checkedAt: probedAt,
           });
@@ -755,9 +904,17 @@ export async function runLiveAryPlaybackProbe(
             episodeNumber: ep.episodeNumber,
             title: ep.title,
             videoId: vid,
-            oembedStatus: resp.status,
+            oembedStatus: oembedResp.status,
             available: false,
-            reason: `YouTube oEmbed returned HTTP ${resp.status}`,
+            embeddableFlag: embedInfo.embeddableFlag,
+            watchPageStatus: embedInfo.watchPageStatus,
+            investigationCategory:
+              oembedResp.status === 401 || oembedResp.status === 403
+                ? 'embed_restricted'
+                : 'removed_or_private',
+            reason:
+              embedInfo.watchPageReason ||
+              `YouTube oEmbed returned HTTP ${oembedResp.status} (embed blocked or removed).`,
             latencyMs,
             checkedAt: probedAt,
           });
@@ -772,6 +929,7 @@ export async function runLiveAryPlaybackProbe(
           videoId: vid,
           oembedStatus: 0,
           available: false,
+          investigationCategory: 'network_error',
           reason: err instanceof Error ? err.message : 'Network error during probe',
           latencyMs: Date.now() - t0,
           checkedAt: probedAt,

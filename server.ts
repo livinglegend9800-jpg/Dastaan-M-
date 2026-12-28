@@ -137,11 +137,15 @@ import {
   addKnowledgeEntry,
   createCustomWorker,
   decideCommandApproval,
+  deleteCustomWorker,
   executeMasterCommandPipeline,
   getAiCommandCenterDashboard,
   getOffAirProgressSnapshot,
   listAllManagedWorkers,
   loadKnowledgeStore,
+  promoteCustomWorker,
+  rollbackCustomWorkerVersion,
+  updateCustomWorkerConfig,
   updateOffAirDramaProgress,
   updateWorkerControl,
 } from './server/aiCommandEngine';
@@ -1550,6 +1554,65 @@ async function startServer() {
     }
   }
 
+  const apkShaCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
+
+  function computeApkSha256(filePath: string): string | null {
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile() || stat.size <= 0) return null;
+      const cached = apkShaCache.get(filePath);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        return cached.sha256;
+      }
+      const hash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+      apkShaCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, sha256: hash });
+      return hash;
+    } catch {
+      return null;
+    }
+  }
+
+  function detectAndroidPackagingStatus(): {
+    leanbackReady: boolean;
+    workflowPresent: boolean;
+    manifestPackageReady: boolean;
+  } {
+    let leanbackReady = false;
+    let manifestPackageReady = false;
+    try {
+      const manifestXmlPath = path.resolve(
+        process.cwd(),
+        'android',
+        'app',
+        'src',
+        'main',
+        'AndroidManifest.xml'
+      );
+      if (fs.existsSync(manifestXmlPath)) {
+        const xml = fs.readFileSync(manifestXmlPath, 'utf8');
+        manifestPackageReady = true;
+        leanbackReady =
+          xml.includes('android.software.leanback') && xml.includes('LEANBACK_LAUNCHER');
+      }
+    } catch {
+      // ignore read failure
+    }
+    let workflowPresent = false;
+    try {
+      const wfDir = path.resolve(process.cwd(), '.github', 'workflows');
+      if (fs.existsSync(wfDir)) {
+        const entries = fs.readdirSync(wfDir).filter((n) => /\.ya?ml$/i.test(n));
+        workflowPresent = entries.some((name) => {
+          const text = fs.readFileSync(path.join(wfDir, name), 'utf8');
+          return /assembleRelease|build:apk|build-apk\.mjs|gradle/i.test(text);
+        });
+      }
+    } catch {
+      // ignore read failure
+    }
+    return { leanbackReady, workflowPresent, manifestPackageReady };
+  }
+
   function detectAndroidBuildTools(): { javaAvailable: boolean; androidSdkPath: string | null } {
     const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
     const javaAvailable = pathDirs.some((dir) => fs.existsSync(path.join(dir, 'java')));
@@ -1621,6 +1684,10 @@ async function startServer() {
       cleanEnvSecret(process.env.YOUTUBE_API_KEY) ||
         cleanEnvSecret(process.env.YOUTUBE_DATA_API_KEY)
     );
+    const packagingStatus = detectAndroidPackagingStatus();
+    const resolvedApkSha256 = apkPath
+      ? computeApkSha256(apkPath)
+      : manifest?.sha256 || store.appSettings?.apkSha256 || null;
     res.json({
       status: 'ok',
       buildId: SERVER_BUILD_ID,
@@ -1636,7 +1703,12 @@ async function startServer() {
       apkAvailable: Boolean(apkPath || externalApkUrl),
       apkExternalRedirect: Boolean(!apkPath && externalApkUrl),
       apkVersion: store.appSettings?.apkVersion || manifest?.version || APPROVED_APP_VERSION_NAME,
-      apkSizeBytes: apkPath ? fs.statSync(apkPath).size : 0,
+      apkSizeBytes: apkPath
+        ? fs.statSync(apkPath).size
+        : Number(manifest?.sizeBytes || store.appSettings?.apkSizeBytes || 0),
+      apkSha256: resolvedApkSha256,
+      leanbackReady: packagingStatus.leanbackReady,
+      workflowPresent: packagingStatus.workflowPresent,
       apkBuiltAt: manifest?.builtAt || store.appSettings?.apkUpdatedAt,
       allowGuestLivePlayback: store.appSettings?.allowGuestLivePlayback !== false,
       updatePolicy: store.appSettings?.updatePolicy || 'optional',
@@ -2884,11 +2956,41 @@ async function startServer() {
     });
   });
 
+  const HEARTBEAT_MIN_INTERVAL_MS = 15 * 1000;
+  const heartbeatThrottleMap = new Map<string, number>();
+
+  function getPktDateKey(ms: number = Date.now()): string {
+    return new Date(ms + 5 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+
+  function pruneDailyMetricsMap<T>(mapObj: Record<string, T>, maxDays: number = 90): Record<string, T> {
+    const keys = Object.keys(mapObj).sort();
+    if (keys.length <= maxDays) return mapObj;
+    const pruned: Record<string, T> = {};
+    for (const k of keys.slice(-maxDays)) {
+      pruned[k] = mapObj[k];
+    }
+    return pruned;
+  }
+
   app.post('/api/analytics/event', async (req: AuthedRequest, res) => {
     const { event, contentId, episodeId, title, isGuest } = req.body || {};
     const store = loadStore();
+    const todayKey = getPktDateKey();
+    if (!store.analytics.dailyMetrics) store.analytics.dailyMetrics = {};
+    if (!store.analytics.dailyMetrics[todayKey]) {
+      store.analytics.dailyMetrics[todayKey] = {
+        appSeconds: 0,
+        watchSeconds: 0,
+        plays: 0,
+        guestActiveSessions: 0,
+      };
+    }
+
     if (event === 'guest_session') {
       store.analytics.guestSessions += 1;
+      store.analytics.dailyMetrics[todayKey].guestActiveSessions += 1;
+      store.analytics.dailyMetrics = pruneDailyMetricsMap(store.analytics.dailyMetrics, 120);
       saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
       return res.json({ ok: true });
     }
@@ -2916,6 +3018,22 @@ async function startServer() {
       }
 
       store.analytics.totalPlays += 1;
+      store.analytics.dailyMetrics[todayKey].plays += 1;
+      store.analytics.dailyMetrics = pruneDailyMetricsMap(store.analytics.dailyMetrics, 120);
+
+      if (authUser?.uid) {
+        const u = store.users.find((x) => x.uid === authUser.uid);
+        if (u) {
+          u.lastActiveAt = new Date(nowMs).toISOString();
+          if (!u.dailyMetrics) u.dailyMetrics = {};
+          if (!u.dailyMetrics[todayKey]) {
+            u.dailyMetrics[todayKey] = { appSeconds: 0, watchSeconds: 0, plays: 0 };
+          }
+          u.dailyMetrics[todayKey].plays += 1;
+          u.dailyMetrics = pruneDailyMetricsMap(u.dailyMetrics, 90);
+        }
+      }
+
       const item = store.content.find((c) => c.id === cleanContentId);
       if (item) item.viewCount = (item.viewCount || 0) + 1;
       if (cleanEpisodeId) {
@@ -2935,6 +3053,78 @@ async function startServer() {
       return res.json({ ok: true });
     }
     return res.status(400).json({ error: 'Unsupported analytics event.' });
+  });
+
+  // Separated App Active Time vs Video Watch Time real heartbeat tracker (anti-inflation guarded)
+  app.post('/api/analytics/heartbeat', async (req: AuthedRequest, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const kind = body.kind === 'watch' ? 'watch' : body.kind === 'app' ? 'app' : null;
+    if (!kind) {
+      return res.status(400).json({ ok: false, error: 'Invalid heartbeat kind (app | watch).' });
+    }
+    const rawDelta = Number(body.deltaSeconds);
+    const deltaSeconds = Number.isFinite(rawDelta) ? Math.min(60, Math.max(1, Math.round(rawDelta))) : 30;
+    const guestId = typeof body.guestId === 'string' ? body.guestId.trim().slice(0, 64) : '';
+    const authUser = await resolveUserAuth(req).catch(() => null);
+
+    const rawViewerId = authUser?.uid
+      ? `u:${authUser.uid}`
+      : guestId
+        ? `g:${guestId}`
+        : `a:${req.ip || 'unknown'}:${String(req.headers['user-agent'] || '').slice(0, 80)}`;
+    const viewerKey = crypto.createHash('sha256').update(rawViewerId).digest('hex').slice(0, 16);
+    const throttleKey = `${viewerKey}:${kind}`;
+    const nowMs = Date.now();
+    const lastBeat = heartbeatThrottleMap.get(throttleKey);
+    if (lastBeat && nowMs - lastBeat < HEARTBEAT_MIN_INTERVAL_MS) {
+      return res.json({ ok: true, throttled: true });
+    }
+    heartbeatThrottleMap.set(throttleKey, nowMs);
+    if (heartbeatThrottleMap.size > 6000) {
+      for (const [k, t] of heartbeatThrottleMap.entries()) {
+        if (nowMs - t > 10 * 60 * 1000) heartbeatThrottleMap.delete(k);
+      }
+    }
+
+    const store = loadStore();
+    const todayKey = getPktDateKey(nowMs);
+    if (!store.analytics.dailyMetrics) store.analytics.dailyMetrics = {};
+    if (!store.analytics.dailyMetrics[todayKey]) {
+      store.analytics.dailyMetrics[todayKey] = {
+        appSeconds: 0,
+        watchSeconds: 0,
+        plays: 0,
+        guestActiveSessions: 0,
+      };
+    }
+    if (kind === 'watch') {
+      store.analytics.dailyMetrics[todayKey].watchSeconds += deltaSeconds;
+    } else {
+      store.analytics.dailyMetrics[todayKey].appSeconds += deltaSeconds;
+    }
+    store.analytics.dailyMetrics = pruneDailyMetricsMap(store.analytics.dailyMetrics, 120);
+
+    if (authUser?.uid) {
+      const u = store.users.find((x) => x.uid === authUser.uid);
+      if (u) {
+        u.lastActiveAt = new Date(nowMs).toISOString();
+        if (!u.dailyMetrics) u.dailyMetrics = {};
+        if (!u.dailyMetrics[todayKey]) {
+          u.dailyMetrics[todayKey] = { appSeconds: 0, watchSeconds: 0, plays: 0 };
+        }
+        if (kind === 'watch') {
+          u.watchTimeSeconds = (u.watchTimeSeconds || 0) + deltaSeconds;
+          u.dailyMetrics[todayKey].watchSeconds += deltaSeconds;
+        } else {
+          u.appActiveSeconds = (u.appActiveSeconds || 0) + deltaSeconds;
+          u.dailyMetrics[todayKey].appSeconds += deltaSeconds;
+        }
+        u.dailyMetrics = pruneDailyMetricsMap(u.dailyMetrics, 90);
+      }
+    }
+
+    saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
+    return res.json({ ok: true, kind, recordedSeconds: deltaSeconds, date: todayKey });
   });
 
   // --- Custom Email/Password + 6-Digit Verification Auth ---
@@ -4820,11 +5010,71 @@ async function startServer() {
     const role = typeof body.role === 'string' ? body.role : '';
     const description = typeof body.description === 'string' ? body.description : '';
     const priority = body.priority === 'low' || body.priority === 'high' ? body.priority : 'normal';
-    const result = createCustomWorker({ name, role, description, priority });
+    const authorizedTools = Array.isArray(body.authorizedTools)
+      ? body.authorizedTools.map((t) => String(t))
+      : undefined;
+    const sandboxStatus = body.sandboxStatus === 'active' ? 'active' : 'sandbox';
+    const policyRaw = body.executionPolicy && typeof body.executionPolicy === 'object'
+      ? (body.executionPolicy as Record<string, unknown>)
+      : undefined;
+    const executionPolicy = policyRaw
+      ? {
+          maxRunsPerHour: typeof policyRaw.maxRunsPerHour === 'number' ? policyRaw.maxRunsPerHour : undefined,
+          timeoutMs: typeof policyRaw.timeoutMs === 'number' ? policyRaw.timeoutMs : undefined,
+          maxBudgetPerRun: typeof policyRaw.maxBudgetPerRun === 'number' ? policyRaw.maxBudgetPerRun : undefined,
+        }
+      : undefined;
+    const result = createCustomWorker({
+      name,
+      role,
+      description,
+      priority,
+      authorizedTools,
+      sandboxStatus,
+      executionPolicy,
+    });
     if (!result.ok) {
       return res.status(409).json(result);
     }
     return res.status(201).json({ ok: true, worker: result.worker, workers: listAllManagedWorkers() });
+  });
+
+  app.put('/api/admin/ai/workers/:id/promote', requireAdmin, (req: AuthedRequest, res) => {
+    const workerId = String(req.params.id || '').trim();
+    const result = promoteCustomWorker(workerId);
+    if (!result.ok) return res.status(404).json(result);
+    return res.json({ ok: true, worker: result.worker, workers: listAllManagedWorkers() });
+  });
+
+  app.post('/api/admin/ai/workers/:id/rollback', requireAdmin, (req: AuthedRequest, res) => {
+    const workerId = String(req.params.id || '').trim();
+    const targetVersion = typeof req.body?.version === 'string' ? req.body.version : undefined;
+    const result = rollbackCustomWorkerVersion(workerId, targetVersion);
+    if (!result.ok) return res.status(400).json(result);
+    return res.json({ ok: true, worker: result.worker, workers: listAllManagedWorkers() });
+  });
+
+  app.put('/api/admin/ai/workers/:id/config', requireAdmin, (req: AuthedRequest, res) => {
+    const workerId = String(req.params.id || '').trim();
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = updateCustomWorkerConfig(workerId, {
+      role: typeof body.role === 'string' ? body.role : undefined,
+      description: typeof body.description === 'string' ? body.description : undefined,
+      authorizedTools: Array.isArray(body.authorizedTools) ? body.authorizedTools.map((t) => String(t)) : undefined,
+      priority: body.priority === 'low' || body.priority === 'normal' || body.priority === 'high' ? body.priority : undefined,
+      executionPolicy: body.executionPolicy && typeof body.executionPolicy === 'object'
+        ? (body.executionPolicy as { maxRunsPerHour?: number; timeoutMs?: number; maxBudgetPerRun?: number })
+        : undefined,
+    });
+    if (!result.ok) return res.status(404).json(result);
+    return res.json({ ok: true, worker: result.worker, workers: listAllManagedWorkers() });
+  });
+
+  app.delete('/api/admin/ai/workers/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const workerId = String(req.params.id || '').trim();
+    const result = deleteCustomWorker(workerId);
+    if (!result.ok) return res.status(400).json(result);
+    return res.json({ ok: true, workers: listAllManagedWorkers() });
   });
 
   app.put('/api/admin/ai/workers/:id/control', requireAdmin, (req: AuthedRequest, res) => {
@@ -4904,44 +5154,251 @@ async function startServer() {
   });
 
   // Safe Privacy-Preserving User Analytics APIs (NEVER exposes passwordHash or tokens)
-  app.get('/api/admin/analytics/users', requireAdmin, (_req, res) => {
+  app.get('/api/admin/analytics/users', requireAdmin, (req, res) => {
     const store = loadStoreReadOnly();
     const nowMs = Date.now();
     const dayMs = 24 * 60 * 60 * 1000;
-    const users = store.users.map((u) => ({
-      uid: u.uid,
-      displayName: u.displayName,
-      email: u.email,
-      authProvider: u.authProvider || 'custom',
-      emailVerified: Boolean(u.emailVerified),
-      createdAt: u.createdAt,
-      lastActiveAt: u.lastActiveAt || u.updatedAt || u.createdAt,
-      lastLoginAt: u.lastLoginAt || u.createdAt,
-      loginCount: u.loginCount || 1,
-      favoritesCount: (u.watchlist || []).length,
-      continueWatchingCount: (u.history || []).filter((h) => !h.completed).length,
-      historyCount: (u.history || []).length,
-      ratingsCount: (u.ratings || []).length,
-      accountStatus: u.emailVerified ? 'active' : 'pending_verification',
-    }));
-    const googleUsers = users.filter((u) => u.authProvider === 'firebase_google').length;
-    const appleUsers = users.filter((u) => String(u.authProvider).includes('apple')).length;
-    const activeLast7Days = users.filter((u) => nowMs - Date.parse(u.lastActiveAt) <= 7 * dayMs).length;
-    const returningUsers = users.filter((u) => u.loginCount > 1).length;
-    const totalLogins = users.reduce((sum, u) => sum + u.loginCount, 0);
+    const fiveMinMs = 5 * 60 * 1000;
+
+    const rawRange = String(req.query.range || 'all').toLowerCase();
+    const range: 'today' | 'week' | 'month' | 'custom' | 'all' =
+      rawRange === 'today' || rawRange === 'week' || rawRange === 'month' || rawRange === 'custom'
+        ? rawRange
+        : 'all';
+    const startDate =
+      typeof req.query.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.startDate)
+        ? req.query.startDate
+        : '';
+    const endDate =
+      typeof req.query.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.endDate)
+        ? req.query.endDate
+        : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(200, Math.max(10, parseInt(String(req.query.limit || '50'), 10) || 50));
+
+    const todayKey = getPktDateKey(nowMs);
+    const weekStartKey = getPktDateKey(nowMs - 6 * dayMs);
+    const monthStartKey = getPktDateKey(nowMs - 29 * dayMs);
+
+    const isDateInRange = (dayKey: string): boolean => {
+      if (range === 'today') return dayKey === todayKey;
+      if (range === 'week') return dayKey >= weekStartKey && dayKey <= todayKey;
+      if (range === 'month') return dayKey >= monthStartKey && dayKey <= todayKey;
+      if (range === 'custom') {
+        if (startDate && dayKey < startDate) return false;
+        if (endDate && dayKey > endDate) return false;
+        return true;
+      }
+      return true;
+    };
+
+    const mappedUsers = store.users.map((u) => {
+      let rangeAppSeconds = u.appActiveSeconds || 0;
+      let rangeWatchSeconds = u.watchTimeSeconds || 0;
+      let rangePlays = 0;
+      if (range !== 'all') {
+        rangeAppSeconds = 0;
+        rangeWatchSeconds = 0;
+        for (const [dKey, dm] of Object.entries(u.dailyMetrics || {})) {
+          if (isDateInRange(dKey)) {
+            rangeAppSeconds += dm.appSeconds || 0;
+            rangeWatchSeconds += dm.watchSeconds || 0;
+            rangePlays += dm.plays || 0;
+          }
+        }
+      } else {
+        for (const dm of Object.values(u.dailyMetrics || {})) {
+          rangePlays += dm.plays || 0;
+        }
+      }
+      const lastActiveAt = u.lastActiveAt || u.updatedAt || u.createdAt;
+      const lastActiveMs = Date.parse(lastActiveAt) || 0;
+      const lastActiveDayKey = lastActiveMs > 0 ? getPktDateKey(lastActiveMs) : '';
+
+      return {
+        uid: u.uid,
+        displayName: u.displayName,
+        email: u.email,
+        authProvider: u.authProvider || 'custom',
+        emailVerified: Boolean(u.emailVerified),
+        createdAt: u.createdAt,
+        lastActiveAt,
+        lastLoginAt: u.lastLoginAt || u.createdAt,
+        loginCount: u.loginCount || 1,
+        favoritesCount: (u.watchlist || []).length,
+        continueWatchingCount: (u.history || []).filter((h) => !h.completed).length,
+        historyCount: (u.history || []).length,
+        ratingsCount: (u.ratings || []).length,
+        appActiveSeconds: range === 'all' ? (u.appActiveSeconds || 0) : rangeAppSeconds,
+        watchTimeSeconds: range === 'all' ? (u.watchTimeSeconds || 0) : rangeWatchSeconds,
+        lifetimeAppActiveSeconds: u.appActiveSeconds || 0,
+        lifetimeWatchTimeSeconds: u.watchTimeSeconds || 0,
+        rangePlays,
+        activeInRange:
+          range === 'all' ||
+          rangeAppSeconds > 0 ||
+          rangeWatchSeconds > 0 ||
+          (lastActiveDayKey ? isDateInRange(lastActiveDayKey) : false),
+        accountStatus: u.emailVerified ? 'active' : 'pending_verification',
+      };
+    });
+
+    const googleUsers = mappedUsers.filter((u) => u.authProvider === 'firebase_google').length;
+    const appleUsers = mappedUsers.filter((u) => String(u.authProvider).includes('apple')).length;
+    const activeNowCount = mappedUsers.filter((u) => nowMs - Date.parse(u.lastActiveAt) <= fiveMinMs).length;
+    const dau = mappedUsers.filter((u) => nowMs - Date.parse(u.lastActiveAt) <= dayMs).length;
+    const wau = mappedUsers.filter((u) => nowMs - Date.parse(u.lastActiveAt) <= 7 * dayMs).length;
+    const mau = mappedUsers.filter((u) => nowMs - Date.parse(u.lastActiveAt) <= 30 * dayMs).length;
+    const returningUsers = mappedUsers.filter((u) => u.loginCount > 1).length;
+    const totalLogins = mappedUsers.reduce((sum, u) => sum + u.loginCount, 0);
+
+    const storeDailyEntries = Object.entries(store.analytics.dailyMetrics || {})
+      .filter(([dayKey]) => isDateInRange(dayKey))
+      .sort(([a], [b]) => a.localeCompare(b));
+
+    let totalAppActiveSeconds = 0;
+    let totalWatchTimeSeconds = 0;
+    if (storeDailyEntries.length > 0 || range !== 'all') {
+      for (const [, dm] of storeDailyEntries) {
+        totalAppActiveSeconds += dm.appSeconds || 0;
+        totalWatchTimeSeconds += dm.watchSeconds || 0;
+      }
+    } else {
+      totalAppActiveSeconds = mappedUsers.reduce((s, u) => s + u.lifetimeAppActiveSeconds, 0);
+      totalWatchTimeSeconds = mappedUsers.reduce((s, u) => s + u.lifetimeWatchTimeSeconds, 0);
+    }
+    const activeUsersForAvg = mappedUsers.filter((u) => u.appActiveSeconds > 0).length;
+    const avgAppActiveSeconds = activeUsersForAvg
+      ? Math.round(totalAppActiveSeconds / activeUsersForAvg)
+      : 0;
+
+    let filteredUsers = mappedUsers.filter((u) => u.activeInRange);
+    if (search) {
+      filteredUsers = filteredUsers.filter(
+        (u) =>
+          (u.displayName || '').toLowerCase().includes(search) ||
+          (u.email || '').toLowerCase().includes(search) ||
+          u.uid.toLowerCase().includes(search) ||
+          u.authProvider.toLowerCase().includes(search)
+      );
+    }
+    filteredUsers.sort((a, b) => Date.parse(b.lastActiveAt) - Date.parse(a.lastActiveAt));
+
+    const totalMatched = filteredUsers.length;
+    const totalPages = Math.max(1, Math.ceil(totalMatched / limit));
+    const safePage = Math.min(page, totalPages);
+    const pagedUsers = filteredUsers.slice((safePage - 1) * limit, safePage * limit);
+
     res.json({
       ok: true,
+      range,
+      startDate: startDate || undefined,
+      endDate: endDate || undefined,
+      page: safePage,
+      limit,
+      totalMatched,
+      totalPages,
       summary: {
-        totalRegisteredUsers: users.length,
+        totalRegisteredUsers: mappedUsers.length,
         googleUsers,
         appleUsers,
-        emailUsers: Math.max(0, users.length - googleUsers - appleUsers),
+        emailUsers: Math.max(0, mappedUsers.length - googleUsers - appleUsers),
         totalLogins,
-        activeLast7Days,
+        activeNowCount,
+        dau,
+        wau,
+        mau,
+        activeLast7Days: wau,
         returningUsers,
+        totalAppActiveSeconds,
+        totalWatchTimeSeconds,
+        avgAppActiveSeconds,
       },
-      users,
+      dailySeries: storeDailyEntries.slice(-30).map(([date, dm]) => ({
+        date,
+        appSeconds: dm.appSeconds || 0,
+        watchSeconds: dm.watchSeconds || 0,
+        plays: dm.plays || 0,
+        guestActiveSessions: dm.guestActiveSessions || 0,
+      })),
+      users: pagedUsers,
     });
+  });
+
+  app.post('/api/admin/analytics/users/sync-directory', requireAdmin, (req: AuthedRequest, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const incoming = Array.isArray(body.users) ? body.users : [];
+    if (incoming.length === 0) {
+      return res.json({ ok: true, added: 0, updated: 0 });
+    }
+    const store = loadStore();
+    let added = 0;
+    let updated = 0;
+    const byUid = new Map(store.users.map((u) => [u.uid, u]));
+    for (const raw of incoming.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as Record<string, unknown>;
+      const uid = typeof item.uid === 'string' ? item.uid.trim().slice(0, 128) : '';
+      const email = typeof item.email === 'string' ? item.email.trim().toLowerCase().slice(0, 254) : '';
+      if (!uid) continue;
+      const displayName =
+        typeof item.displayName === 'string' && item.displayName.trim()
+          ? item.displayName.trim().slice(0, 60)
+          : email.split('@')[0] || 'Member';
+      const existing = byUid.get(uid);
+      const nowIso = new Date().toISOString();
+      if (!existing) {
+        const createdUser: StoredUser = {
+          uid,
+          email,
+          displayName,
+          passwordHash: '',
+          emailVerified: item.emailVerified !== false,
+          authProvider: item.authProvider === 'custom' ? 'custom' : 'firebase_google',
+          preferences: {
+            language: 'en',
+            preferredQuality: 'auto',
+            preferredAudio: 'original',
+            preferredSubtitle: 'off',
+            autoPlayNext: true,
+            notifyNewEpisodes: true,
+            notifyNewReleases: true,
+            notifyPromos: true,
+            notifyInactivity: true,
+          },
+          watchlist: [],
+          history: [],
+          ratings: [],
+          loginCount: 1,
+          createdAt: typeof item.createdAt === 'string' ? item.createdAt : nowIso,
+          updatedAt: nowIso,
+          lastActiveAt: typeof item.lastLoginAt === 'string' ? item.lastLoginAt : nowIso,
+          lastLoginAt: typeof item.lastLoginAt === 'string' ? item.lastLoginAt : nowIso,
+        };
+        store.users.push(createdUser);
+        byUid.set(uid, createdUser);
+        added += 1;
+      } else {
+        let changed = false;
+        if (!existing.email && email) {
+          existing.email = email;
+          changed = true;
+        }
+        if ((!existing.displayName || existing.displayName === 'Member') && displayName !== 'Member') {
+          existing.displayName = displayName;
+          changed = true;
+        }
+        if (changed) {
+          existing.updatedAt = nowIso;
+          updated += 1;
+        }
+      }
+    }
+    if (added > 0 || updated > 0) {
+      saveStore(store, { skipEpisodesWrite: true, skipAutoBackupHook: true });
+    }
+    return res.json({ ok: true, added, updated, totalUsers: store.users.length });
   });
 
   app.get('/api/admin/analytics/users/:uid', requireAdmin, (req, res) => {
@@ -4950,6 +5407,15 @@ async function startServer() {
     const u = store.users.find((x) => x.uid === uid);
     if (!u) return res.status(404).json({ ok: false, error: 'User not found.' });
     const contentById = new Map(store.content.map((c) => [c.id, c]));
+    const dailyBreakdown = Object.entries(u.dailyMetrics || {})
+      .sort(([a], [b]) => b.localeCompare(a))
+      .slice(0, 30)
+      .map(([date, dm]) => ({
+        date,
+        appSeconds: dm.appSeconds || 0,
+        watchSeconds: dm.watchSeconds || 0,
+        plays: dm.plays || 0,
+      }));
     return res.json({
       ok: true,
       user: {
@@ -4962,7 +5428,10 @@ async function startServer() {
         lastActiveAt: u.lastActiveAt || u.updatedAt || u.createdAt,
         lastLoginAt: u.lastLoginAt || u.createdAt,
         loginCount: u.loginCount || 1,
+        appActiveSeconds: u.appActiveSeconds || 0,
+        watchTimeSeconds: u.watchTimeSeconds || 0,
         accountStatus: u.emailVerified ? 'active' : 'pending_verification',
+        dailyBreakdown,
         favorites: (u.watchlist || []).slice(0, 30).map((w) => ({
           contentId: w.contentId,
           title: contentById.get(w.contentId)?.title || w.contentId,
@@ -4987,13 +5456,18 @@ async function startServer() {
     'channel_sync_worker',
     'episode_metadata_worker',
     'upcoming_discovery_worker',
+    'timer_worker',
     'backup_worker',
+    'data_integrity_worker',
     'player_diagnostics_worker',
     'performance_worker',
     'app_issue_diagnosis_worker',
     'error_monitoring_worker',
     'technology_research_worker',
     'banner_sync_worker',
+    'analytics_worker',
+    'tv_compatibility_worker',
+    'build_release_worker',
   ]);
 
   app.get('/api/admin/ai/workers', requireAdmin, (_req, res) => {
@@ -5040,19 +5514,20 @@ async function startServer() {
   });
 
   app.post('/api/admin/ai/workers/run-all', requireAdmin, (req: AuthedRequest, res) => {
+    const count = VALID_WORKER_IDS.size;
     const job = startDurableJob({
       type: 'ai_audit',
-      label: 'Full 11-Worker Master AI Audit',
+      label: `Full ${count}-Worker Master AI Audit`,
       actorEmail: req.adminSession!.email,
       idempotencyKey: 'worker_audit_all',
       runner: async ({ updateProgress }) => {
-        updateProgress(15, 'Running all 11 real backend specialist workers...');
+        updateProgress(15, `Running all ${count} real backend specialist workers...`);
         const audit = runAllSpecialistWorkersAudit();
         const errors = audit.workers.filter((w) => w.status === 'error').length;
         const proposedCount = audit.proposals.filter((p) => p.status === 'proposed').length;
-        updateProgress(95, `Completed 11 workers (${errors} error(s)).`);
+        updateProgress(95, `Completed ${audit.workers.length} workers (${errors} error(s)).`);
         return {
-          summary: `All 11 specialist workers completed live audit (${errors} error(s), ${proposedCount} proposed upgrade(s) awaiting approval).`,
+          summary: `All ${audit.workers.length} specialist workers completed live audit (${errors} error(s), ${proposedCount} proposed upgrade(s) awaiting approval).`,
           data: {
             workersRun: audit.workers.length,
             errors,
@@ -6962,6 +7437,8 @@ async function startServer() {
       allowGuestLivePlayback,
       updatePolicy,
       minSupportedVersion,
+      apkSha256,
+      apkSizeBytes,
     } = req.body || {};
     const rawUrl = typeof apkDownloadUrl === 'string' ? apkDownloadUrl.trim() : '';
     if (rawUrl) {
@@ -6972,6 +7449,14 @@ async function startServer() {
         });
       }
     }
+    const cleanSha256 =
+      typeof apkSha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(apkSha256.trim())
+        ? apkSha256.trim().toLowerCase()
+        : undefined;
+    const cleanSize =
+      typeof apkSizeBytes === 'number' && Number.isFinite(apkSizeBytes) && apkSizeBytes > 0
+        ? Math.round(apkSizeBytes)
+        : undefined;
     const store = loadStore();
     const prevSettings = store.appSettings;
     store.appSettings = {
@@ -6990,13 +7475,15 @@ async function startServer() {
           ? allowGuestLivePlayback
           : prevSettings?.allowGuestLivePlayback !== false,
       updatePolicy:
-        updatePolicy === 'mandatory' || updatePolicy === 'optional'
+        updatePolicy === 'forced' || updatePolicy === 'optional'
           ? updatePolicy
           : prevSettings?.updatePolicy || 'optional',
       minSupportedVersion:
         typeof minSupportedVersion === 'string' && minSupportedVersion.trim()
           ? minSupportedVersion.trim().slice(0, 40)
           : prevSettings?.minSupportedVersion || APPROVED_APP_VERSION_NAME,
+      ...(apkSha256 !== undefined ? { apkSha256: cleanSha256 } : {}),
+      ...(cleanSize !== undefined ? { apkSizeBytes: cleanSize } : {}),
       apkUpdatedAt: new Date().toISOString(),
     };
     addAuditLog(
@@ -7019,15 +7506,24 @@ async function startServer() {
     const apkPath = resolveApkPath();
     const manifest = readApkManifest();
     const tools = detectAndroidBuildTools();
+    const packaging = detectAndroidPackagingStatus();
     const externalApkUrl = resolveExternalApkUrl(store);
     const keystorePresent = fs.existsSync(
       path.resolve(process.cwd(), 'android', 'keystore.properties')
     );
+    const resolvedSha256 = apkPath
+      ? computeApkSha256(apkPath)
+      : manifest?.sha256 || store.appSettings?.apkSha256 || null;
     res.json({
       apkAvailable: Boolean(apkPath || externalApkUrl),
       localApkBuilt: Boolean(apkPath),
       localApkPath: apkPath ? path.relative(process.cwd(), apkPath) : null,
-      apkSizeBytes: apkPath ? fs.statSync(apkPath).size : 0,
+      apkSizeBytes: apkPath
+        ? fs.statSync(apkPath).size
+        : Number(manifest?.sizeBytes || store.appSettings?.apkSizeBytes || 0),
+      apkSha256: resolvedSha256,
+      leanbackReady: packaging.leanbackReady,
+      workflowPresent: packaging.workflowPresent,
       apkVersion: store.appSettings?.apkVersion || manifest?.version || APPROVED_APP_VERSION_NAME,
       allowGuestLivePlayback: store.appSettings?.allowGuestLivePlayback !== false,
       updatePolicy: store.appSettings?.updatePolicy || 'optional',

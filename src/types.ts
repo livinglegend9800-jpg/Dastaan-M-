@@ -833,6 +833,13 @@ export interface LiveBroadcastConfig {
   oldDramaProgressByContentId?: Record<string, number>;
   /** Full persistent Off-Air progress memory (morning/afternoon repeats & next-day advancement). */
   offAirProgress?: Record<string, OffAirDramaProgressRecord>;
+  /** 1:00 PM -> next-day 1:00 PM PKT active cycle ID & lock state */
+  activeCycleId?: string;
+  cycleVersion?: number;
+  cycleAnchorIso?: string;
+  cycleActivatedAt?: string;
+  completedSlotIds?: string[];
+  replayedEveningIds?: string[];
   satelliteReadyMeta: LiveBroadcastSatelliteMeta;
   history: LiveBroadcastHistoryEntry[];
   updatedAt: string;
@@ -908,6 +915,9 @@ export interface AryProbeResultItem {
   videoId?: string | null;
   oembedStatus: number;
   available: boolean;
+  embeddableFlag?: boolean;
+  watchPageStatus?: string;
+  investigationCategory?: 'playable' | 'embed_restricted' | 'removed_or_private' | 'invalid_url' | 'network_error';
   author?: string;
   reason?: string;
   latencyMs: number;

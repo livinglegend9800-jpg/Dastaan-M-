@@ -12,7 +12,7 @@ import {
   getExactEpisodeDurationInfo,
   type DurationVerificationState,
 } from './episodeDurationEngine';
-import { getOrInitLiveBroadcast } from './liveBroadcast';
+import { getOrInitLiveBroadcast, resolveCurrentLiveBroadcast } from './liveBroadcast';
 import { normalizeDramaKey } from './multiSearchEngine';
 import type { AppStoreData } from './store';
 import { loadStore, loadStoreReadOnly, saveStore, withStoreLock } from './store';
@@ -37,15 +37,16 @@ export const OLD_DRAMA_NINE_CANDIDATES = [
 ] as const;
 
 export type ScheduleBlockId =
-  | 'evening_on_air'   // 20:00 – 01:00 PKT
-  | 'night_old_drama'  // 01:00 – 07:00 PKT
-  | 'flex_catchup'     // 07:00 – 08:00 PKT
-  | 'morning_on_air'   // 08:00 – 13:00 PKT
-  | 'afternoon_old';   // 13:00 – 20:00 PKT
+  | 'afternoon_old'    // 13:00 – 20:00 Day D PKT
+  | 'evening_on_air'   // 20:00 Day D – 01:00 Day D+1 PKT
+  | 'night_old_drama'  // 01:00 – 07:00 Day D+1 PKT
+  | 'flex_catchup'     // 07:00 – 08:00 Day D+1 PKT
+  | 'morning_on_air';  // 08:00 – 13:00 Day D+1 PKT
 
 export interface ScheduleBlockSpec {
   id: ScheduleBlockId;
   label: string;
+  /** Cycle-relative hour from midnight of cycle anchor day D (e.g. 25 = 01:00 AM on Day D+1) */
   startHour: number;
   startMinute: number;
   durationSeconds: number;
@@ -53,11 +54,11 @@ export interface ScheduleBlockSpec {
 }
 
 export const DAILY_SCHEDULE_BLOCKS: ScheduleBlockSpec[] = [
-  { id: 'night_old_drama', label: 'Old Drama Block (Morning)', startHour: 1, startMinute: 0, durationSeconds: 6 * 3600, windowLabel12: '1:00 AM – 7:00 AM PKT' },
-  { id: 'flex_catchup', label: 'Flexible Catch-Up / Movie Block', startHour: 7, startMinute: 0, durationSeconds: 1 * 3600, windowLabel12: '7:00 AM – 8:00 AM PKT' },
-  { id: 'morning_on_air', label: 'On-Air Repeat Block', startHour: 8, startMinute: 0, durationSeconds: 5 * 3600, windowLabel12: '8:00 AM – 1:00 PM PKT' },
   { id: 'afternoon_old', label: 'Old Drama Block (Afternoon)', startHour: 13, startMinute: 0, durationSeconds: 7 * 3600, windowLabel12: '1:00 PM – 8:00 PM PKT' },
   { id: 'evening_on_air', label: 'On-Air Prime Block', startHour: 20, startMinute: 0, durationSeconds: 5 * 3600, windowLabel12: '8:00 PM – 1:00 AM PKT' },
+  { id: 'night_old_drama', label: 'Old Drama Block (Morning)', startHour: 25, startMinute: 0, durationSeconds: 6 * 3600, windowLabel12: '1:00 AM – 7:00 AM PKT' },
+  { id: 'flex_catchup', label: 'Flexible Catch-Up / Movie Block', startHour: 31, startMinute: 0, durationSeconds: 1 * 3600, windowLabel12: '7:00 AM – 8:00 AM PKT' },
+  { id: 'morning_on_air', label: 'On-Air Repeat Block', startHour: 32, startMinute: 0, durationSeconds: 5 * 3600, windowLabel12: '8:00 AM – 1:00 PM PKT' },
 ];
 
 export interface SchedulerGovernanceConfig {
@@ -284,6 +285,8 @@ export interface AuthoritativeValidationReport {
 export interface AuthoritativeSchedulePlan {
   ok: boolean;
   date: string;
+  cycleId: string;
+  cycleWindowLabel: string;
   timezone: 'Asia/Karachi';
   rotationState: 'locked_eight' | 'pending_second_exclusion';
   activeOldDramaCount: number;
@@ -304,6 +307,16 @@ export interface AuthoritativeSchedulePlan {
 function getPktDateStr(offsetDays = 0): string {
   const pktMs = Date.now() + 5 * 3600_000 + offsetDays * 86400_000;
   return new Date(pktMs).toISOString().slice(0, 10);
+}
+
+/** Canonical 24-hour cycle anchor ID (1:00 PM PKT Day D -> 1:00 PM PKT Day D+1) */
+export function getPktBroadcastCycleId(nowMs = Date.now()): string {
+  const pktMs = nowMs + 5 * 3600_000;
+  const pktDate = new Date(pktMs);
+  if (pktDate.getUTCHours() >= 13) {
+    return pktDate.toISOString().slice(0, 10);
+  }
+  return new Date(pktMs - 86400_000).toISOString().slice(0, 10);
 }
 
 function addDays(isoDate: string, days: number): string {
@@ -360,7 +373,10 @@ export function validateAuthoritativeSchedule(
     }
   >();
 
-  const dateOverrides = gov.dateOverrides.filter((o) => o.date === targetDate);
+  const nextCycleDay = /^\d{4}-\d{2}-\d{2}$/.test(targetDate) ? addDays(targetDate, 1) : '';
+  const dateOverrides = gov.dateOverrides.filter(
+    (o) => o.date === targetDate || (nextCycleDay && o.date === nextCycleDay)
+  );
 
   // Track block end seconds to detect overlaps
   const lastEndByBlock = new Map<string, number>();
@@ -422,10 +438,11 @@ export function validateAuthoritativeSchedule(
       }
     }
 
-    // Check overlap within block when duration is known
+    // Check overlap within block in 1:00 PM -> next-day 1:00 PM cycle coordinates
     const [sh, sm] = r.startTime24.split(':').map(Number);
     if (Number.isFinite(sh) && Number.isFinite(sm)) {
-      const startAbs = (r.blockId === 'evening_on_air' && sh < 5 ? sh + 24 : sh) * 3600 + sm * 60;
+      const cycleSh = sh < 13 ? sh + 24 : sh;
+      const startAbs = cycleSh * 3600 + sm * 60;
       const prevEnd = lastEndByBlock.get(r.blockId);
       if (typeof prevEnd === 'number' && startAbs < prevEnd) {
         noOverlaps = false;
@@ -458,13 +475,17 @@ export function validateAuthoritativeSchedule(
     if (exceeds) {
       oldDramaQuotaEnforced = false;
       violations.push(
-        `Daily Old Drama quota violated for "${d.title}": morning=${d.morningOldCount} (max 1), afternoon=${d.afternoonOldCount} (max 1), total=${d.totalOldCount} (max ${maxTotal}).`
+        `Daily Old Drama quota violated for "${d.title}": afternoon=${d.afternoonOldCount} (max 1), morning=${d.morningOldCount} (max 1), total=${d.totalOldCount} (max ${maxTotal}).`
       );
     }
-    if (d.morningEps.length === 1 && d.afternoonEps.length === 1 && d.afternoonEps[0] !== d.morningEps[0] + 1) {
+    if (
+      d.morningEps.length === 1 &&
+      d.afternoonEps.length === 1 &&
+      d.morningEps[0] !== d.afternoonEps[0] + 1
+    ) {
       consecutiveOrderPreserved = false;
       violations.push(
-        `Non-consecutive episode pair for "${d.title}": morning Ep ${d.morningEps[0]} followed by afternoon Ep ${d.afternoonEps[0]}.`
+        `Non-consecutive episode pair for "${d.title}": afternoon Ep ${d.afternoonEps[0]} followed by night/morning Ep ${d.morningEps[0]}.`
       );
     }
     perDramaDailyCounts.push({
@@ -524,12 +545,16 @@ export function generateAuthoritativeSchedule(params: {
 }): AuthoritativeSchedulePlan {
   const store = params.store || loadStoreReadOnly();
   const cfg = getOrInitLiveBroadcast(store);
-  const dateStr = params.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date) ? params.date : getPktDateStr(0);
+  const dateStr =
+    params.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date)
+      ? params.date
+      : getPktBroadcastCycleId();
+  const cycleNextDate = addDays(dateStr, 1);
   const rotation = getOldDramaRotationStatus(store);
   const includeBlocks = new Set<ScheduleBlockId>(
     params.includeBlocks && params.includeBlocks.length > 0
       ? params.includeBlocks
-      : ['night_old_drama', 'flex_catchup', 'morning_on_air', 'afternoon_old', 'evening_on_air']
+      : ['afternoon_old', 'evening_on_air', 'night_old_drama', 'flex_catchup', 'morning_on_air']
   );
 
   const notes: string[] = [];
@@ -677,9 +702,9 @@ export function generateAuthoritativeSchedule(params: {
     }
   };
 
-  // Track exact morning + afternoon episode pairs for each Old Drama (STRICT MAX 1 + 1 = 2/DAY)
-  const morningItems: Parameters<typeof packSequentialBlock>[1] = [];
+  // Track exact 1 PM Afternoon -> 1 AM Night/Morning consecutive pairs for each Old Drama (STRICT MAX 1 + 1 = 2/CYCLE)
   const afternoonItems: Parameters<typeof packSequentialBlock>[1] = [];
+  const morningItems: Parameters<typeof packSequentialBlock>[1] = [];
 
   for (const entry of oldDramaCandidates) {
     const eps = (epsByContent.get(entry.content.id) || []).filter(isPlayableEp);
@@ -687,21 +712,21 @@ export function generateAuthoritativeSchedule(params: {
     const ep1 = eps.find((e) => e.episodeNumber === entry.startEpNum) || eps.find((e) => e.episodeNumber >= entry.startEpNum) || eps[0];
     const ep2 = eps.find((e) => e.episodeNumber === ep1.episodeNumber + 1);
 
-    morningItems.push({
+    afternoonItems.push({
       contentType: 'drama',
       content: entry.content,
       ep: ep1,
       dur: getExactEpisodeDurationInfo(ep1, entry.content),
-      reason: `Old Drama Morning Block (1/2 daily quota) · Ep ${ep1.episodeNumber}`,
+      reason: `Old Drama Afternoon Block (1/2 daily quota · 1 PM–8 PM PKT) · Ep ${ep1.episodeNumber}`,
     });
 
     if (ep2) {
-      afternoonItems.push({
+      morningItems.push({
         contentType: 'drama',
         content: entry.content,
         ep: ep2,
         dur: getExactEpisodeDurationInfo(ep2, entry.content),
-        reason: `Old Drama Afternoon Block (2/2 daily quota, consecutive) · Ep ${ep2.episodeNumber}`,
+        reason: `Old Drama Night/Morning Block (2/2 daily quota, consecutive · 1 AM–7 AM PKT) · Ep ${ep2.episodeNumber}`,
       });
     } else {
       notes.push(`"${entry.content.title}" has no consecutive Ep ${ep1.episodeNumber + 1} in catalog after Ep ${ep1.episodeNumber}.`);
@@ -715,12 +740,33 @@ export function generateAuthoritativeSchedule(params: {
     });
   }
 
-  // Block 1: 01:00–07:00 Old Drama (1 ep per drama)
-  if (includeBlocks.has('night_old_drama')) {
-    packSequentialBlock(DAILY_SCHEDULE_BLOCKS[0], morningItems);
+  const blockSpecById = (id: ScheduleBlockId) => DAILY_SCHEDULE_BLOCKS.find((b) => b.id === id)!;
+
+  // Cycle Block 1: 13:00–20:00 Day D Old Drama Afternoon Block (1st ep per drama)
+  if (includeBlocks.has('afternoon_old')) {
+    packSequentialBlock(blockSpecById('afternoon_old'), afternoonItems);
   }
 
-  // Block 2: 07:00–08:00 Flexible catch-up / movie insertion (Priority 10.2)
+  // Cycle Block 2: 20:00 Day D – 01:00 Day D+1 On-Air Prime Block
+  if (includeBlocks.has('evening_on_air')) {
+    packSequentialBlock(
+      blockSpecById('evening_on_air'),
+      eveningOnAirSelected.map((x) => ({
+        contentType: 'drama' as const,
+        content: x.content,
+        ep: x.ep,
+        dur: x.dur,
+        reason: '8:00 PM – 1:00 AM PKT On-Air prime episode block',
+      }))
+    );
+  }
+
+  // Cycle Block 3: 01:00–07:00 Day D+1 Old Drama Night/Morning Block (consecutive 2nd ep per drama)
+  if (includeBlocks.has('night_old_drama')) {
+    packSequentialBlock(blockSpecById('night_old_drama'), morningItems);
+  }
+
+  // Cycle Block 4: 07:00–08:00 Day D+1 Flexible catch-up / movie insertion
   let movieResult: AuthoritativeSchedulePlan['movieResult'];
   if (params.insertOneMovie || params.requestedMovieTitle) {
     let targetMovie: MediaContent | undefined;
@@ -766,7 +812,7 @@ export function generateAuthoritativeSchedule(params: {
         updatedAt: targetMovie.updatedAt,
       };
       if (includeBlocks.has('flex_catchup')) {
-        packSequentialBlock(DAILY_SCHEDULE_BLOCKS[1], [
+        packSequentialBlock(blockSpecById('flex_catchup'), [
           {
             contentType: 'movie',
             content: targetMovie,
@@ -787,37 +833,23 @@ export function generateAuthoritativeSchedule(params: {
     }
   }
 
-  // Block 3: 08:00–13:00 Repeat of previous night On-Air block
+  // Cycle Block 5: 08:00–13:00 Day D+1 Repeat of evening On-Air block (replayed ONCE)
   if (includeBlocks.has('morning_on_air')) {
-    packSequentialBlock(
-      DAILY_SCHEDULE_BLOCKS[2],
-      eveningOnAirSelected.map((x) => ({
+    const seenRepeatEpIds = new Set<string>();
+    const uniqueRepeatItems = eveningOnAirSelected
+      .filter((x) => {
+        if (seenRepeatEpIds.has(x.ep.id)) return false;
+        seenRepeatEpIds.add(x.ep.id);
+        return true;
+      })
+      .map((x) => ({
         contentType: 'drama' as const,
         content: x.content,
         ep: x.ep,
         dur: x.dur,
-        reason: '08:00–13:00 PKT On-Air repeat block',
-      }))
-    );
-  }
-
-  // Block 4: 13:00–20:00 Old Drama Afternoon Block (consecutive 2nd ep per drama)
-  if (includeBlocks.has('afternoon_old')) {
-    packSequentialBlock(DAILY_SCHEDULE_BLOCKS[3], afternoonItems);
-  }
-
-  // Block 5: 20:00–01:00 On-Air Prime Block
-  if (includeBlocks.has('evening_on_air')) {
-    packSequentialBlock(
-      DAILY_SCHEDULE_BLOCKS[4],
-      eveningOnAirSelected.map((x) => ({
-        contentType: 'drama' as const,
-        content: x.content,
-        ep: x.ep,
-        dur: x.dur,
-        reason: '20:00–01:00 PKT On-Air prime episode block',
-      }))
-    );
+        reason: '7:00 AM – 1:00 PM PKT On-Air replay-ONCE block',
+      }));
+    packSequentialBlock(blockSpecById('morning_on_air'), uniqueRepeatItems);
   }
 
   const validation = validateAuthoritativeSchedule(rows, {
@@ -828,6 +860,8 @@ export function generateAuthoritativeSchedule(params: {
   return {
     ok: validation.valid,
     date: dateStr,
+    cycleId: dateStr,
+    cycleWindowLabel: `${dateStr} 1:00 PM → ${cycleNextDate} 1:00 PM PKT`,
     timezone: 'Asia/Karachi',
     rotationState: rotation.rotationState === 'locked_eight' ? 'locked_eight' : 'pending_second_exclusion',
     activeOldDramaCount: oldDramaCandidates.length,
@@ -912,7 +946,7 @@ export function parseNaturalLanguageScheduleRequest(command: string): {
 export async function applyAuthoritativeSchedulePlan(
   plan: AuthoritativeSchedulePlan,
   actorEmail: string,
-  options?: { replaceDate?: boolean }
+  options?: { replaceDate?: boolean; activateNow?: boolean }
 ): Promise<{ ok: boolean; addedCount: number; preservedLockedCount: number; error?: string }> {
   if (!plan.validation.valid) {
     return {
@@ -928,11 +962,19 @@ export async function applyAuthoritativeSchedulePlan(
     const cfg = getOrInitLiveBroadcast(store);
     const now = new Date().toISOString();
     let preservedLockedCount = 0;
+    const cycleId = plan.cycleId || plan.date;
+    const cycleAnchorIso = `${cycleId}T13:00:00+05:00`;
+    const cycleAnchorMs = Date.parse(cycleAnchorIso);
+    const cycleEndMs = cycleAnchorMs + 86400_000;
 
     if (options?.replaceDate) {
       const kept: LiveBroadcastScheduleItem[] = [];
       for (const s of cfg.schedule || []) {
-        if (s.date === plan.date) {
+        const slotMs = Date.parse(`${s.date}T${s.startTime}:00+05:00`);
+        const inCycleWindow =
+          (!Number.isNaN(slotMs) && slotMs >= cycleAnchorMs && slotMs < cycleEndMs) ||
+          (s.date === plan.date && !s.startTime);
+        if (inCycleWindow) {
           if (s.locked || cfg.ownerLockedSlotIds?.includes(s.id)) {
             kept.push(s);
             preservedLockedCount += 1;
@@ -974,6 +1016,14 @@ export async function applyAuthoritativeSchedulePlan(
       addedCount += 1;
     }
 
+    cfg.activeCycleId = cycleId;
+    cfg.cycleVersion = (cfg.cycleVersion || 0) + 1;
+    cfg.cycleAnchorIso = cycleAnchorIso;
+    cfg.cycleActivatedAt = now;
+    cfg.replayedEveningIds = plan.rows
+      .filter((r) => r.blockId === 'morning_on_air')
+      .map((r) => r.episodeId);
+
     // Advance persistent Old Drama progress cursors
     if (!cfg.offAirProgress) cfg.offAirProgress = {};
     if (!cfg.oldDramaProgressByContentId) cfg.oldDramaProgressByContentId = {};
@@ -992,6 +1042,10 @@ export async function applyAuthoritativeSchedulePlan(
       };
       cfg.offAirProgress[cur.contentId] = rec;
       cfg.oldDramaProgressByContentId[cur.contentId] = cur.nextEpisodeNumber;
+    }
+
+    if (options?.activateNow !== false && cfg.enabled) {
+      resolveCurrentLiveBroadcast(store, { syncToClock: true });
     }
 
     cfg.updatedAt = now;

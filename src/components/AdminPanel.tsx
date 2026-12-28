@@ -317,6 +317,9 @@ interface AdminApkStatusUI {
   localApkBuilt: boolean;
   localApkPath: string | null;
   apkSizeBytes: number;
+  apkSha256?: string | null;
+  leanbackReady?: boolean;
+  workflowPresent?: boolean;
   apkVersion: string;
   externalApkUrl?: string;
   manifest?: {
@@ -326,6 +329,7 @@ interface AdminApkStatusUI {
     signedMode?: string;
     builtAt?: string;
     sizeBytes?: number;
+    sha256?: string;
   } | null;
   keystoreConfigured: boolean;
   javaAvailable: boolean;
@@ -929,13 +933,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     try {
       const rows = await fetchAllUsersForOwnerFromFirestore();
       setFirestoreUsersCache(rows);
+      if (rows.length > 0 && effectiveToken) {
+        await apiFetch('/api/admin/analytics/users/sync-directory', {
+          method: 'POST',
+          token: effectiveToken,
+          body: JSON.stringify({ users: rows }),
+        }).catch(() => {});
+      }
       return rows;
     } catch {
       return [];
     } finally {
       setLoadingFsUsers(false);
     }
-  }, [adminEmail]);
+  }, [adminEmail, effectiveToken]);
 
   const adminCatalogLoadedForRef = useRef<string | null>(null);
   const apkStatusLoadedRef = useRef(false);
@@ -3444,9 +3455,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           ? 'JDK + Android SDK Ready'
                           : 'Cloud Build / Local Gradle Required'}
                       </span>
+                      {apkStatus.leanbackReady && (
+                        <span className="px-2 py-0.5 rounded-md border border-[#0EA5E9]/35 bg-[#0EA5E9]/10 text-[#38BDF8] font-medium">
+                          Android TV Leanback Ready
+                        </span>
+                      )}
+                      {apkStatus.workflowPresent && (
+                        <span className="px-2 py-0.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 font-medium">
+                          CI Release Workflow Present
+                        </span>
+                      )}
                       {apkStatus.manifest?.signedMode && (
                         <span className="text-[#C0C0C0]">
                           Signing: {apkStatus.manifest.signedMode}
+                        </span>
+                      )}
+                      {apkStatus.apkSha256 && (
+                        <span className="text-[11px] font-mono text-slate-300">
+                          SHA-256: {apkStatus.apkSha256.slice(0, 14)}…{apkStatus.apkSha256.slice(-6)}
                         </span>
                       )}
                     </div>
@@ -10674,7 +10700,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
 
               {effectiveToken && (
-                <AdminUserAnalyticsStrip effectiveToken={effectiveToken} />
+                <AdminUserAnalyticsStrip
+                  effectiveToken={effectiveToken}
+                  syncingDirectory={loadingFsUsers}
+                  onSyncDirectory={
+                    isFirebaseConfigured
+                      ? async () => {
+                          await loadFirestoreUsersForAnalytics();
+                        }
+                      : undefined
+                  }
+                />
               )}
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">

@@ -17,10 +17,13 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react';
@@ -61,6 +64,22 @@ interface ManagedWorkerUI {
   paused: boolean;
   retired: boolean;
   recentTasksCount: number;
+  authorizedTools?: string[];
+  sandboxStatus?: 'sandbox' | 'active';
+  executionPolicy?: {
+    maxRunsPerHour: number;
+    timeoutMs: number;
+    maxBudgetPerRun: number;
+  };
+  versionHistory?: Array<{
+    version: string;
+    updatedAt: string;
+    role: string;
+    description: string;
+    authorizedTools: string[];
+    priority: 'low' | 'normal' | 'high';
+    sandboxStatus: 'sandbox' | 'active';
+  }>;
 }
 
 interface CommandSubtaskUI {
@@ -265,6 +284,10 @@ export const AdminAiCommandCenter: React.FC<{
   const [newWRole, setNewWRole] = useState('');
   const [newWDesc, setNewWDesc] = useState('');
   const [newWPriority, setNewWPriority] = useState<'low' | 'normal' | 'high'>('normal');
+  const [newWTools, setNewWTools] = useState<string[]>(['system_health_check', 'audit_catalog_durations']);
+  const [newWSandbox, setNewWSandbox] = useState<'sandbox' | 'active'>('sandbox');
+  const [newWMaxRunsPerHour, setNewWMaxRunsPerHour] = useState(12);
+  const [newWTimeoutMs, setNewWTimeoutMs] = useState(25000);
 
   const [newKTitle, setNewKTitle] = useState('');
   const [newKSummary, setNewKSummary] = useState('');
@@ -526,6 +549,13 @@ export const AdminAiCommandCenter: React.FC<{
           role: newWRole.trim(),
           description: newWDesc.trim(),
           priority: newWPriority,
+          authorizedTools: newWTools,
+          sandboxStatus: newWSandbox,
+          executionPolicy: {
+            maxRunsPerHour: newWMaxRunsPerHour,
+            timeoutMs: newWTimeoutMs,
+            maxBudgetPerRun: 5,
+          },
         }),
       });
       const parsed = await safeParseJson<{ ok?: boolean; error?: string }>(resp);
@@ -537,7 +567,69 @@ export const AdminAiCommandCenter: React.FC<{
       setNewWRole('');
       setNewWDesc('');
       setShowCreateWorker(false);
-      showNotice('Created new specialist worker.');
+      showNotice(`Created custom worker in ${newWSandbox.toUpperCase()} mode.`);
+      await loadDashboard();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePromoteWorker = async (workerId: string) => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const resp = await apiFetch(`/api/admin/ai/workers/${encodeURIComponent(workerId)}/promote`, {
+        method: 'PUT',
+        token: effectiveToken,
+      });
+      const parsed = await safeParseJson<{ ok?: boolean; error?: string }>(resp);
+      if (!parsed.ok) {
+        setErrorMsg(parsed.error || 'Could not promote worker.');
+        return;
+      }
+      showNotice('Worker promoted from Sandbox to Active mode.');
+      await loadDashboard();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRollbackWorker = async (workerId: string) => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const resp = await apiFetch(`/api/admin/ai/workers/${encodeURIComponent(workerId)}/rollback`, {
+        method: 'POST',
+        token: effectiveToken,
+        body: JSON.stringify({}),
+      });
+      const parsed = await safeParseJson<{ ok?: boolean; error?: string }>(resp);
+      if (!parsed.ok) {
+        setErrorMsg(parsed.error || 'Could not roll back worker version.');
+        return;
+      }
+      showNotice('Rolled back worker to previous version snapshot.');
+      await loadDashboard();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteCustomWorker = async (workerId: string) => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const resp = await apiFetch(`/api/admin/ai/workers/${encodeURIComponent(workerId)}`, {
+        method: 'DELETE',
+        token: effectiveToken,
+      });
+      const parsed = await safeParseJson<{ ok?: boolean; error?: string }>(resp);
+      if (!parsed.ok) {
+        setErrorMsg(parsed.error || 'Could not delete custom worker.');
+        return;
+      }
+      if (selectedWorkerId === workerId) setSelectedWorkerId(null);
+      showNotice('Deleted custom worker.');
       await loadDashboard();
     } finally {
       setBusy(false);
@@ -1005,13 +1097,13 @@ export const AdminAiCommandCenter: React.FC<{
           {showCreateWorker && (
             <form onSubmit={handleCreateWorker} className="dm-card rounded-2xl p-4 space-y-3">
               <div className="text-xs font-semibold text-white">
-                Register Specialist Worker (Duplicate Capability Check Enabled)
+                Register Specialist Worker (Duplicate Capability Check &amp; Sandbox Governance Enabled)
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <input
                   value={newWName}
                   onChange={(e) => setNewWName(e.target.value)}
-                  placeholder="Worker Name (e.g. TV Compatibility Worker)"
+                  placeholder="Worker Name (e.g. Custom Genre Auditor)"
                   className="dm-input h-9 px-3 rounded-xl text-xs"
                   required
                 />
@@ -1038,6 +1130,70 @@ export const AdminAiCommandCenter: React.FC<{
                 placeholder="Description of what this worker audits or executes..."
                 className="dm-input h-9 w-full px-3 rounded-xl text-xs"
               />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
+                <label className="space-y-1 text-slate-300">
+                  <span>Initial Mode</span>
+                  <select
+                    value={newWSandbox}
+                    onChange={(e) => setNewWSandbox(e.target.value as 'sandbox' | 'active')}
+                    className="dm-input h-8 w-full px-2.5 rounded-lg text-xs"
+                  >
+                    <option value="sandbox">Sandbox (Safe Test First)</option>
+                    <option value="active">Active (Production)</option>
+                  </select>
+                </label>
+                <label className="space-y-1 text-slate-300">
+                  <span>Rate Limit (Runs/Hour)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={newWMaxRunsPerHour}
+                    onChange={(e) => setNewWMaxRunsPerHour(Number(e.target.value) || 12)}
+                    className="dm-input h-8 w-full px-2.5 rounded-lg text-xs"
+                  />
+                </label>
+                <label className="space-y-1 text-slate-300">
+                  <span>Timeout (ms)</span>
+                  <input
+                    type="number"
+                    min={3000}
+                    max={60000}
+                    step={1000}
+                    value={newWTimeoutMs}
+                    onChange={(e) => setNewWTimeoutMs(Number(e.target.value) || 25000)}
+                    className="dm-input h-8 w-full px-2.5 rounded-lg text-xs"
+                  />
+                </label>
+              </div>
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold text-slate-300 block">
+                  Authorized Tool Allowlist ({newWTools.length} selected)
+                </span>
+                <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto p-2 rounded-xl bg-[#071426]/80 border border-white/10">
+                  {(timersData?.tools || []).map((t) => {
+                    const checked = newWTools.includes(t.name);
+                    return (
+                      <button
+                        key={t.name}
+                        type="button"
+                        onClick={() =>
+                          setNewWTools((prev) =>
+                            checked ? prev.filter((x) => x !== t.name) : [...prev, t.name]
+                          )
+                        }
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-mono border cursor-pointer ${
+                          checked
+                            ? 'bg-[#19BDF2]/20 border-[#19BDF2]/60 text-[#19BDF2]'
+                            : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {t.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
@@ -1151,7 +1307,51 @@ export const AdminAiCommandCenter: React.FC<{
                         <span>Retire</span>
                       </button>
                     )}
+                    {selectedWorker.isCustom && selectedWorker.sandboxStatus === 'sandbox' && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePromoteWorker(selectedWorker.id)}
+                        className="dm-row-btn min-h-[30px] px-3 rounded-full text-[11px] text-emerald-300 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <ShieldCheck className="h-3 w-3" />
+                        <span>Promote Active</span>
+                      </button>
+                    )}
+                    {selectedWorker.isCustom && (selectedWorker.versionHistory?.length || 0) >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRollbackWorker(selectedWorker.id)}
+                        className="dm-row-btn min-h-[30px] px-3 rounded-full text-[11px] text-[#38BDF8] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Rollback</span>
+                      </button>
+                    )}
+                    {selectedWorker.isCustom && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteCustomWorker(selectedWorker.id)}
+                        className="dm-row-btn min-h-[30px] px-3 rounded-full text-[11px] text-rose-300 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Delete</span>
+                      </button>
+                    )}
                   </div>
+
+                  {selectedWorker.isCustom && (
+                    <div className="rounded-xl bg-[#071426]/80 border border-white/10 p-2.5 text-[11px] space-y-1">
+                      <div className="flex items-center justify-between text-slate-300">
+                        <span>Mode: <strong className="text-white uppercase">{selectedWorker.sandboxStatus || 'sandbox'}</strong></span>
+                        <span>Version <strong className="font-mono text-[#19BDF2]">v{selectedWorker.version}</strong></span>
+                      </div>
+                      {selectedWorker.executionPolicy && (
+                        <div className="text-[10px] text-slate-400">
+                          Limit: {selectedWorker.executionPolicy.maxRunsPerHour}/hr · Timeout: {Math.round(selectedWorker.executionPolicy.timeoutMs / 1000)}s
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <form
                     onSubmit={(e) => {
@@ -1188,6 +1388,22 @@ export const AdminAiCommandCenter: React.FC<{
                       ))}
                     </ul>
                   </div>
+
+                  {selectedWorker.authorizedTools && selectedWorker.authorizedTools.length > 0 && (
+                    <div className="space-y-1 text-[11px]">
+                      <div className="font-semibold text-slate-300">Authorized Tool Allowlist</div>
+                      <div className="flex flex-wrap gap-1">
+                        {selectedWorker.authorizedTools.map((toolName) => (
+                          <span
+                            key={toolName}
+                            className="px-2 py-0.5 rounded bg-[#19BDF2]/10 border border-[#19BDF2]/30 font-mono text-[10px] text-[#38BDF8]"
+                          >
+                            {toolName}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="space-y-1 text-[11px]">
                     <div className="font-semibold text-slate-300 flex items-center gap-1">

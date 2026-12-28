@@ -471,6 +471,10 @@ export const AuthScreens: React.FC<AuthScreensProps> = ({
               {busy ? 'Sending 6-Digit Code...' : 'Send 6-Digit Verification Code'}
             </button>
 
+            <p className="text-[11px] text-[#8295AD] text-center leading-relaxed">
+              By registering, you consent to privacy-safe syncing of your watchlist, playback progress, and app/watch usage analytics.
+            </p>
+
             <div className="flex items-center justify-between pt-2 text-xs">
               <button
                 type="button"

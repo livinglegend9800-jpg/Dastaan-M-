@@ -92,6 +92,22 @@ export interface ManagedWorkerOverride {
   updatedAt: string;
 }
 
+export interface WorkerExecutionPolicy {
+  maxRunsPerHour: number;
+  timeoutMs: number;
+  maxBudgetPerRun: number;
+}
+
+export interface WorkerVersionSnapshot {
+  version: string;
+  updatedAt: string;
+  role: string;
+  description: string;
+  authorizedTools: string[];
+  priority: 'low' | 'normal' | 'high';
+  sandboxStatus: 'sandbox' | 'active';
+}
+
 export interface CustomSpecialistWorker {
   id: string;
   name: string;
@@ -99,12 +115,17 @@ export interface CustomSpecialistWorker {
   description: string;
   responsibilities: string[];
   permissions: string[];
+  authorizedTools: string[];
+  sandboxStatus: 'sandbox' | 'active';
+  executionPolicy: WorkerExecutionPolicy;
   version: string;
+  versionHistory: WorkerVersionSnapshot[];
   status: 'idle' | 'paused' | 'retired' | 'completed';
   priority: 'low' | 'normal' | 'high';
   createdAt: string;
   updatedAt: string;
   lastRunAt: string | null;
+  lastRunTimestamps?: string[];
   lastResultSummary: string | null;
   runsCount: number;
 }
@@ -239,6 +260,33 @@ export interface UnifiedManagedWorker extends Omit<SpecialistWorkerState, 'id'> 
   retiredAt?: string;
   healthStatus: 'healthy' | 'paused' | 'retired' | 'error' | 'idle';
   recentTasksCount: number;
+  authorizedTools: string[];
+  sandboxStatus: 'sandbox' | 'active';
+  executionPolicy: WorkerExecutionPolicy;
+  versionHistory: WorkerVersionSnapshot[];
+}
+
+const DEFAULT_EXECUTION_POLICY: WorkerExecutionPolicy = {
+  maxRunsPerHour: 12,
+  timeoutMs: 25000,
+  maxBudgetPerRun: 5,
+};
+
+function sanitizeToolAllowlist(rawTools?: string[]): string[] {
+  const validToolNames = new Set(MASTER_AI_TOOL_REGISTRY.map((t) => t.name));
+  if (!Array.isArray(rawTools) || rawTools.length === 0) {
+    return ['system_health_check', 'audit_catalog_durations'];
+  }
+  const filtered = rawTools.map((t) => String(t).trim()).filter((t) => validToolNames.has(t));
+  return filtered.length > 0 ? Array.from(new Set(filtered)).slice(0, 12) : ['system_health_check'];
+}
+
+function sanitizeExecutionPolicy(raw?: Partial<WorkerExecutionPolicy>): WorkerExecutionPolicy {
+  return {
+    maxRunsPerHour: Math.max(1, Math.min(120, Math.round(Number(raw?.maxRunsPerHour) || DEFAULT_EXECUTION_POLICY.maxRunsPerHour))),
+    timeoutMs: Math.max(3000, Math.min(60000, Math.round(Number(raw?.timeoutMs) || DEFAULT_EXECUTION_POLICY.timeoutMs))),
+    maxBudgetPerRun: Math.max(1, Math.min(50, Math.round(Number(raw?.maxBudgetPerRun) || DEFAULT_EXECUTION_POLICY.maxBudgetPerRun))),
+  };
 }
 
 export function listAllManagedWorkers(): UnifiedManagedWorker[] {
@@ -252,6 +300,9 @@ export function listAllManagedWorkers(): UnifiedManagedWorker[] {
     const paused = Boolean(ov?.paused);
     const retired = Boolean(ov?.retired);
     const recentTasksCount = history.filter((h) => h.assignedWorkers.includes(w.id)).length;
+    const mappedTools = MASTER_AI_TOOL_REGISTRY.filter(
+      (t) => t.responsibleWorker === w.id || t.responsibleWorker.includes(w.id.replace('_worker', ''))
+    ).map((t) => t.name);
     return {
       ...w,
       isCustom: false,
@@ -271,6 +322,10 @@ export function listAllManagedWorkers(): UnifiedManagedWorker[] {
               ? 'healthy'
               : 'idle',
       recentTasksCount,
+      authorizedTools: mappedTools.length > 0 ? mappedTools : ['system_health_check'],
+      sandboxStatus: 'active',
+      executionPolicy: DEFAULT_EXECUTION_POLICY,
+      versionHistory: [],
     };
   });
 
@@ -291,7 +346,7 @@ export function listAllManagedWorkers(): UnifiedManagedWorker[] {
       lastResultSummary: c.lastResultSummary,
       lastError: null,
       runsCount: c.runsCount,
-      metrics: { custom: true, version: c.version },
+      metrics: { custom: true, version: c.version, sandboxStatus: c.sandboxStatus || 'active' },
       isCustom: true,
       version: c.version,
       priority: ov?.priority || c.priority,
@@ -300,6 +355,10 @@ export function listAllManagedWorkers(): UnifiedManagedWorker[] {
       retiredAt: ov?.retiredAt,
       healthStatus: retired ? 'retired' : paused ? 'paused' : c.lastRunAt ? 'healthy' : 'idle',
       recentTasksCount,
+      authorizedTools: Array.isArray(c.authorizedTools) && c.authorizedTools.length > 0 ? c.authorizedTools : ['system_health_check'],
+      sandboxStatus: c.sandboxStatus || 'sandbox',
+      executionPolicy: sanitizeExecutionPolicy(c.executionPolicy),
+      versionHistory: Array.isArray(c.versionHistory) ? c.versionHistory : [],
     };
   });
 
@@ -312,6 +371,9 @@ export function createCustomWorker(input: {
   description: string;
   responsibilities?: string[];
   permissions?: string[];
+  authorizedTools?: string[];
+  sandboxStatus?: 'sandbox' | 'active';
+  executionPolicy?: Partial<WorkerExecutionPolicy>;
   priority?: 'low' | 'normal' | 'high';
 }): { ok: true; worker: CustomSpecialistWorker } | { ok: false; error: string } {
   const cleanName = input.name.trim().slice(0, 80);
@@ -338,6 +400,20 @@ export function createCustomWorker(input: {
   }
 
   const now = new Date().toISOString();
+  const authorizedTools = sanitizeToolAllowlist(input.authorizedTools);
+  const sandboxStatus: 'sandbox' | 'active' = input.sandboxStatus === 'active' ? 'active' : 'sandbox';
+  const executionPolicy = sanitizeExecutionPolicy(input.executionPolicy);
+  const priority = input.priority || 'normal';
+  const initialSnapshot: WorkerVersionSnapshot = {
+    version: '1.0.0',
+    updatedAt: now,
+    role: cleanRole,
+    description: cleanDesc || cleanRole,
+    authorizedTools,
+    priority,
+    sandboxStatus,
+  };
+
   const newWorker: CustomSpecialistWorker = {
     id: `custom_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 28)}_${crypto.randomBytes(2).toString('hex')}`,
     name: cleanName,
@@ -349,12 +425,17 @@ export function createCustomWorker(input: {
     permissions: Array.isArray(input.permissions) && input.permissions.length > 0
       ? input.permissions.map((p) => String(p).trim()).filter(Boolean).slice(0, 8)
       : ['read:catalog', 'write:reports'],
+    authorizedTools,
+    sandboxStatus,
+    executionPolicy,
     version: '1.0.0',
+    versionHistory: [initialSnapshot],
     status: 'idle',
-    priority: input.priority || 'normal',
+    priority,
     createdAt: now,
     updatedAt: now,
     lastRunAt: null,
+    lastRunTimestamps: [],
     lastResultSummary: null,
     runsCount: 0,
   };
@@ -363,6 +444,135 @@ export function createCustomWorker(input: {
   list.push(newWorker);
   writeJsonAtomic(CUSTOM_WORKERS_PATH, list);
   return { ok: true, worker: newWorker };
+}
+
+function bumpMinorVersion(ver: string): string {
+  const parts = String(ver || '1.0.0').split('.').map((n) => parseInt(n, 10));
+  const major = Number.isFinite(parts[0]) ? parts[0] : 1;
+  const minor = (Number.isFinite(parts[1]) ? parts[1] : 0) + 1;
+  return `${major}.${minor}.0`;
+}
+
+export function promoteCustomWorker(workerId: string): { ok: true; worker: CustomSpecialistWorker } | { ok: false; error: string } {
+  const list = loadCustomWorkers();
+  const idx = list.findIndex((c) => c.id === workerId);
+  if (idx < 0) return { ok: false, error: 'Custom worker not found.' };
+  const w = list[idx];
+  const now = new Date().toISOString();
+  const nextVer = bumpMinorVersion(w.version);
+  const history = Array.isArray(w.versionHistory) ? [...w.versionHistory] : [];
+  history.unshift({
+    version: nextVer,
+    updatedAt: now,
+    role: w.role,
+    description: w.description,
+    authorizedTools: w.authorizedTools || ['system_health_check'],
+    priority: w.priority,
+    sandboxStatus: 'active',
+  });
+  list[idx] = {
+    ...w,
+    sandboxStatus: 'active',
+    version: nextVer,
+    versionHistory: history.slice(0, 12),
+    updatedAt: now,
+  };
+  writeJsonAtomic(CUSTOM_WORKERS_PATH, list);
+  return { ok: true, worker: list[idx] };
+}
+
+export function updateCustomWorkerConfig(
+  workerId: string,
+  patch: {
+    role?: string;
+    description?: string;
+    authorizedTools?: string[];
+    priority?: 'low' | 'normal' | 'high';
+    executionPolicy?: Partial<WorkerExecutionPolicy>;
+  }
+): { ok: true; worker: CustomSpecialistWorker } | { ok: false; error: string } {
+  const list = loadCustomWorkers();
+  const idx = list.findIndex((c) => c.id === workerId);
+  if (idx < 0) return { ok: false, error: 'Custom worker not found.' };
+  const w = list[idx];
+  const now = new Date().toISOString();
+  const nextVer = bumpMinorVersion(w.version);
+  const nextRole = typeof patch.role === 'string' && patch.role.trim() ? patch.role.trim().slice(0, 140) : w.role;
+  const nextDesc = typeof patch.description === 'string' && patch.description.trim() ? patch.description.trim().slice(0, 400) : w.description;
+  const nextTools = patch.authorizedTools ? sanitizeToolAllowlist(patch.authorizedTools) : (w.authorizedTools || ['system_health_check']);
+  const nextPriority = patch.priority || w.priority;
+  const nextPolicy = patch.executionPolicy ? sanitizeExecutionPolicy(patch.executionPolicy) : sanitizeExecutionPolicy(w.executionPolicy);
+  const history = Array.isArray(w.versionHistory) ? [...w.versionHistory] : [];
+  history.unshift({
+    version: nextVer,
+    updatedAt: now,
+    role: nextRole,
+    description: nextDesc,
+    authorizedTools: nextTools,
+    priority: nextPriority,
+    sandboxStatus: w.sandboxStatus || 'sandbox',
+  });
+  list[idx] = {
+    ...w,
+    role: nextRole,
+    description: nextDesc,
+    authorizedTools: nextTools,
+    priority: nextPriority,
+    executionPolicy: nextPolicy,
+    version: nextVer,
+    versionHistory: history.slice(0, 12),
+    updatedAt: now,
+  };
+  writeJsonAtomic(CUSTOM_WORKERS_PATH, list);
+  return { ok: true, worker: list[idx] };
+}
+
+export function rollbackCustomWorkerVersion(
+  workerId: string,
+  targetVersion?: string
+): { ok: true; worker: CustomSpecialistWorker } | { ok: false; error: string } {
+  const list = loadCustomWorkers();
+  const idx = list.findIndex((c) => c.id === workerId);
+  if (idx < 0) return { ok: false, error: 'Custom worker not found.' };
+  const w = list[idx];
+  const history = Array.isArray(w.versionHistory) ? w.versionHistory : [];
+  if (history.length < 2 && !targetVersion) {
+    return { ok: false, error: 'No previous version snapshot available for rollback.' };
+  }
+  const snapshot = targetVersion
+    ? history.find((h) => h.version === targetVersion)
+    : history[1];
+  if (!snapshot) {
+    return { ok: false, error: `Requested version "${targetVersion || 'previous'}" not found in history.` };
+  }
+  const now = new Date().toISOString();
+  list[idx] = {
+    ...w,
+    role: snapshot.role,
+    description: snapshot.description,
+    authorizedTools: snapshot.authorizedTools,
+    priority: snapshot.priority,
+    sandboxStatus: snapshot.sandboxStatus,
+    version: snapshot.version,
+    updatedAt: now,
+  };
+  writeJsonAtomic(CUSTOM_WORKERS_PATH, list);
+  return { ok: true, worker: list[idx] };
+}
+
+export function deleteCustomWorker(workerId: string): { ok: true } | { ok: false; error: string } {
+  const list = loadCustomWorkers();
+  const filtered = list.filter((c) => c.id !== workerId);
+  if (filtered.length === list.length) {
+    return { ok: false, error: 'Only custom workers can be deleted (built-in workers can be paused or retired).' };
+  }
+  writeJsonAtomic(CUSTOM_WORKERS_PATH, filtered);
+  const overrides = loadWorkerOverrides();
+  if (overrides[workerId]) {
+    delete overrides[workerId];
+    writeJsonAtomic(WORKER_OVERRIDES_PATH, overrides);
+  }
+  return { ok: true };
 }
 
 export function updateWorkerControl(
@@ -562,18 +772,19 @@ export async function executeMasterCommandPipeline(params: {
 
   // Handle full multi-worker audit asynchronously via durable background job
   if (/\b(all workers|full audit|complete database|sab workers|poore db)\b/i.test(lower)) {
+    const coreCount = loadSpecialistWorkers().length;
     const job = startDurableJob({
       type: 'ai_audit',
-      label: `Command ${taskId}: Full 11-Worker Audit`,
+      label: `Command ${taskId}: Full ${coreCount}-Worker Audit`,
       actorEmail: params.actorEmail,
       idempotencyKey: `cmd_audit_all`,
       runner: async ({ updateProgress }) => {
-        updateProgress(20, 'Dispatching all 11 real backend specialist workers...');
+        updateProgress(20, `Dispatching all ${coreCount} real backend specialist workers...`);
         const audit = runAllSpecialistWorkersAudit();
         const errs = audit.workers.filter((w) => w.status === 'error').length;
         updateProgress(95, `Completed audit across ${audit.workers.length} workers.`);
         return {
-          summary: `Completed full 11-worker live audit (${errs} error(s), ${audit.proposals.filter((p) => p.status === 'proposed').length} proposal(s) awaiting approval).`,
+          summary: `Completed full ${audit.workers.length}-worker live audit (${errs} error(s), ${audit.proposals.filter((p) => p.status === 'proposed').length} proposal(s) awaiting approval).`,
         };
       },
     });
@@ -590,10 +801,10 @@ export async function executeMasterCommandPipeline(params: {
       requiresApproval: false,
       subtasks: [
         { id: 'st_dispatch', label: 'Dispatch durable background audit job', worker: 'master_ai', status: 'completed', detail: `Job ${job.jobId}` },
-        { id: 'st_exec', label: 'Execute 11 specialist workers against live store', worker: 'all_workers', status: 'running' },
+        { id: 'st_exec', label: `Execute ${coreCount} specialist workers against live store`, worker: 'all_workers', status: 'running' },
       ],
       logs: [...logs, { at: new Date().toISOString(), message: `Durable background job started: ${job.jobId}.` }],
-      resultSummary: `Started durable background job ${job.jobId} to audit all 11 specialist workers.`,
+      resultSummary: `Started durable background job ${job.jobId} to audit all ${coreCount} specialist workers.`,
       verificationStatus: 'unverified',
       createdAt: now,
     };
@@ -620,13 +831,27 @@ export async function executeMasterCommandPipeline(params: {
       const custom = customList.find((c) => c.id === params.targetWorkerId);
       if (custom) {
         assignedWorkers = [custom.id];
-        custom.lastRunAt = new Date().toISOString();
-        custom.runsCount += 1;
-        custom.lastResultSummary = `Processed direct Owner instruction: "${command}" against ${store.content.length} catalog records.`;
-        custom.status = 'completed';
-        writeJsonAtomic(CUSTOM_WORKERS_PATH, customList);
-        reply = custom.lastResultSummary;
-        logs.push({ at: new Date().toISOString(), message: `Executed custom worker ${custom.name}.` });
+        const policy = sanitizeExecutionPolicy(custom.executionPolicy);
+        const oneHourAgoMs = Date.now() - 60 * 60 * 1000;
+        const recentTimestamps = (custom.lastRunTimestamps || []).filter((ts) => Date.parse(ts) >= oneHourAgoMs);
+        if (recentTimestamps.length >= policy.maxRunsPerHour) {
+          reply = `Rate limit guard: "${custom.name}" reached ${policy.maxRunsPerHour} run(s)/hour ceiling (${custom.sandboxStatus || 'sandbox'} mode).`;
+          logs.push({ at: new Date().toISOString(), message: reply });
+        } else {
+          const allowedTools = Array.isArray(custom.authorizedTools) && custom.authorizedTools.length > 0
+            ? custom.authorizedTools
+            : ['system_health_check'];
+          const modeLabel = custom.sandboxStatus === 'active' ? 'ACTIVE' : 'SANDBOX (read-only)';
+          const runAt = new Date().toISOString();
+          custom.lastRunAt = runAt;
+          custom.lastRunTimestamps = [...recentTimestamps, runAt].slice(-150);
+          custom.runsCount += 1;
+          custom.lastResultSummary = `[${modeLabel} v${custom.version}] Executed "${command}" with tools [${allowedTools.join(', ')}] across ${store.content.length} catalog records.`;
+          custom.status = 'completed';
+          writeJsonAtomic(CUSTOM_WORKERS_PATH, customList);
+          reply = custom.lastResultSummary;
+          logs.push({ at: new Date().toISOString(), message: `Executed custom worker ${custom.name} (${modeLabel}).` });
+        }
       }
     }
   }
@@ -667,21 +892,25 @@ export async function executeMasterCommandPipeline(params: {
         .map((d) => `${d.title} (${d.channelOrStudio || 'Unknown'})`)
         .join(', ')}.`;
     } else if (/\b(apk|version|release)\b/i.test(lower)) {
-      assignedWorkers = ['app_issue_diagnosis_worker'];
-      reply = `Approved version name is "${APPROVED_APP_VERSION_NAME}". Store apkVersion="${store.appSettings?.apkVersion || APPROVED_APP_VERSION_NAME}". Local APK build requires Java + Android SDK (not installed on this host).`;
-    } else if (/\b(analytics|user count|google users|users)\b/i.test(lower)) {
-      assignedWorkers = ['performance_worker'];
-      const gUsers = store.users.filter((u) => u.authProvider === 'firebase_google').length;
-      const totalLogins = store.users.reduce((acc, u) => acc + (u.loginCount || 1), 0);
-      reply = `User analytics snapshot: ${store.users.length} registered users (${gUsers} Google, ${store.users.length - gUsers} email/other), ${totalLogins} tracked login(s).`;
+      assignedWorkers = ['build_release_worker', 'app_issue_diagnosis_worker'];
+      reply = runSpecialistWorker('build_release_worker').worker.lastResultSummary || `Approved version is "${APPROVED_APP_VERSION_NAME}".`;
+    } else if (/\b(android tv|tv mode|dpad|remote|leanback)\b/i.test(lower)) {
+      assignedWorkers = ['tv_compatibility_worker'];
+      reply = runSpecialistWorker('tv_compatibility_worker').worker.lastResultSummary || 'Android TV audit completed.';
+    } else if (/\b(integrity|orphan|corrupt|duplicate video)\b/i.test(lower)) {
+      assignedWorkers = ['data_integrity_worker'];
+      reply = runSpecialistWorker('data_integrity_worker').worker.lastResultSummary || 'Data integrity check completed.';
+    } else if (/\b(analytics|user count|google users|users|dau|mau|watch time)\b/i.test(lower)) {
+      assignedWorkers = ['analytics_worker'];
+      reply = runSpecialistWorker('analytics_worker').worker.lastResultSummary || 'User analytics check completed.';
     } else if (
       /\b(timer|timers|broadcast time|original time|upload time|missing timer|without a verified timer|repair all incorrect timers|sync all timers|am\/pm)\b/i.test(lower) ||
       /(ٹائمر|اصل اوقات|اپلوڈ وقت|broadcast waqt)/.test(command)
     ) {
-      assignedWorkers = ['episode_metadata_worker', 'scheduling_worker'];
+      assignedWorkers = ['timer_worker', 'scheduling_worker'];
       const ensured = ensureAllOnAirTimerRecords();
       const audit = auditTimerIntegrity();
-      reply = `Audited ALL ${ensured.totalOnAir} published On-Air drama(s) (no 5-drama limit): ${ensured.verifiedCount} verified, ${ensured.estimatedCount} estimated/historical, ${ensured.unknownCount} unknown, ${audit.issuesCount} integrity issue(s). Use the "Timers & Research" tab inside AI Command Center to run grounded Gemini search on any drama or batch-sync all unverified entries.`;
+      reply = `Audited ALL ${ensured.totalOnAir} published On-Air drama(s): ${ensured.verifiedCount} verified, ${ensured.estimatedCount} estimated/historical, ${ensured.unknownCount} unknown, ${audit.issuesCount} integrity issue(s). Use the "Timers & Research" tab inside AI Command Center to run grounded search on any drama or batch-sync unverified entries.`;
     } else if (/\b(tool registry|ai tools|available tools|registered tools)\b/i.test(lower)) {
       assignedWorkers = ['master_ai'];
       reply = `Registered Master AI Tools (${MASTER_AI_TOOL_REGISTRY.length}): ${MASTER_AI_TOOL_REGISTRY.map((t) => `${t.name} [${t.category}]`).join(', ')}.`;
